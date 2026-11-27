@@ -68,53 +68,19 @@ def symbols(binary):
     return result
 
 
-def task_phases(model):
-    text = model.read_text()
-    match = re.search(r"void \w+::eval\(\)\{(.*?)void \w+::dump_runtime_profile", text, re.S)
-    if not match:
-        raise ValueError("no generated evaluator/profile boundaries")
-    # Accept both the one-argument and the two-argument (edge-split) tick forms.
-    tick = r"cpu_profile_tick\(cpu_profile_data\.%s(?:,[^)]*)?\);"
-    parts = re.split(tick % "compute_ns", match[1])
-    if len(parts) != 2:
-        raise ValueError("expected one contiguous compute phase")
-    commit = re.split(tick % "commit_ns", parts[1])
-    if len(commit) != 2:
-        raise ValueError("expected one contiguous commit phase")
-    phases = {}
-    for phase, body in (("compute_task", parts[0]), ("commit_task", commit[0])):
-        for task in re.findall(r"cpu_task_(\d+)\(\);", body):
-            if int(task) in phases:
-                raise ValueError("duplicate scheduled task")
-            phases[int(task)] = phase
-    files = {int(p.stem.rsplit("_", 1)[1]) for p in model.parent.glob("*_task_*.cpp")}
-    if set(phases) != files or not files:
-        raise ValueError("schedule/task-file coverage mismatch")
-    return phases
-
-
-def six_phase_category(name):
+def phase_category(name):
     if "::" not in name:
         return "main_other"
     method = name.split("::", 1)[1]
-    if re.match(r"sn_\d+(?:_|\()", method):
-        return "general_supernode"
-    for prefix, category in ((r"writer_(?:run(?:_batch)?)?", "sink_writer"),
-                             (r"commit_(?:run(?:_batch)?)?", "large_sink_commit")):
-        if re.match(rf"{prefix}\d+(?:_chunk\d+)?\(", method):
+    for prefix, category in ((r"sn_\d+", "compute_supernode"),
+                             (r"compute_active_batch_\d+", "compute_schedule"),
+                             (r"commit_block_\d+", "commit_block"),
+                             (r"output_task_\d+", "output")):
+        if re.match(rf"{prefix}(?:_chunk\d+)?\(", method):
             return category
-    if re.match(r"pGeneral_active_batch\d+(?:_chunk\d+)?\(", method):
-        return "general_schedule"
-    if re.match(r"pPublish_dirty_batch\d+(?:_chunk\d+)?\(", method):
-        return "publication"
-    for prefix, category in (("pGeneral_c", "general_chunk"), ("pMem_c", "mem_chunk"),
-                             ("pGeneral_chunk", "general_chunk"), ("pLargeSink_chunk", "large_sink_chunk")):
-        if re.match(rf"{prefix}\d+\(", method):
-            return category
-    for method_name, category in (("pInput", "input"), ("pEvent", "event"),
-                                  ("pGeneral", "general_schedule"), ("pMem", "mem_schedule"),
-                                  ("pLargeSink", "large_sink_schedule"),
-                                  ("pPublish", "publication"), ("pOutput", "output"),
+    for method_name, category in (("p_input", "input"), ("p_event", "event"),
+                                  ("p_compute", "compute_schedule"), ("p_commit", "commit_schedule"),
+                                  ("p_output", "output"),
                                   ("eval", "evaluator"), ("init", "initialization"),
                                   ("dump_waveform", "waveform"), ("ensure_waveform_open", "waveform"),
                                   ("dump_runtime_profile", "profile")):
@@ -123,15 +89,16 @@ def six_phase_category(name):
     return "main_other"
 
 
-def six_phase_model(model):
+def validate_model(model):
     manifest = model / "manifest.json" if model.is_dir() else model.parent / "manifest.json"
-    if manifest.is_file():
-        info = json.loads(manifest.read_bytes())
-        if info.get("emitter") == "grhsim-cpu-st-cpp":
-            if not isinstance(info.get("functions"), list) or not isinstance(info.get("nonsink_functions"), list):
-                raise ValueError("incomplete CPU emitter manifest")
-            return True
-    return bool(re.search(r"void\s+\w+::pMem\(\)\s*\{", model.read_text()))
+    info = json.loads(manifest.read_bytes())
+    functions = info.get("functions")
+    if (info.get("emitter") != "grhsim-cpu-st-cpp" or not isinstance(functions, list)
+            or not isinstance(info.get("compute_functions"), list)
+            or not {"p_input", "p_event", "p_compute", "p_commit", "p_output"} <= {
+                item.get("name") for item in functions if isinstance(item, dict)
+            }):
+        raise ValueError("incomplete five-phase CPU emitter manifest")
 
 
 def summarize(profile, binary, model, expected_samples, top, output_json=None):
@@ -141,8 +108,7 @@ def summarize(profile, binary, model, expected_samples, top, output_json=None):
         raise ValueError(f"sample total {total} != profiler diagnostic {expected_samples}")
     native = symbols(binary)
     starts = sorted(native)
-    six_phase = six_phase_model(model)
-    phases = {} if six_phase else task_phases(model)
+    validate_model(model)
     functions, categories, pcs_by_symbol = Counter(), Counter(), {}
     main_maps = [m for m in maps if "x" in m[2] and m[4] and Path(m[4]).resolve() == binary.resolve()]
     if not main_maps or len({m[0] - m[3] for m in main_maps}) != 1:
@@ -159,16 +125,7 @@ def summarize(profile, binary, model, expected_samples, top, output_json=None):
                 start = starts[index]
                 size, symbol = native[start]
                 if address < start + size:
-                    name, category = symbol, "main_other"
-                    task = re.fullmatch(r"\w+::cpu_task_(\d+)\(\)", name)
-                    if six_phase:
-                        category = six_phase_category(name)
-                    elif task:
-                        category = phases[int(task[1])]
-                    elif name.endswith("::eval()"):
-                        category = "evaluator"
-                    elif name.endswith("::cpu_publish()"):
-                        category = "publication"
+                    name, category = symbol, phase_category(symbol)
                     pcs_by_symbol.setdefault(name, Counter())[address - start] += count
         elif mapping:
             name = "[external] " + (mapping[4] or "anonymous")
@@ -178,10 +135,7 @@ def summarize(profile, binary, model, expected_samples, top, output_json=None):
     if sum(functions.values()) != total or sum(categories.values()) != total:
         raise ValueError("sample accounting mismatch")
     print(f"samples={total} records={len(records)} period_us={period} nominal_cpu_s={total * period / 1e6:.6f}")
-    if six_phase:
-        print("backend=six_phase")
-    else:
-        print(f"task_coverage={len(phases)} phase_tasks={dict(Counter(phases.values()))}")
+    print("backend=five_phase")
     print("category samples percent")
     for name, count in categories.most_common():
         print(f"{name} {count} {count / total * 100:.6f}")
@@ -202,15 +156,7 @@ def summarize(profile, binary, model, expected_samples, top, output_json=None):
             "categories": dict(categories), "owners": dict(owners.most_common()),
             "functions": dict(functions.most_common()),
             "offsets": {name: dict(counts) for name, counts in pcs_by_symbol.items()}}, indent=2) + "\n")
-    for phase in (() if six_phase else ("compute_task", "commit_task")):
-        rows = [(name, count) for name, count in functions.most_common()
-                if (m := re.fullmatch(r"\w+::cpu_task_(\d+)\(\)", name))
-                and phases[int(m[1])] == phase]
-        print(f"{phase} sampled_tasks={len(rows)} top10_samples={sum(n for _, n in rows[:10])}")
-        for name, count in rows[:10]:
-            print(f"  {count} {count / total * 100:.6f} {name}")
-    coverage = "six-phase symbols" if six_phase else "task coverage"
-    print(f"PASS: profile terminator, mappings, ELF layout, {coverage}, symbol bounds, sample totals")
+    print("PASS: profile terminator, mappings, ELF layout, five-phase symbols, symbol bounds, sample totals")
 
 
 if __name__ == "__main__":

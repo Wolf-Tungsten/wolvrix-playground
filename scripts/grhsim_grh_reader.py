@@ -6,8 +6,8 @@ import math
 
 STATE_KINDS = {"grh.registerDecl", "grh.latch"}
 READ_KINDS = {"grh.registerReadPort", "grh.registerReadArrayPort", "grh.latchReadPort"}
-WRITE_KINDS = {"grhsim.write", "grhsim.writeMask", "grhsim.writeArray",
-               "grhsim.writeArrayMask", "grhsim.fill", "grhsim.latchWrite"}
+WRITE_KINDS = {"grhsim.registerWritePort", "grhsim.registerWriteMaskPort", "grhsim.registerWriteArrayPort",
+               "grhsim.registerWriteArrayMaskPort", "grhsim.registerFillPort", "grhsim.latchWritePort"}
 
 
 def graph_snapshot(model, top=None):
@@ -141,7 +141,7 @@ class GraphReader:
     @staticmethod
     def target(op):
         return attribute(op, "latchSymbol" if "Latch" in op["kind"] or
-                         op["kind"] == "grhsim.latchWrite" else "regSymbol")
+                         op["kind"] == "grhsim.latchWritePort" else "regSymbol")
 
     def cone(self, roots):
         """Return native operation symbols, stopping at state reads and ports.
@@ -184,7 +184,6 @@ class GraphReader:
                    "states": len(self.states), "register_states": len(registers),
                    "register_bits": sum(row["width"] for row in registers.values()),
                    "array_states": len(arrays), "array_storage_bits": sum(row["width"] for row in arrays.values()),
-                   "event_states": 0,
                    "edge_detectors": sum(op["kind"] == "grhsim.edgeDetect" for op in self.ops.values()),
                    "declared_registers": sum(row["declared"] for row in registers.values()),
                    "declared_register_bits": sum(row["width"] for row in registers.values() if row["declared"])}

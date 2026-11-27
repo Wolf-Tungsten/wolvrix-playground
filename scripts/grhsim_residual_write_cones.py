@@ -109,9 +109,12 @@ def tree_summary(trees):
     stored, rhs, kinds, refs = 0, 0, Counter(), set()
     nonleaf = 0
     for tree in trees:
+        if tree is None:
+            continue
         nodes = tree["nodes"]
         stored += len(nodes)
-        stack, visited = [tree["root"]], set()
+        root = tree["root"]
+        stack, visited = ([] if root == -1 else [root]), set()
         while stack:
             idx = stack.pop()
             if not isinstance(idx, int) or not 0 <= idx < len(nodes):
@@ -121,7 +124,7 @@ def tree_summary(trees):
             visited.add(idx)
             node = nodes[idx]
             kinds[node["op"]] += 1
-            children = node.get("children") or []
+            children = [child for child in node.get("children") or [] if child is not None]
             nonleaf += bool(children)
             stack.extend(children)
             if node.get("node"):

@@ -141,7 +141,7 @@ class XsFirrtlWorkflowTests(unittest.TestCase):
                 ("memory-init-check", {}),
             ])
         # This profile controls only ordinary GRH cleanup. The shared simulation
-        # pipeline still owns grhsim-dialect-translate and its internal full verification.
+        # pipeline still owns grh-to-grhsim and its internal full verification.
         self.assertEqual([name for name, _ in GRH_PIPELINE].count("grh.verify"), 2)
         self.assertIn(("simplify", {"semantics": "2state"}), GRH_PIPELINE)
 
@@ -321,8 +321,8 @@ circuit SimTop :
         self.assertEqual([row["stage"] for row in stages
                           if row["scope"] == "pipeline" and row["event"] == "done"],
                          ["ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline()],
-                          "grhsim-dialect-translate", "split-event-and-output",
-                          "split-nonsink-and-sink", "partition-nonsink", "partition-sink",
+                          "grh-to-grhsim", "split-event-output",
+                          "split-compute-commit", "partition-compute", "partition-commit",
                           "emit-grhsim-cpp"])
         # eq(invalid, 0) must evaluate as eq(0, 0) before constant-analysis.
         # A manifest ignored until TwoState projection would produce zero.
@@ -810,12 +810,9 @@ circuit SimTop :
             str(manifest), "SimTop", str(self.work / "flat.json"), str(final),
             str(self.work / "roundtrip.json"), str(manifest), "off",
             "--sources-manifest", str(manifest), "--emit-cpp-dir", str(model),
-            "--firrtl-nodes", "prefer" if checkpoints else "off", "--max-supernode-nodes", "1"]
+            "--max-supernode-nodes", "1"]
         if not checkpoints:
             command += ["--no-store-grh-checkpoints", "--no-roundtrip-verify",
-                "--no-clone-shared-compute",
-                "--cost-model", "bytes", "--no-readable-names",
-                "--no-readable-dump", "--no-source-comments",
                 "--dump-post-conversion-json", str(self.work / "explicit-converted.json"),
                 "--dump-pre-partition-json", str(self.work / "explicit-pre-partition.json")]
         result = subprocess.run(command, cwd=ROOT,
@@ -826,14 +823,14 @@ circuit SimTop :
         rows = [json.loads(line) for line in journal.read_text().splitlines()]
         production = [row for row in rows if row["scope"] == "pipeline"]
         expected = ["ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline()],
-                    "grhsim-dialect-translate", "split-event-and-output", "split-nonsink-and-sink",
-                    "partition-nonsink", "partition-sink", "emit-grhsim-cpp"]
+                    "grh-to-grhsim", "split-event-output", "split-compute-commit",
+                    "partition-compute", "partition-commit", "emit-grhsim-cpp"]
         self.assertEqual([(row["stage"], row["event"]) for row in production],
                          [(stage, event) for stage in expected for event in ("start", "done")])
         verification = [row for row in rows if row["scope"] == "verification"]
         self.assertEqual([(row["stage"], row["event"]) for row in verification], [
-            ("verify-roundtrip", "start"), ("partition-sink", "start"),
-            ("partition-sink", "done"), ("verify-roundtrip", "done"),
+            ("verify-roundtrip", "start"), ("partition-commit", "start"),
+            ("partition-commit", "done"), ("verify-roundtrip", "done"),
         ] if checkpoints else [])
         if checkpoints:
             # Resume without the source manifest: checkpoint evidence, not the
@@ -844,7 +841,7 @@ circuit SimTop :
                 str(manifest), "SimTop", str(self.work / "flat.json"), str(resumed),
                 str(self.work / "resumed-roundtrip.json"), str(manifest), "off",
                 "--resume-from-flat-grh", "--emit-cpp-dir", str(self.work / "resumed-model"),
-                "--firrtl-nodes", "prefer", "--max-supernode-nodes", "1"]
+                "--max-supernode-nodes", "1"]
             resume_result = subprocess.run(resume_command, cwd=ROOT,
                 env={**os.environ, "XS_FIRRTL_STAGE_LOG": str(resume_journal)},
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -852,15 +849,16 @@ circuit SimTop :
             resume_rows = [json.loads(line) for line in resume_journal.read_text().splitlines()]
             self.assertEqual([row["stage"] for row in resume_rows
                               if row["scope"] == "pipeline" and row["event"] == "done"], [
-                "load flat GRH", "grhsim-dialect-translate", "split-event-and-output",
-                "split-nonsink-and-sink", "partition-nonsink", "partition-sink", "emit-grhsim-cpp",
+                "load flat GRH", "grh-to-grhsim", "split-event-output",
+                "split-compute-commit", "partition-compute", "partition-commit", "emit-grhsim-cpp",
             ])
             self.assertTrue(resumed.is_file())
+            self.assertTrue((self.work / "resumed-model/grhsim.txt").is_file())
         for name in ("flat.json", "final.json", "roundtrip.json"):
             self.assertEqual((self.work / name).exists(), checkpoints)
         self.assertTrue((self.work / "final.generation-identity.json").is_file())
+        self.assertTrue((model / "grhsim.txt").is_file())
         if not checkpoints:
-            self.assertFalse((model / "grhsim.txt").exists())
             explicit = json.loads((self.work / "explicit-converted.json").read_text())
             self.assertTrue(explicit["graphs"])
             metadata = explicit["graphs"][0]["metadata"]
@@ -868,14 +866,15 @@ circuit SimTop :
             self.assertEqual(metadata["grhsim.logicDomain"]["v"], "2state")
             self.assertFalse(any("grhsim.partition" in op.get("attrs", {})
                                  for op in explicit["graphs"][0]["ops"]))
-            self.assertEqual((self.work / "explicit-converted.json").read_bytes(),
-                             (self.work / "explicit-pre-partition.json").read_bytes())
+            pre_partition = json.loads((self.work / "explicit-pre-partition.json").read_text())
+            metadata = pre_partition["graphs"][0]["metadata"]
+            self.assertIn("grhsim.computeCommitSplit", metadata)
+            self.assertNotIn("grhsim.computePartitioned", metadata)
         identity = json.loads((model / "generation-identity.json").read_text())
         self.assertEqual(identity["kind"], "original-firrtl-mixed")
         self.assertTrue(identity["ingest_dependencies"])
         self.assertIn("source_0", identity["inputs"])
-        self.assertIn("requested=" + ("prefer" if checkpoints else "off"),
-                      identity["firrtl_node_policy"]["grhsim.nonsinkHintStats"])
+        self.assertIs(identity["firrtl_node_policy"]["grhsim.computePartitioned"], True)
         (self.work / "driver.cpp").write_text("""#include "model/grhsim_SimTop.hpp"
 #include <cassert>
 int main(){GrhSIM_SimTop m;m.init();for(unsigned a=0;a<256;++a){m.a=a;m.eval();assert(m.y==(((a^165)+3)&255));}}

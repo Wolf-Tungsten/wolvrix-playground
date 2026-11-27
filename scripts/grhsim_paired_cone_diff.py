@@ -46,7 +46,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import csv
-import gc
 import json
 import random
 import re
@@ -58,15 +57,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from benchmark_grhsim_ir import digest  # noqa: E402
-from grhsim_bit_update_census import check_dynamic  # noqa: E402
-from grhsim_bucket_dyn_price import attribute_op_modules, BUCKET_MODULES  # noqa: E402
-from grhsim_declared_pack_census import declared_names  # noqa: E402
+from grhsim_bucket_dyn_price import BUCKET_MODULES  # noqa: E402
 from grhsim_grh_reader import GraphReader, READ_KINDS, attribute, logical_type  # noqa: E402
 from grhsim_gsim_module_compare import (  # noqa: E402
-    check_grhsim_counts, match_anchor_sets, match_report, normalize_name,
+    check_grhsim_counts, match_anchor_sets, normalize_name,
 )
 from grhsim_residual_write_cones import (  # noqa: E402
-    READS, cone, semantic_fingerprints, unit_index,
+    READS, cone,
 )
 
 REG_WRITE_KIND = "core.state.regWrite"
@@ -109,7 +106,6 @@ M_XO_CLASSES = ["owner_(reg-to-mem)", "owner_(packed)", "owner_(events)",
 M_XG_CLASSES = ["node_ref_unpaired", "pad", "when_reshape", "memory_port",
                 "other"]
 
-EXPECTED_GSIM_NON_MEMORY = 2708079
 EXPECTED_ENDPOINT = (240349, 99996, 100001, "0x80000c0c")
 
 _CONST_RE = re.compile(r"^(?:(\d+))?'([sS]?)([bBdDhHoO])([0-9a-fA-FxzXZ?_-]+)$")
@@ -163,93 +159,8 @@ def parse_gsim_int(text, width):
 
 
 def load_grhsim_final(path, top=None):
-    """Load native graph indexes, or the frozen legacy diagnostic arrays."""
     log(f"grhsim: loading {path}")
-    model = json.loads(Path(path).read_bytes())
-    if "graphs" in model or "ops" in model:
-        return GraphReader(model, top)
-    strings = model["strings"]
-    counts_ok, counts_checks = full_counts_check(model)
-    fingerprints = semantic_fingerprints(model)
-    declared = declared_names(model)
-    types = {row[0]: row for row in model["types"]}
-
-    op_module, _value_named_module, _owner, aux = attribute_op_modules(model)
-
-    n_states = len(model["states"])
-    state_name = aux["state_name"]
-    state_width = [0] * (n_states + 1)
-    state_is_array = [False] * (n_states + 1)
-    state_origin = [0] * (n_states + 1)
-    for row in model["states"]:
-        sid, type_idx = row[0], row[2]
-        trow = types[type_idx]
-        state_is_array[sid] = trow[2] == "array"
-        state_width[sid] = trow[3] if trow[2] == "logic" else 0
-        if len(row) > 3:
-            state_origin[sid] = row[3]
-
-    n_values = len(model["values"])
-    value_name = aux["value_name"]
-    value_width = [0] * (n_values + 1)
-    value_sign = [False] * (n_values + 1)
-    for row in model["values"]:
-        vid, type_idx = row[0], row[1]
-        trow = types[type_idx]
-        value_width[vid] = trow[3] if trow[2] == "logic" else 0
-        value_sign[vid] = trow[4] if trow[2] == "logic" else False
-
-    operations = {op[0]: op for op in model["operations"]}
-    kinds = {oid: strings[op[1] - 1] for oid, op in operations.items()}
-    producer = {}
-    writes = defaultdict(list)
-    latch_only = 0
-    for oid, op in operations.items():
-        for vid in op[5]:
-            if vid in producer:
-                raise ValueError("duplicate value producer")
-            producer[vid] = oid
-        kind = kinds[oid]
-        if kind in (REG_WRITE_KIND, "core.state.latchWrite"):
-            if not op[6] or op[6][0][0] != "state" or len(op[4]) < 2:
-                raise ValueError("invalid regWrite")
-            if kind == REG_WRITE_KIND:
-                writes[op[6][0][1]].append(op[4][1])
-            else:
-                latch_only += 1
-
-    inputs = [strings[row[1] - 1] for row in model["inputs"]]
-    kept = {
-        "strings": strings,
-        "origins": {row[0]: row for row in model.get("origins", [])},
-        "mappings": model["mappings"],
-        "counts_checks": counts_checks,
-        "counts_ok": counts_ok,
-        "fingerprints": fingerprints,
-        "declared": declared,
-        "state_name": state_name,
-        "state_width": state_width,
-        "state_is_array": state_is_array,
-        "state_origin": state_origin,
-        "value_name": value_name,
-        "value_width": value_width,
-        "value_sign": value_sign,
-        "operations": operations,
-        "kinds": kinds,
-        "op_operands": aux["op_operands"],
-        "op_refs": aux["op_refs"],
-        "op_module": op_module,
-        "producer": producer,
-        "writes": writes,
-        "latch_only_writes": latch_only,
-        "inputs": inputs,
-        "n_ops": aux["n_ops"],
-        "counts": dict(model["counts"]),
-    }
-    del model
-    log(f"grhsim: states={n_states} values={n_values} ops={kept['n_ops']} "
-        f"peak RSS {peak_rss_gb():.1f} GiB")
-    return kept
+    return GraphReader(json.loads(Path(path).read_bytes()), top)
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +181,7 @@ class GsimGraph:
 
 
 def load_gsim(path):
-    """Parse the PreCoarsen export and reduce it to compact interned trees."""
+    """Read the GSIM graph export as compact interned assignment trees."""
     log(f"gsim: loading {path}")
     payload = json.loads(Path(path).read_bytes())
     nodes = payload["nodes"]
@@ -300,6 +211,8 @@ def load_gsim(path):
         trees = []
         dst_ref = None
         for tree in raw_trees:
+            if tree is None:
+                continue
             flat = tree["nodes"]
             root = tree.get("root", -1)
             compact = []
@@ -323,7 +236,7 @@ def load_gsim(path):
                 ref = compact[root][4]
                 if ref and ref != name:
                     dst_ref = ref
-            if keep:
+            if keep and root != -1:
                 trees.append((root, tuple(compact)))
         graph.nodes[name] = [ntype, width, tuple(trees) if keep else None]
         if ntype == "NODE_REG_SRC":
@@ -508,9 +421,6 @@ class NativeGrhSignatures:
             return children[0]
         if kind == "grh.mux":
             return pool.select(width, children[:1], children[1:2], children[2])
-        if kind == "grhsim.prioritySelect":
-            n = (len(children) - 1) // 2
-            return pool.select(width, children[:n], children[n:2*n], children[-1])
         if kind == "grh.sliceStatic":
             return pool.node("slice", width, children, (int(params["sliceStart"]), int(params["sliceEnd"])))
         if kind in ("grh.sliceDynamic", "grh.sliceArray"):
@@ -667,12 +577,13 @@ class GsimSignatures:
             return [(name, i, tree[0]) for i, tree in enumerate(self.graph.nodes[name][2])]
         row = self.row(location)
         op = self.graph.op_names[row[0]]
+        children = [(name, tid, child) for child in row[3] if child is not None]
         if op == "OP_EMPTY" and row[4] is not None:
             if self.leaf(row[4], row[1]) is not None:
                 return []
             ref = self.root(row[4])
-            return [ref] + [(name, tid, c) for c in row[3]]
-        return [(name, tid, c) for c in row[3]]
+            return [ref] + children
+        return children
 
     def sig(self, root):
         active = set()
@@ -733,6 +644,9 @@ class GsimSignatures:
             return pool.add("const", width, (parsed[0],)) if parsed else pool.add("gsim_const", width, (sval,))
         if op == "OP_PAD" and len(child) == 1:
             return child[0]
+        if None in children:
+            missing = tuple(index for index, value in enumerate(children) if value is None)
+            return pool.node("gsim:" + op, width, child, (vals, missing))
         if op in ("OP_WHEN", "OP_MUX") and len(child) == 3:
             return pool.select(width, child[:1], child[1:2], child[2])
         if op == "OP_BITS" and len(vals) == 2:
@@ -929,8 +843,11 @@ def independent_gsim(root, engine):
             constant = parse_gsim_int(sval or "0", width)
             result = add("const", (constant[0],)) if constant else add("gsim_const", (sval,))
         else:
-            args = [visit((loc[0], loc[1], c)) for c in children]
-            if op == "OP_PAD" and len(args) == 1:
+            args = [visit((loc[0], loc[1], c)) for c in children if c is not None]
+            if None in children:
+                missing = tuple(index for index, value in enumerate(children) if value is None)
+                result = add("gsim:" + op, (vals, missing), args)
+            elif op == "OP_PAD" and len(args) == 1:
                 result = args[0]
             elif op in ("OP_WHEN", "OP_MUX") and len(args) == 3:
                 tail = pool.keys[args[2]]
@@ -1287,10 +1204,10 @@ def native_paired_report(reader, graph, execution=None):
             unlinked["no_writer" if not writers else "multiple_writers"] += 1
             continue
         writer = reader.ops[writers[0]]
-        if writer["kind"] not in ("grhsim.write", "grhsim.writeMask"):
+        if writer["kind"] not in ("grhsim.registerWritePort", "grhsim.registerWriteMaskPort"):
             unlinked["unsupported_writer"] += 1
             continue
-        if len(writer["in"]) != (3 if writer["kind"] == "grhsim.write" else 4):
+        if len(writer["in"]) != (3 if writer["kind"] == "grhsim.registerWritePort" else 4):
             raise ValueError(f"malformed native writer {writers[0]!r}")
         groot = se.root(destinations.get(pair["gsim"]))
         if groot is None:
@@ -1334,128 +1251,40 @@ def native_paired_report(reader, graph, execution=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("gsim-json", "grhsim-final", "grhsim-pre", "grhsim-dynamic",
-                 "model-dir", "run1", "run2", "out-dir"):
-        parser.add_argument("--" + name, type=Path, required=name in ("gsim-json", "grhsim-final", "out-dir"))
-    parser.add_argument("--static-only", action="store_true", help="native GRH data-cone report without legacy dynamic gates")
-    parser.add_argument("--native", action="store_true", help="native static report with optional bound native execution counts")
+    parser = argparse.ArgumentParser(description="Compare GRH and gsim register data cones")
+    for name in ("gsim-json", "grhsim-final", "out-dir"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("model-dir", "run1", "run2"):
+        parser.add_argument("--" + name, type=Path)
     parser.add_argument("--gsim-sha256", required=True)
-    parser.add_argument("--sample-verify", type=int, default=100)
-    parser.add_argument("--sample-seed", type=int, default=20260928)
-    parser.add_argument("--g2-reference", type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     output = args.out_dir.resolve()
     if not output.is_relative_to(root / "ptmp") or output.exists():
         parser.error("output must be a new directory under repository ptmp")
-    if args.sample_verify < 100:
-        parser.error("G4 requires at least 100 pairs")
-    native = args.static_only or args.native
-    if args.static_only and any((args.model_dir, args.run1, args.run2)):
-        parser.error("use --native for native execution pricing; --static-only does not consume counters")
-    if not native:
-        for name in ("grhsim_pre", "grhsim_dynamic", "model_dir", "run1", "run2"):
-            if getattr(args, name) is None:
-                parser.error("frozen dynamic gate requires --" + name.replace("_", "-"))
+    counter_inputs = (args.model_dir, args.run1, args.run2)
+    if any(counter_inputs) and not all(counter_inputs):
+        parser.error("dynamic pricing requires --model-dir, --run1 and --run2")
+    hashes = {"gsim_json": digest(args.gsim_json), "grhsim_final": digest(args.grhsim_final)}
+    if hashes["gsim_json"] != args.gsim_sha256:
+        raise ValueError("gsim input hash differs from expected input")
+    reader = load_grhsim_final(args.grhsim_final)
+    execution = None
+    if all(counter_inputs):
+        from grhsim_execution_counts import NativeExecutionCounts
+        execution = NativeExecutionCounts(reader, *counter_inputs)
+    report = native_paired_report(reader, load_gsim(args.gsim_json), execution=execution)
+    report["inputs_sha256"] = hashes
     output.mkdir(parents=True)
-    sys.setrecursionlimit(20000)
-    start = time.monotonic()
-    if native:
-        hashes = {"gsim_json": digest(args.gsim_json), "grhsim_final": digest(args.grhsim_final)}
-        if hashes["gsim_json"] != args.gsim_sha256:
-            raise ValueError("gsim input hash differs from expected input")
-        reader = load_grhsim_final(args.grhsim_final)
-        if not isinstance(reader, GraphReader):
-            raise ValueError("--static-only requires native GRH JSON")
-        execution = None
-        if any((args.model_dir, args.run1, args.run2)):
-            if not all((args.model_dir, args.run1, args.run2)):
-                raise ValueError("native execution pricing requires --model-dir, --run1 and --run2")
-            from grhsim_execution_counts import NativeExecutionCounts
-            execution = NativeExecutionCounts(reader, args.model_dir, args.run1, args.run2)
-        report = native_paired_report(reader, load_gsim(args.gsim_json), execution=execution)
-        report["inputs_sha256"] = hashes
-        (output / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-        dynamic = report["dynamic"]
-        description = (f"{dynamic['union_compute_visits']} union compute visits; "
-                       f"{dynamic['evals']} eval calls" if dynamic["available"] else dynamic["reason"])
-        text = (f"# Native GRH paired data cones\n\n{len(report['linked_pairs'])} linked strict pairs.\n\n"
-                f"{report['limitations']}\n\nDynamic: {description}\n")
-        (output / "summary.md").write_text(text)
-        print(text, flush=True)
-        return
-    hashes = {name: digest(getattr(args, name)) for name in
-              ("gsim_json", "grhsim_final", "grhsim_dynamic")}
-    if hashes["gsim_json"] != args.gsim_sha256 or hashes["grhsim_final"] != hashes["grhsim_dynamic"]:
-        raise ValueError("G1a input hashes differ from registered inputs")
-    grh = load_grhsim_final(args.grhsim_final)
-    if isinstance(grh, GraphReader):
-        raise ValueError("this frozen dynamic-counter gate requires legacy mappings; "
-                         "use the native GRH cone reader for structural diagnostics, "
-                         "and do not reuse legacy dynamic IDs on a new graph")
-    log("loading pre-partition for semantic identity gate")
-    pre = json.loads(args.grhsim_pre.read_bytes())
-    pre_identity = semantic_fingerprints(pre) == grh["fingerprints"]
-    pre_strings = pre["strings"] == grh["strings"][:len(pre["strings"])]
-    del pre
-    gc.collect()
-    fires, cycles, dynamic = check_dynamic({"mappings": grh["mappings"]}, args.run1, args.run2, args.model_dir)
-    dynamic.update(dynamic_identity(args.run1, args.run2))
-    units, owners = unit_index({"mappings": grh["mappings"]})
-    execs = {o: fires[u] for o, u in owners.items()}
-    graph = load_gsim(args.gsim_json)
-    gitems = [(n, w) for n, w, _d in graph.reg_src]
-    ritems = [(n, grh["state_width"][sid]) for sid, n in enumerate(grh["state_name"])
-              if sid and not grh["state_is_array"][sid] and not n.startswith("__event_")]
-    groups, ug, ur = match_anchor_sets(gitems, ritems)
-    group_report = match_report(groups, ug, ur, sum(w for n, w in gitems), sum(w for n, w in ritems))
-    pairs, gkeys, rkeys, remainders = member_pairs(groups)
-    paired_bits = sum(p["width"] for p in pairs)
-    pairing = {"groups": len(groups), "group_coverage": group_report["coverage"],
-               "pairs": len(pairs), "paired_bits": paired_bits,
-               "gsim_total_bits": sum(w for n, w in gitems), "grhsim_total_bits": sum(w for n, w in ritems),
-               "gsim_bit_fraction": paired_bits/sum(w for n, w in gitems),
-               "grhsim_bit_fraction": paired_bits/sum(w for n, w in ritems),
-               "group_members_not_paired": remainders,
-               "grhsim_paired_declared": sum(p["grhsim"] in grh["declared"] for p in pairs)}
-    pool = Signatures()
-    ge, se = GrhSignatures(grh, rkeys, pool), GsimSignatures(graph, gkeys, pool)
-    log(f"matching {len(pairs)} strict pairs, {paired_bits} bits")
-    metrics, g4, g5, links = analyze_pairs(pairs, grh, graph, ge, se, execs, cycles, output, args.sample_verify, args.sample_seed)
-    metrics["M-pair"] = pairing
-    gates = {
-        "G1a": {"pass": pre_identity and pre_strings and grh["counts_ok"] and graph.non_memory == EXPECTED_GSIM_NON_MEMORY,
-                 "hashes": hashes, "pre_semantic_arrays_equal": pre_identity, "pre_strings_prefix_equal": pre_strings,
-                 "counts": grh["counts_checks"], "gsim_non_memory": graph.non_memory},
-        "G1b": {"pass": True, "endpoint": EXPECTED_ENDPOINT, "counter_rows": dynamic["rows"],
-                 "all_counter_fields_equal": True},
-        "G3": {"pass": len(units) == len(fires) and sum(execs.values()) == dynamic["compute_execs"],
-                **dynamic, "missing_units": len(units - fires.keys()), "orphan_units": len(fires.keys() - units),
-                "cone_ops_without_counter": 0},
-        "G4": g4, "G5": g5,
-        "G6": {"pass": min(pairing["gsim_bit_fraction"], pairing["grhsim_bit_fraction"]) >= .8,
-                "cone_dynamic_fraction": metrics["M-cone-cover"]["dynamic_fraction"],
-                "scope_limited_below_30_percent": metrics["M-cone-cover"]["dynamic_fraction"] < .3},
-    }
-    summary = {"schema": 2, "gates": gates, "metrics": metrics, "context": {
-        "grh_counts": grh["counts"], "gsim_nodes": len(graph.nodes),
-        "gsim_enodes_stored": graph.total_enodes, "gsim_cycle_edges": len(se.cycle_edges),
-        "links": links, "signature_count": len(pool.keys)-1,
-        "grh_stats": dict(ge.stats), "cycles": cycles, "compute_units": len(units)}}
-    if args.g2_reference:
-        old = json.loads(args.g2_reference.read_text())
-        old["gates"].pop("G2", None)
-        equal = json.dumps(old, sort_keys=True) == json.dumps(summary, sort_keys=True)
-        artifacts = {name: digest(output / name) == digest(args.g2_reference.parent / name)
-                     for name in ("pairs.tsv", "sample_roots.json")}
-        gates["G2"] = {"pass": equal and all(artifacts.values()), "summary_equal": equal, "artifacts": artifacts}
-    else:
-        gates["G2"] = {"pass": None, "note": "pending independent second full run"}
-    (output / "summary.json").write_text(json.dumps(summary, sort_keys=True, indent=1) + "\n")
-    failures = [k for k, v in gates.items() if v["pass"] is False]
-    log(f"done in {time.monotonic()-start:.2f}s; peak RSS {peak_rss_gb():.2f} GiB; failures={failures}")
-    return int(bool(failures))
+    (output / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    dynamic = report["dynamic"]
+    description = (f"{dynamic['union_compute_visits']} union compute visits across "
+                   f"{dynamic['evals']} eval calls" if dynamic["available"] else dynamic["reason"])
+    text = (f"# GRH and gsim paired data cones\n\n{len(report['linked_pairs'])} linked strict pairs.\n\n"
+            f"{report['limitations']}\n\n{description}\n")
+    (output / "summary.md").write_text(text)
+    print(text, flush=True)
+    return 0
 
 
 if __name__ == "__main__":

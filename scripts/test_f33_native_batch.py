@@ -126,7 +126,7 @@ class NativeBatchTests(unittest.TestCase):
             before = self.work / f'r4-{index}-before.json'
             after = self.work / f'r4-{index}-after.json'
             checked(member.store_json(design='design.main', output=str(before)), 'save R4')
-            diagnostic = member.run_pass('grhsim-dialect-translate', design='design.main', top='top',
+            diagnostic = member.run_pass('grh-to-grhsim', design='design.main', top='top',
                                          logic_domain='2state')
             with self.assertRaisesRegex(RuntimeError, 'fourth dead-code-elim'):
                 checked(diagnostic, 'successor support gate')

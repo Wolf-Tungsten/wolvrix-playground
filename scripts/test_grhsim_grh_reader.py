@@ -32,7 +32,7 @@ class Fixture:
         self.op("one", "grh.constant", out="one_value", attrs={"constValue": "8'h1"})
         self.op("read", "grh.registerReadPort", out="current", attrs={"regSymbol": "q"})
         self.op("xor", "grh.bitXor", ["current", "one_value"], "next")
-        self.op("write", "grhsim.writeMask", ["fire", "enable", "next", "one_value"],
+        self.op("write", "grhsim.registerWriteMaskPort", ["fire", "enable", "next", "one_value"],
                 attrs={"regSymbol": "q"})
 
     def input(self, name, width):
@@ -127,7 +127,7 @@ class ReaderTests(unittest.TestCase):
             fixture.op(name, "grh.registerDecl", attrs={"width": 8, "domain": "2state"})
             fixture.op(f"read{index}", "grh.registerReadPort", out=f"current{index}", attrs={"regSymbol": name})
             fixture.op(f"xor{index}", "grh.bitXor", [f"current{index}", "one_value"], f"next{index}")
-            fixture.op(f"write{index}", "grhsim.writeMask", ["fire", "enable", f"next{index}", "one_value"],
+            fixture.op(f"write{index}", "grhsim.registerWriteMaskPort", ["fire", "enable", f"next{index}", "one_value"],
                        attrs={"regSymbol": name})
         return fixture
 
@@ -149,7 +149,7 @@ class ReaderTests(unittest.TestCase):
 
     def test_native_families_do_not_equate_effects_or_missing_writers(self):
         fixture = self.family_fixture()
-        fixture.op("call", "grhsim.dpiCall", ["fire", "enable"], "call_value")
+        fixture.op("call", "grhsim.dpicCall", ["fire", "enable"], "call_value")
         fixture.graph["ops"][-2]["in"][2] = "call_value"
         family = native_family_report(fixture.model)["families"][0]
         self.assertFalse(family["isomorphic"])
@@ -226,7 +226,7 @@ class ReaderTests(unittest.TestCase):
 
     def test_native_pair_report_rejects_multiple_writer_inference(self):
         fixture = Fixture()
-        fixture.op("write2", "grhsim.write", ["fire", "enable", "next"], attrs={"regSymbol": "q"})
+        fixture.op("write2", "grhsim.registerWritePort", ["fire", "enable", "next"], attrs={"regSymbol": "q"})
         report = native_paired_report(GraphReader(fixture.model), gsim_fixture())
         self.assertEqual(report["linked_pairs"], [])
         self.assertEqual(report["unlinked"], {"multiple_writers": 1})
@@ -270,16 +270,14 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing value producer"):
             NativeGrhSignatures(reader, {}, Signatures()).sig_value("unused_alias")
 
-    def test_native_loader_summary_and_checkpoint_preference(self):
+    def test_conversion_checkpoint_summary(self):
         work = self.directory()
         (work / "grhsim").mkdir()
         fixture = Fixture()
-        path = work / "grhsim/post_conversion.json"
+        path = work / ROB.CONVERSION_CHECKPOINT
         path.write_text(json.dumps(fixture.model))
         self.assertIsInstance(load_grhsim_final(path), GraphReader)
         self.assertEqual(ROB.grhsim_summary(path)[0]["array_storage_bits"], 64)
-        (work / "grhsim/post_lower.json").write_text("frozen legacy")
-        self.assertEqual(ROB.conversion_checkpoint(work), path)
 
     def test_rob_op_buckets_use_registered_names(self):
         for kind, bucket in {
@@ -289,9 +287,8 @@ class ReaderTests(unittest.TestCase):
             "grh.bitXor": "bitwise_logic",
             "grh.lShr": "shift",
             "grh.aShr": "shift",
-            "grhsim.writeArrayMask": "state_reg_access",
-            "grhsim.dpiCall": "special",
-            "core.compute.xor": "bitwise_logic",
+            "grhsim.registerWriteArrayMaskPort": "state_reg_access",
+            "grhsim.dpicCall": "special",
             "kXor": "other",
         }.items():
             with self.subTest(kind=kind):
@@ -305,7 +302,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(result["samples"][0]["grhsim_root"][0]["op"], "xor")
         detail = json.loads((work / "cone_q.json").read_text())
         self.assertEqual(detail["grhsim_writes"][0]["in"], ["fire", "enable", "next", "one_value"])
-        self.assertEqual(detail["grhsim_writes"][0]["kind"], "grhsim.writeMask")
+        self.assertEqual(detail["grhsim_writes"][0]["kind"], "grhsim.registerWriteMaskPort")
         self.assertEqual(result["grhsim_compute_distribution"]["median"], 1)
         self.assertEqual(ROB.compare_grh_cones(GraphReader(Fixture().model), gsim_fixture(), [], work)
                          ["totals"], {})

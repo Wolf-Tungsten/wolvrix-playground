@@ -89,6 +89,11 @@ class ResidualConesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tree reference"):
             tree_summary([t])
 
+    def test_missing_branch_and_root_have_no_rhs_node(self):
+        t = tree()
+        t["nodes"][0]["children"].append(None)
+        self.assertEqual(tree_summary([None, t, {**t, "root": -1}])["rhs_enodes"], 3)
+
     def test_register_dst_resolution(self):
         payload = {"nodes": [
             {"name": "dut__DOT__bank_0", "type": "NODE_REG_SRC", "width": 8,

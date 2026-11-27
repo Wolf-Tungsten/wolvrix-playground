@@ -29,17 +29,17 @@ rob-gsim-ir:
 	@mkdir -p "$(ROB_WORK)/gsim"
 	"$(ROB_GSIM)" --supernode-max-size=15 --cpp-max-size-KB=8192 \
 		--sep-mod=__DOT__ --sep-aggr=__DOT__ --dump-json --dump-assign-tree \
-		--dump-stages=InferAllWidth,PreCoarsen --stop-after-stage=PreCoarsen \
+		--dump-stages=InferAllWidth,RemoveDeadNodes3 --stop-after-stage=RemoveDeadNodes3 \
 		--dir "$(ROB_WORK)/gsim" "$(ROB_WORK)/Rob_resolved.fir" \
 		> "$(ROB_WORK)/gsim.log" 2>&1
 
 rob-grhsim:
 	@test -f "$(ROB_WORK)/rtl.f"
-	@mkdir -p "$(ROB_WORK)/grhsim"
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) "$(ROB_REPO)/scripts/wolvrix_xs_grhsim.py" \
+	@mkdir -p "$(ROB_WORK)/grhsim" "$(ROB_WORK)/tmp"
+	TMPDIR="$(ROB_WORK)/tmp" PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) "$(ROB_REPO)/scripts/wolvrix_xs_grhsim.py" \
 		"$(ROB_WORK)/rtl.f" Rob "$(ROB_WORK)/grhsim/flat_grh.json" \
 		"$(ROB_WORK)/grhsim/final.json" "$(ROB_WORK)/grhsim/roundtrip.json" \
-		"$(ROB_WORK)/read_args.txt" info --keep-origins \
+		"$(ROB_WORK)/read_args.txt" info \
 		--dump-post-conversion-json "$(ROB_WORK)/grhsim/post_conversion.json" \
 		--dump-pre-partition-json "$(ROB_WORK)/grhsim/pre_partition.json" \
 		> "$(ROB_WORK)/grhsim.log" 2>&1

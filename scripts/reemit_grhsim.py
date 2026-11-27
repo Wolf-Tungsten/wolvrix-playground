@@ -1,4 +1,4 @@
-"""Resume an ordinary GRH checkpoint, rebuild SinkSchedule and emit C++."""
+"""Resume an ordinary GRH checkpoint, rebuild CommitSchedule and emit C++."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 
 import wolvrix
 
-from grhsim_flow import (FlowOptions, checked, emit_cpp, finish_simulation_graph, simulation_stage,
+from grhsim_flow import (FlowOptions, STAGES, checked, emit_cpp, finish_simulation_graph, simulation_stage,
                          store_checkpoint)
 from grhsim_provenance import capture_generation, write_identity
 
@@ -22,9 +22,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--top", help="top graph; defaults to the unique top in the checkpoint")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--store-checkpoint", action="store_true",
-                        help="write the resumed checkpoint even when the input is already sink-partitioned")
-    parser.add_argument("--mem-write-activate", choices=["on-change", "on-write"], default="on-write")
-    parser.add_argument("--mem-enable-bitmap", choices=["on", "off"], default="on")
+                        help="write the resumed checkpoint even when the input is already commit-partitioned")
     parser.add_argument("--emit-waveform", action="store_true")
     parser.add_argument("--execution-counters", action="store_true", help="diagnostic native operation/site counts; changes generated ABI")
     parser.add_argument("--max-function-lines", type=int, default=1024)
@@ -32,18 +30,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--max-output-file-bytes", type=int, default=4 * 1024**3,
                         help="per-artifact limit, including readable graph and code map")
     parser.add_argument("--max-round", type=int, default=100000)
-    parser.add_argument("--firrtl-nodes", choices=["off", "prefer", "auto"])
-    parser.add_argument("--cost-model", choices=["legacy", "bytes"])
-    parser.add_argument("--nonsink-report")
     parser.add_argument("--max-supernode-nodes", type=int, help="maximum unified nodes per supernode")
-    parser.add_argument("--segment-penalty", type=int)
-    parser.add_argument("--sink-enable-guard-min-size", type=int)
-    parser.add_argument("--mem-min-bytes", type=int)
-    parser.add_argument("--semantic-nodes", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--clone-shared", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--max-clones", type=int)
-    parser.add_argument("--stop-after", choices=["converted", "event-output-split", "nonsink-sink-split",
-                                                "nonsink-partitioned", "sink-partitioned"], default="sink-partitioned")
+    parser.add_argument("--merge-when-size", type=int)
+    parser.add_argument("--merge-trace")
+    parser.add_argument("--stop-after", choices=STAGES, default=STAGES[-1])
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     flow = args.flow.resolve()
@@ -75,40 +65,31 @@ def main() -> int:
         progress("checkpoint loaded")
         info = session.graph_metadata(design="design.main", top=args.top)
         top, metadata = info["symbol"], info["metadata"]
-        options = FlowOptions.from_metadata(metadata)
+        options = FlowOptions()
         for field in dataclasses.fields(options):
-            if hasattr(args, field.name) and getattr(args, field.name) is not None:
+            if getattr(args, field.name) is not None:
                 setattr(options, field.name, getattr(args, field.name))
-        if args.sink_enable_guard_min_size is not None:
-            options.enable_guard_min_size = args.sink_enable_guard_min_size
         stage = simulation_stage(metadata)
-        # Do not erase owners/clones or silently accept changed partition
-        # settings on a later checkpoint. Resume from the stage that owns them.
-        if stage in ("nonsink-partitioned", "sink-partitioned"):
-            original = FlowOptions.from_metadata(metadata)
-            if options.nonsink_options() != original.nonsink_options():
-                parser.error("Changed activity options require the nonsink-sink-split checkpoint")
-        if stage in ("nonsink-sink-split", "nonsink-partitioned", "sink-partitioned"):
-            if options.mem_min_bytes != int(metadata["grhsim.memMinBytes"]):
-                parser.error("Changed mem-min-bytes requires the event-output-split checkpoint")
+        if stage in ("compute-partitioned", "commit-partitioned"):
+            if any(getattr(args, field.name) is not None for field in dataclasses.fields(options)):
+                parser.error("Compute options require a checkpoint at or before compute-commit-split")
         finish_simulation_graph(session, design="design.main", top=top, options=options, stop_after=args.stop_after)
         progress("schedule ready")
-        # A sink-partitioned checkpoint already contains the complete graph
+        # A commit-partitioned checkpoint already contains the complete graph
         # state needed by the emitter.  Re-saving a multi-gigabyte JSON after
-        # rebuilding its revision-local SinkSchedule only duplicates work and
+        # rebuilding its revision-local CommitSchedule only duplicates work and
         # can dominate a checkpoint re-emit.  Keep the old artifact-producing
         # behavior for earlier stages, and allow callers to request the
         # redundant write explicitly when they need a fresh checkpoint file.
-        if stage != "sink-partitioned" or args.store_checkpoint:
+        if stage != "commit-partitioned" or args.store_checkpoint:
             store_checkpoint(session, flow / "xiangshan_grhsim.json", design="design.main", top=top)
-        if args.stop_after == "sink-partitioned":
+        if args.stop_after == "commit-partitioned":
             progress("emit model")
             emit_cpp(session, design="design.main", top=top, output=flow / "model", overwrite=args.overwrite,
                      generation_identity=identity,
                      max_function_lines=args.max_function_lines, max_tu_bytes=args.max_tu_bytes,
                      max_output_file_bytes=args.max_output_file_bytes,
-                     max_round=args.max_round, waveform=args.emit_waveform, mem_write_activate=args.mem_write_activate,
-                     mem_enable_bitmap=args.mem_enable_bitmap == "on", execution_counters=args.execution_counters)
+                     max_round=args.max_round, waveform=args.emit_waveform, execution_counters=args.execution_counters)
             progress("model published")
     print("CHECKPOINT SCREENING ONLY: this timing does not qualify as full SV generation", flush=True)
     return 0

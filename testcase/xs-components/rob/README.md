@@ -18,12 +18,12 @@ make -C testcase/xs-components rob-compare
 原始导出与分析文件均在 `ptmp/xs-components-rob/`：
 
 - `gsim/Rob_0InferAllWidth.json`：gsim 推导位宽后、优化前。
-- `gsim/Rob_PreCoarsen.json`：gsim 全部语义优化后、分图前，含 assignTree。
-- `grhsim/post_lower.json`：独立 GrhSIM IR lower 后。
-- `grhsim/pre_partition.json`：GrhSIM 语义优化后、第二轮 CPU mapping 前。
+- `gsim/Rob_1RemoveDeadNodes3.json` 保存 GSIM 分图前的节点及 assignTree。
+- `grhsim/post_conversion.json` 为 `grh-to-grhsim` 转换结果。
+- `grhsim/pre_partition.json` 为 Event/Output 与 Compute/Commit 剥离后的 checkpoint。
 - `grhsim/final.json`：最终 IR；与 roundtrip.json 逐字节一致。
 
-GrhSIM 使用当前 CPU 管线，开启 row-constant-fill、OR-write-merge、migrate-boundary-ops、demonitor-redundant。整机动态 profile 的 ID 不适用于独立模型，因此未使用两个依赖 profile 的调度优化；这两个优化不改寄存器与计算语义。
+`rob-compare` 和 `rob-report` 生成的报告位于 `ptmp/xs-components-rob/analysis/report.md`。
 
 ## 聚合 RTL 与 CoreMark 100k 回放（2026-10-22）
 

@@ -184,7 +184,7 @@ def observe_sv(args, top):
         session.log_level = "info"
         checked(timed(f"{top} load SV observation", lambda: session.read_json_file(str(adapted))), "load SV observation")
         checked(session.run_pass("grh.verify", design="design.main"), "verify SV observation")
-        options = FlowOptions(firrtl_nodes="off")
+        options = FlowOptions()
         finish_simulation_graph(session, design="design.main", top=top, options=options)
         variant = work / "sv-observed"
         variant.mkdir(exist_ok=True)
@@ -390,7 +390,7 @@ def generate(args, top):
     mixed = create_manifest(args.firrtl, top=top, enabled_layers=LAYERS,
         include_dirs=args.include_dir, resource_roots=args.include_dir, defines=["DIFFTEST"])
     (work / "sources.json").write_text(json.dumps(mixed, indent=2) + "\n")
-    options = FlowOptions(firrtl_nodes="off")
+    options = FlowOptions()
     identity = capture_generation("xs-firrtl-component-compare", inputs={
         "firrtl": args.firrtl, **{f"sv_{i}": path for i, path in enumerate(sv)}},
         configuration={"top": top, "mixed": mixed, "flow": asdict(options)})
@@ -417,7 +417,7 @@ def generate(args, top):
             store_checkpoint(session, base, design="design.main", top=top)
             (work / f"{language}-ports.json").write_text(json.dumps(port_values(base), indent=2) + "\n")
             finish_simulation_graph(session, design="design.main", top=top, options=options,
-                                    stop_after="nonsink-sink-split")
+                                    stop_after="compute-commit-split")
             common = work / f"{language}-common.json"
             store_checkpoint(session, common, design="design.main", top=top)
             common_identity = file_identity(common)

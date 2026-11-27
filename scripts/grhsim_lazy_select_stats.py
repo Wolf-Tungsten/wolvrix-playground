@@ -17,7 +17,7 @@ import time
 
 PURE = set("""
 grh.constant grh.assign grh.add grh.sub grh.mul grh.div grh.mod grh.bitAnd grh.bitOr grh.bitXor grh.bitXnor
-grh.logicAnd grh.logicOr grh.bitNot grh.logicNot grh.mux grhsim.bitSelect grhsim.prioritySelect
+grh.logicAnd grh.logicOr grh.bitNot grh.logicNot grh.mux
 grh.eq grh.ne grh.caseEq grh.caseNe grh.wildcardEq grh.wildcardNe grh.lt grh.le grh.gt grh.ge
 grh.shl grh.lShr grh.aShr grh.reduceAnd grh.reduceNand grh.reduceOr grh.reduceNor
 grh.reduceXor grh.reduceXnor grh.concat grh.replicate grh.sliceStatic grh.sliceDynamic
@@ -56,8 +56,6 @@ def main():
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-id", type=int, default=18_000_000)
-    parser.add_argument("--all-owners", action="store_true", help="include nonsink general owners; Event/Output remain excluded")
-    parser.add_argument("--include-bool-bitselect", action="store_true")
     args = parser.parse_args()
     started = time.monotonic()
     size = args.max_id + 1
@@ -78,9 +76,6 @@ def main():
     kinds = {"": 0}
     owners = {(): 0}
     value_count = 0
-    select_kinds = {"grh.mux", "grhsim.prioritySelect"}
-    if args.include_bool_bitselect:
-        select_kinds.add("grhsim.bitSelect")
 
     with (args.model / "code-map.json").open("rb") as stream, mmap.mmap(
             stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -130,11 +125,8 @@ def main():
             if item["elided"] or (name in LEAF_ROOTS and result[op] and not scalar[result[op]]):
                 for value in args_in:
                     pinned[value] = 1
-            is_general_owner = len(key) == 3 and key[0] == "general"
-            owner_allowed = is_general_owner and (args.all_owners or key[1] != "nonsink")
-            if eligible[op] and name in select_kinds and owner_allowed:
-                if name != "grhsim.bitSelect" or (scalar[result[op]] == 2 and all(scalar[v] == 2 for v in args_in)):
-                    roots.append(op)
+            if eligible[op] and name == "grh.mux" and len(key) == 2 and key[0] == "compute":
+                roots.append(op)
             if len(op_ids) % 1_000_000 == 0:
                 print(f"operations {len(op_ids):,}", flush=True)
 
@@ -151,7 +143,7 @@ def main():
         for root in roots:
             name = names[kind[root]]
             args_in = inputs[begin[root]:begin[root] + count[root]]
-            conditional = args_in[1:]  # mux/bitSelect arms, later priority conditions and all arms/default
+            conditional = args_in[1:]  # mux arms
             local = set()
             stack = [(value, 1) for value in conditional]
             while stack:
@@ -194,7 +186,7 @@ def main():
         any_functions = all_functions = 0
         helper_top = []
         owner_function_stats = {}
-        for raw in records(data, "functions", "nonsink_functions", "name"):
+        for raw in records(data, "functions", "compute_functions", "name"):
             item = json.loads(raw)
             ops = [int(op[1:]) for op in item["operations"]]
             ops = [op for op in ops if emitted[op]]
@@ -222,8 +214,7 @@ def main():
         "model": str(args.model), "profile": str(args.profile),
         "elapsed_seconds": time.monotonic() - started,
         "coverage_definition": "Union of emitted pure scalar<=64 producers (scalar operands too), exactly one graph operand use, same execution owner, no named storage/snapshot, conservative leaf terminal pins; depth<=64/nodes<=4096 per select. Conditional operands exclude first condition. This is static movable coverage, not dynamically skipped work.",
-        "all_owners": args.all_owners, "include_bool_bitselect": args.include_bool_bitselect,
-        "owner_scope": "all three-component general owners" if args.all_owners else "three-component general sink owners",
+        "owner_scope": "Compute SuperNodes",
         "sample_envelope_caveat": "Any-touched/half-covered samples price whole helpers, including unavoidable work. Even all-covered helper samples do not imply all their runtime disappears: one branch still executes and control overhead is added.",
         "values": value_count, "operations": len(op_ids), "roots": len(roots),
         "movable_producer_union": sum(moved_by_kind.values()), "max_depth": max_depth,

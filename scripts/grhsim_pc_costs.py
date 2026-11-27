@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from grhsim_cpu_profile import read_profile, six_phase_category, symbols
+from grhsim_cpu_profile import phase_category, read_profile, symbols
 
 
 def instruction(line):
@@ -286,7 +286,7 @@ def describe(args):
                 if address in sampled:
                     name, count = sampled[address]
                     found.add(address)
-                    kind, phase = bucket(mnemonic, operands), six_phase_category(name)
+                    kind, phase = bucket(mnemonic, operands), phase_category(name)
                     categories.setdefault(phase, Counter())[kind] += count
                     mnemonics[mnemonic] += count
                     rows.append({"symbol": name, "offset": address - names[name][0],

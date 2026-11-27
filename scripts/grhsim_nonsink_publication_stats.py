@@ -150,8 +150,8 @@ def main():
     manifest_bytes = (model / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     expected_functions = {row["name"] for row in manifest["functions"] if NONSINK.fullmatch(row["name"])}
-    metadata = {"nonsink_owners": len(manifest["nonsink_functions"]),
-                "nonsink_operations": sum(len(row["operation_symbols"]) for row in manifest["nonsink_functions"]),
+    metadata = {"nonsink_owners": len(manifest["compute_functions"]),
+                "nonsink_operations": sum(len(row["operation_symbols"]) for row in manifest["compute_functions"]),
                 "functions_including_chunks": len(expected_functions),
                 "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest()}
     sources = list(manifest["sources"])

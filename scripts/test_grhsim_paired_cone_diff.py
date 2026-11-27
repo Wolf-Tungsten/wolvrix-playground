@@ -208,10 +208,14 @@ class TestCrosswalk(unittest.TestCase):
     def test_partial_when_does_not_invent_an_else_value(self):
         c, a, z = self.r.const(1, 1), self.r.const(2), self.r.const(0)
         rop = self.r.op("core.compute.mux", [c, a, z])
-        root = self.g.node("n", [self.g.row("OP_WHEN", children=[1, 2]),
+        root = self.g.node("n", [self.g.row("OP_WHEN", children=[1, 2, None]),
                                  self.g.row("OP_INT", width=1, value="1"),
                                  self.g.row("OP_INT", value="2")])
-        self.compare(rop, root, expected=False)
+        _, engine = self.compare(rop, root, expected=False)
+        other = self.g.node("other", [self.g.row("OP_WHEN", children=[1, None, 2]),
+                                      self.g.row("OP_INT", width=1, value="1"),
+                                      self.g.row("OP_INT", value="2")])
+        self.assertNotEqual(engine.sig(root), engine.sig(other))
 
     def test_memory_address_boundary_is_conservative(self):
         rop = self.r.reg("ram_ext$Memory", array=True)

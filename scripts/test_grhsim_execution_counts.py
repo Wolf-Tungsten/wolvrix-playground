@@ -29,8 +29,8 @@ class ExecutionCountsTests(unittest.TestCase):
         fixture = fixture or Fixture()
         for op in fixture.graph["ops"]:
             if op["kind"] != "grh.registerDecl":
-                op["attrs"]["grhsim.partition"] = {"vs": ["general", "nonsink", "0", "0"]}
-        sites = [{"operation": op["sym"], "category": "writer-sample" if op["kind"].startswith("grhsim.write") else "operation",
+                op["attrs"]["grhsim.partition"] = {"vs": ["commit"] if op["kind"] == "grhsim.registerWritePort" else ["compute", "0", "0"]}
+        sites = [{"operation": op["sym"], "category": "writer-commit" if op["kind"] == "grhsim.registerWritePort" else "operation",
                   "function": "sn_0"} for op in fixture.graph["ops"] if op["kind"] != "grh.registerDecl"]
         snapshot = json.dumps(fixture.model).encode()
         program = {"model.hpp": b"// native test header\n", "tu.cpp": (
@@ -44,7 +44,7 @@ class ExecutionCountsTests(unittest.TestCase):
         for name, raw in program.items():
             (directory / name).write_bytes(raw.replace(b"__GRHSIM_EXECUTION_BINDING__", tag.encode()))
         for name in ("first.tsv", "second.tsv"):
-            counts = [4 if site["category"] == "writer-sample" else 8 for site in sites]
+            counts = [4 if site["category"] == "writer-commit" else 8 for site in sites]
             rows = "".join(f"{index}\t{count}\n" for index, count in enumerate(counts))
             (directory / name).write_text(f"{SCHEMA}\t{tag}\nevals\t3\n{rows}total\t{sum(counts)}\nend\t{len(sites)}\n")
         return fixture.model, directory
@@ -59,7 +59,7 @@ class ExecutionCountsTests(unittest.TestCase):
         summary = counts.summary()
         self.assertTrue(summary["executable_coverage"])
         self.assertEqual(summary["category_visits"]["operation"], 24)
-        self.assertEqual(summary["category_visits"]["writer-sample"], 4)
+        self.assertEqual(summary["category_visits"]["writer-commit"], 4)
         self.assertEqual(summary["compute_operation_visits"], 8)
         self.assertEqual(counts.price({"one", "read", "xor"}), 8)
         with self.assertRaisesRegex(ValueError, "foreign"):
@@ -170,12 +170,12 @@ class ExecutionCountsTests(unittest.TestCase):
             report = counts.summary()
             self.assertEqual(report["evals"], 12)
             self.assertTrue(all(report["category_visits"][category] > 0 for category in
-                                ("operation", "effect", "writer-sample", "writer-commit", "history-write")))
+                                ("operation", "effect", "writer-commit", "deferred-effect")))
             owners = report["operation_visits_by_owner"]
             self.assertTrue(all(any(key.startswith(prefix) for key in owners) for prefix in
-                                ("event", "output", "general/nonsink")))
+                                ("event", "output", "compute")))
             effects = counts.visits["effect"]
-            dpi = [name for name, op in counts.reader.ops.items() if op["kind"] == "grhsim.dpiCall"]
+            dpi = [name for name, op in counts.reader.ops.items() if op["kind"] == "grhsim.dpicCall"]
             random = [name for name, op in counts.reader.ops.items() if op["kind"] == "grhsim.systemFunction"]
             self.assertEqual([effects[name] for name in dpi], [4])
             self.assertEqual([effects[name] for name in random], [12])

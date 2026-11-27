@@ -55,7 +55,7 @@ GRH_BRINGUP_PIPELINE: list[tuple[str, dict]] = [
     ("latch-transparent-read", {}),
     ("hier-flatten", {}),
     ("comb-loop-elim", {"fail_on_true_loop": True}),
-    # grhsim-dialect-translate performs full verification before and after conversion.
+    # grh-to-grhsim performs full verification before and after conversion.
     ("memory-init-check", {}),
 ]
 
@@ -126,26 +126,10 @@ def env_int(name: str, default: int, *, minimum: int = 0, maximum: int = 2147483
     return value
 
 
-def sink_guard_min_size() -> int:
-    return env_int("XS_GRHSIM_SINK_GUARD_MIN", 0)
-
-
-def segment_penalty() -> int:
-    return env_int("XS_GRHSIM_SEGMENT_PENALTY", 1)
-
-
-def semantic_nodes() -> bool:
-    return bool(env_int("XS_GRHSIM_SEMANTIC_NODES", 0, maximum=1))
-
-
 def default_flow_options() -> FlowOptions:
     return FlowOptions(
-        firrtl_nodes=os.environ.get("XS_GRHSIM_FIRRTL_NODES", "auto"),
-        cost_model=os.environ.get("XS_GRHSIM_COST_MODEL", "legacy"),
-        enable_guard_min_size=sink_guard_min_size(),
-        segment_penalty=segment_penalty(),
-        semantic_nodes=semantic_nodes(),
-        max_supernode_nodes=env_int("XS_GRHSIM_MAX_SUPERNODE_NODES", 128, minimum=1),
+        max_supernode_nodes=env_int("XS_GRHSIM_MAX_SUPERNODE_NODES", 35, minimum=1),
+        merge_when_size=env_int("XS_GRHSIM_MERGE_WHEN_SIZE", 5),
     )
 
 
@@ -193,33 +177,21 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--emit-cpp-dir", type=Path)
     parser.add_argument("--overwrite-emit-cpp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--emit-waveform", action="store_true")
-    parser.add_argument("--readable-names", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--source-comments", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--readable-dump", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--readable-frames", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--mem-write-activate", choices=["on-change", "on-write"], default="on-write")
-    parser.add_argument("--mem-enable-bitmap", choices=["on", "off"], default="on")
     parser.add_argument("--max-function-lines", type=int, default=1024,
                         help="actual line limit for every emitted function, including dispatchers")
     parser.add_argument("--max-tu-bytes", type=int, default=1024 * 1024)
     parser.add_argument("--max-output-file-bytes", type=int, default=4 * 1024**3,
                         help="maximum bytes in one generated file (positive uint64)")
     parser.add_argument("--max-round", type=int, default=100000)
-    parser.add_argument("--mem-min-bytes", type=int)
-    parser.add_argument("--clone-shared-compute", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--clone-shared-compute-max-clones", type=int, default=250000)
-    parser.add_argument("--clone-shared-compute-lossy-compare", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--firrtl-nodes", choices=["off", "prefer", "auto"], default=os.environ.get("XS_GRHSIM_FIRRTL_NODES", "auto"))
-    parser.add_argument("--cost-model", choices=["legacy", "bytes"], default=os.environ.get("XS_GRHSIM_COST_MODEL", "legacy"))
-    parser.add_argument("--nonsink-report")
     parser.add_argument("--dump-post-conversion-json", type=Path)
     parser.add_argument("--dump-pre-simplify-json", type=Path,
                         help="SV route only: checkpoint before the simplify stage")
     parser.add_argument("--dump-pre-partition-json", type=Path,
-                        help="optimized, unpartitioned converted graph")
+                        help="checkpoint after Compute/Commit split and before partitioning")
     parser.add_argument("--checkpoint-dir", type=Path, help="store each completed graph stage")
     parser.add_argument("--max-supernode-nodes", type=int, help="maximum unified nodes per supernode")
-    parser.add_argument("--sink-enable-guard-min-size", type=int)
+    parser.add_argument("--merge-when-size", type=int)
+    parser.add_argument("--merge-trace", help="write the Compute partition decisions as TSV")
     args = parser.parse_args(argv)
     if args.sources_manifest and args.dump_pre_simplify_json:
         parser.error("--dump-pre-simplify-json is only supported by the SV route; "
@@ -232,8 +204,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     if not 0 < args.max_output_file_bytes < 2**64:
         parser.error("--max-output-file-bytes must be a positive uint64")
     for name, minimum in (("max_function_lines", 8), ("max_tu_bytes", 1), ("max_round", 1),
-                          ("mem_min_bytes", 0), ("max_supernode_nodes", 1),
-                          ("sink_enable_guard_min_size", 0), ("clone_shared_compute_max_clones", 1)):
+                          ("max_supernode_nodes", 1), ("merge_when_size", 0)):
         value = getattr(args, name)
         if value is not None and not minimum <= value <= 2147483647:
             parser.error(f"--{name.replace('_', '-')} must be in [{minimum},2147483647]")
@@ -324,17 +295,11 @@ def resolve_flat_prefix(path: Path, *, top: str) -> tuple[bool, dict]:
 def main() -> int:
     args = parse_args()
     options = default_flow_options()
-    options.firrtl_nodes = args.firrtl_nodes
-    options.cost_model = args.cost_model
-    options.nonsink_report = args.nonsink_report
-    options.clone_shared = args.clone_shared_compute
-    options.max_clones = args.clone_shared_compute_max_clones
-    options.clone_lossy_compare = args.clone_shared_compute_lossy_compare
-    for name in ("mem_min_bytes", "max_supernode_nodes"):
-        if getattr(args, name) is not None:
-            setattr(options, name, getattr(args, name))
-    if args.sink_enable_guard_min_size is not None:
-        options.enable_guard_min_size = args.sink_enable_guard_min_size
+    if args.max_supernode_nodes is not None:
+        options.max_supernode_nodes = args.max_supernode_nodes
+    if args.merge_when_size is not None:
+        options.merge_when_size = args.merge_when_size
+    options.merge_trace = args.merge_trace
     pipeline = grh_pipeline()
     log("pipeline profile=" + os.environ.get("XS_GRHSIM_PIPELINE_PROFILE", "full"))
     log("configuration " + json.dumps(vars(options), sort_keys=True))
@@ -397,12 +362,10 @@ def main() -> int:
                 write_identity(final_path.with_name(final_path.stem + ".generation-identity.json"), identity)
 
         def checkpoint(stage):
-            if stage == "converted":
-                # No transform separates these explicit dump boundaries.
-                if args.dump_post_conversion_json:
-                    store_checkpoint(session, args.dump_post_conversion_json.resolve(), design="design.main", top=args.top)
-                if args.dump_pre_partition_json:
-                    store_checkpoint(session, args.dump_pre_partition_json.resolve(), design="design.main", top=args.top)
+            if stage == "converted" and args.dump_post_conversion_json:
+                store_checkpoint(session, args.dump_post_conversion_json.resolve(), design="design.main", top=args.top)
+            if stage == "compute-commit-split" and args.dump_pre_partition_json:
+                store_checkpoint(session, args.dump_pre_partition_json.resolve(), design="design.main", top=args.top)
             if args.checkpoint_dir:
                 store_checkpoint(session, args.checkpoint_dir.resolve() / f"{stage}.json", design="design.main", top=args.top)
 
@@ -417,10 +380,7 @@ def main() -> int:
                 generation_identity=identity,
                 overwrite=args.overwrite_emit_cpp, max_function_lines=args.max_function_lines,
                 max_tu_bytes=args.max_tu_bytes, max_round=args.max_round, waveform=args.emit_waveform,
-                max_output_file_bytes=args.max_output_file_bytes,
-                readable_names=args.readable_names, source_comments=args.source_comments,
-                readable_dump=args.readable_dump, readable_frames=args.readable_frames,
-                mem_write_activate=args.mem_write_activate, mem_enable_bitmap=args.mem_enable_bitmap == "on"))
+                max_output_file_bytes=args.max_output_file_bytes))
     if args.roundtrip_verify:
         def verify_roundtrip():
             with wolvrix.Session() as session:
@@ -434,7 +394,7 @@ def main() -> int:
 
         with stage_journal_scope("verification"):
             timed("verify-roundtrip", verify_roundtrip)
-        log("ordinary GRH round trip and SinkSchedule rebuild verified")
+        log("ordinary GRH round trip and CommitSchedule rebuild verified")
     log(f"total done {round((time.perf_counter() - started) * 1000)}ms")
     return 0
 

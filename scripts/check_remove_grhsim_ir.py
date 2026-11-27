@@ -22,8 +22,8 @@ RETIRED_CPP = re.compile(r"\b(?:GrhSimModel|CpuProgram|CpuMapping|lowerGrhToGrhS
                          r"load_grhsim|store_grhsim)|py_list_grhsim_passes)\b")
 RETIRED_SYMBOL = "wolvrix::lib::grhsim::"
 RETIRED_TREES = ("wolvrix/include/grhsim", "wolvrix/lib/grhsim")
-PASS_ORDER = ("grhsim-dialect-translate", "split-event-and-output", "split-nonsink-and-sink",
-              "partition-nonsink", "partition-sink")
+PASS_ORDER = ("grh-to-grhsim", "split-event-output", "split-compute-commit",
+              "partition-compute", "partition-commit")
 
 
 def python_issues(source, name):
@@ -90,7 +90,7 @@ def audit(build, report, model_dir=None):
     objects = sorted(build.glob("CMakeFiles/*/lib/emit/grhsim/*.o"))
     objects += sorted(build.glob("CMakeFiles/*/lib/transform/grhsim/*.o"))
     if not objects:
-        issues.append("no built new-route objects; run test_grhsim_cpu_st_cpp test_grhsim_sink_schedule first")
+        issues.append("no built new-route objects; run test_grhsim_cpu_st_cpp test_grhsim_commit_schedule first")
     for path in objects:
         symbols = subprocess.check_output(["nm", "-C", "-u", str(path)], text=True)
         bad = [line.strip() for line in symbols.splitlines() if RETIRED_SYMBOL in line]

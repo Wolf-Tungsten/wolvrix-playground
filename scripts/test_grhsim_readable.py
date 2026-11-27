@@ -10,19 +10,12 @@ from pathlib import Path
 import wolvrix
 
 from grhsim_flow import FlowOptions, STAGES, checked, finish_simulation_graph
-from wolvrix_xs_grhsim import GRH_PIPELINE
+from wolvrix_xs_grhsim import GRH_PIPELINE, firrtl_canonical_pipeline
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path(os.environ.get("GRHSIM_READABLE_TEST_WORK", ROOT / "ptmp/grhsim-readable/python"))
 TOP = "readable_top"
-VARIANTS = {
-    "default": {},
-    "compact-names": {"readable_names": False},
-    "no-comments": {"source_comments": False},
-    "no-dump": {"readable_dump": False},
-    "compact-frames": {"readable_frames": False},
-}
 
 SOURCE = r"""module readable_alu(input logic clk, en, input logic [7:0] data,
     output logic [7:0] qout, prevout, mixed);
@@ -63,6 +56,24 @@ module readable_top(input logic clk, en, input logic [2:0] addr,
 readable_core core(.clk(clk), .en(en), .addr(addr), .data(data),
     .qout(qout), .prevout(prevout), .mixed(mixed), .mout(mout), .shadowout(shadowout));
 endmodule
+"""
+
+FIRRTL_SOURCE = """FIRRTL version 6.0.0
+circuit firrtl_top :
+  module child :
+    input lhs : UInt<8>
+    input rhs : UInt<8>
+    output result : UInt<8>
+    node mixedPayload = xor(lhs, rhs)
+    connect result, not(mixedPayload)
+  public module firrtl_top :
+    input lhs : UInt<8>
+    input rhs : UInt<8>
+    output result : UInt<8>
+    inst datapath of child
+    connect datapath.lhs, lhs
+    connect datapath.rhs, rhs
+    connect result, datapath.result
 """
 
 DRIVER = r'''#include "model/grhsim_readable_top.hpp"
@@ -126,32 +137,6 @@ class ReadableTest(unittest.TestCase):
             checked(session.read_sv(str(source), out_design="design.main", slang_args=["--top", TOP]), "read hierarchy")
             for name, options in GRH_PIPELINE:
                 checked(session.run_pass(name, design="design.main", **options), name)
-            # Flatten no longer manufactures legacy originModules. Supply
-            # explicit def-site metadata to exercise its optional readable
-            # export contract, independently of frontend source attribution.
-            fixture_json = WORK / "legacy-origins.json"
-            checked(session.store_json(design="design.main", output=str(fixture_json),
-                                       emit_source_locations=True), "store origin fixture")
-            fixture = json.loads(fixture_json.read_bytes())
-            top = next(item for item in fixture["graphs"] if item["symbol"] == TOP)
-            state_origins = {
-                "core$memory": f"{TOP}$core",
-                "core$shadow": f"{TOP}$core",
-                "core$alu$accumulator": f"{TOP}$core$alu",
-                "core$alu$previous": f"{TOP}$core$alu",
-            }
-            annotated_states = set()
-            for operation in top["ops"]:
-                attrs = operation.setdefault("attrs", {})
-                target = attrs.get("regSymbol", {}).get("v", operation.get("sym"))
-                if target in state_origins:
-                    attrs["originModules"] = {"t": "string[]", "vs": [state_origins[target]]}
-                    if operation["kind"] == "grh.registerDecl":
-                        annotated_states.add(target)
-            self.assertEqual(annotated_states, set(state_origins))
-            fixture_json.write_text(json.dumps(fixture))
-            checked(session.load_json_text(json.dumps(fixture), out_design="design.main", replace=True),
-                    "load explicit origin fixture")
             saved_stages = set()
 
             def checkpoint(stage):
@@ -159,18 +144,16 @@ class ReadableTest(unittest.TestCase):
                 checked(session.store_text(design="design.main", output=str(path)), f"store readable {stage}")
                 snapshot = path.read_text()
                 self.assertIn(f'workflow-stage: "{stage}"', snapshot)
-                self.assertIn("six-phase-model:", snapshot)
+                self.assertIn("five-phase-model:", snapshot)
                 self.assertIn("hierarchy.sv", snapshot)
-                if stage == "sink-partitioned":
-                    self.assertIn("status: validated complete=true", snapshot)
+                if stage == "commit-partitioned":
+                    self.assertIn("block[0] priority=0", snapshot)
                 else:
                     self.assertIn("status: unavailable", snapshot)
                 saved_stages.add(stage)
 
             finish_simulation_graph(session, design="design.main", top=TOP,
-                options=FlowOptions(mem_min_bytes=4,
-                                    max_supernode_nodes=4, clone_shared=False,
-                                    enable_guard_min_size=2), checkpoint=checkpoint)
+                options=FlowOptions(max_supernode_nodes=4), checkpoint=checkpoint)
             self.assertEqual(saved_stages, set(STAGES))
             checkpoint_before = WORK / "before.json"
             checked(session.store_json(design="design.main", output=str(checkpoint_before)), "store original JSON")
@@ -186,35 +169,59 @@ class ReadableTest(unittest.TestCase):
             self.assertTrue(any(item["kind"] == "error" for item in errors))
             self.assertFalse(failure.exists())
             self.assertFalse(list(WORK.glob("byte-budget-model.staging-*")))
-            for variant, options in VARIANTS.items():
-                case = WORK / variant
-                case.mkdir(exist_ok=True)
-                model = case / "model"
-                if model.exists():
-                    shutil.rmtree(model)
-                checked(session.emit_grhsim_cpu_st_cpp(design="design.main", output=str(model), top=[TOP],
-                    max_function_lines=16, max_tu_bytes=4096,
-                    max_output_file_bytes=32 * 1024**3 if variant == "default" else 4 * 1024**3,
-                    **options), f"emit {variant}")
-                self.check_model(model, variant, graph)
-                checkpoint_after = case / "after.json"
-                checked(session.store_json(design="design.main", output=str(checkpoint_after)), "store unmodified JSON")
-                self.assertEqual(checkpoint_after.read_bytes(), baseline, variant)
-                (case / "driver.cpp").write_text(DRIVER)
-                (case / "run.mk").write_text(RUN_MAKE)
-        make = ".PHONY: run " + " ".join(VARIANTS) + "\nrun: " + " ".join(VARIANTS) + "\n"
-        for variant in VARIANTS:
-            make += f"{variant}:\n\t$(MAKE) -C {variant} -f run.mk run\n"
-        (WORK / "Makefile").write_text(make)
+            model = WORK / "model"
+            if model.exists():
+                shutil.rmtree(model)
+            checked(session.emit_grhsim_cpu_st_cpp(design="design.main", output=str(model), top=[TOP],
+                max_function_lines=16, max_tu_bytes=4096,
+                max_output_file_bytes=32 * 1024**3), "emit readable model")
+            self.check_model(model, graph)
+            checkpoint_after = WORK / "after.json"
+            checked(session.store_json(design="design.main", output=str(checkpoint_after)), "store unmodified JSON")
+            self.assertEqual(checkpoint_after.read_bytes(), baseline)
+        (WORK / "driver.cpp").write_text(DRIVER)
+        (WORK / "Makefile").write_text(RUN_MAKE)
 
-    def check_model(self, model, variant, graph):
+    def test_firrtl_source_names_after_lowering_and_checkpoint(self):
+        WORK.mkdir(parents=True, exist_ok=True)
+        top = "firrtl_top"
+        source = WORK / "hierarchy.fir"
+        source.write_text(FIRRTL_SOURCE)
+        checkpoint = WORK / "firrtl-canonical.json"
+        with wolvrix.Session() as session:
+            session.diagnostics_raise_min_level = "none"
+            checked(session.read_firrtl(str(source), tops=[top]), "read FIRRTL hierarchy")
+            for name, options in firrtl_canonical_pipeline():
+                checked(session.run_pass(name, design="design.main", **options), name)
+            checked(session.store_json(design="design.main", output=str(checkpoint),
+                                       emit_source_locations=True), "store canonical FIRRTL graph")
+            self.check_firrtl_names(session, top, WORK / "firrtl-live")
+        with wolvrix.Session() as session:
+            session.diagnostics_raise_min_level = "none"
+            checked(session.read_json_file(str(checkpoint)), "resume canonical FIRRTL graph")
+            self.check_firrtl_names(session, top, WORK / "firrtl-resumed")
+
+    def check_firrtl_names(self, session, top, model):
+        if model.exists():
+            shutil.rmtree(model)
+        finish_simulation_graph(session, design="design.main", top=top, preprocessed=True)
+        checked(session.emit_grhsim_cpu_st_cpp(design="design.main", output=str(model), top=[top]),
+                f"emit {model.name}")
+        mapping = json.loads((model / "code-map.json").read_bytes())
+        values = {item["value_id"]: item for item in mapping["values"]}
+        xors = [op for op in mapping["operations"] if op["kind"] == "grh.bitXor"]
+        self.assertEqual(len(xors), 1)
+        (result_id,) = xors[0]["results"]
+        result = values[result_id]
+        self.assertNotIn("mixedPayload", result["symbol"])
+        self.assertIn("datapath_mixedPayload", result["cpp_name"])
+        code = "\n".join(path.read_text() for path in model.glob("*.cpp"))
+        self.assertRegex(code, rf"\b{re.escape(result['cpp_name'])}\b\s*=")
+
+    def check_model(self, model, graph):
         manifest = json.loads((model / "manifest.json").read_bytes())
         mapping = json.loads((model / "code-map.json").read_bytes())
         self.assertEqual(mapping["schema"], "grhsim-code-map.v1")
-        self.assertEqual(mapping["readable_names"], variant != "compact-names")
-        self.assertEqual(manifest["readable_names"], variant != "compact-names")
-        self.assertEqual(manifest["source_comments"], variant != "no-comments")
-        self.assertEqual(manifest["readable_frames"], variant != "compact-frames")
         self.assertLessEqual(max(item["lines"] for item in manifest["functions"]), 16)
         self.assertEqual(len(mapping["values"]), len(graph["vals"]))
         self.assertEqual(len(mapping["operations"]), len(graph["ops"]))
@@ -229,9 +236,6 @@ class ReadableTest(unittest.TestCase):
             expected_origins = operation.get("attrs", {}).get("originModules", {}).get("vs", [])
             mapped = mapped_symbols[operation["sym"]]
             self.assertEqual(origin_sets[mapped["origin_set"]], expected_origins)
-        self.assertEqual(origin_sets[mapped_symbols["core$memory"]["origin_set"]], [f"{TOP}$core"])
-        self.assertEqual(origin_sets[mapped_symbols["core$alu$accumulator"]["origin_set"]],
-                         [f"{TOP}$core$alu"])
         files = {path.name: path.read_text() for path in model.glob("*.cpp")}
         header = (model / "grhsim_readable_top.hpp").read_text()
         all_code = header + "\n" + "\n".join(files.values())
@@ -260,25 +264,28 @@ class ReadableTest(unittest.TestCase):
         self.assertEqual({item["name"] for item in manifest["functions"]},
                          {item["name"] for item in mapping["functions"]})
         self.assertTrue(any(function["operations"] for function in mapping["functions"]))
-        dump = model / "grhsim.txt"
-        self.assertEqual(dump.exists(), variant != "no-dump")
-        if dump.exists():
-            readable = dump.read_text()
-            self.assertIn("status: validated complete=true", readable)
-            self.assertIn("core$alu", readable)
-            self.assertIn("origin-set[", readable)
-            self.assertIn("hierarchy.sv", readable)
-        if variant == "compact-names":
-            self.assertTrue(all(re.fullmatch(r"v\d+", item["cpp_name"]) for item in values.values()))
-        else:
-            self.assertTrue(any("alu" in item["cpp_name"] and "accumulator" in item["cpp_name"]
-                                for item in operations.values()))
-        if variant == "no-comments":
-            self.assertNotIn("Phase 1 Input:", all_code)
-            self.assertNotIn("origin unavailable/generated", all_code)
-        else:
-            self.assertIn("Phase 1 Input:", all_code)
-            self.assertIn("source=", all_code)
+        self.assertTrue(any(local["reference"].startswith("chunkFrame.val_readable_top_input_")
+                            for function in mapping["functions"] for local in function["locals"]))
+        readable = (model / "grhsim.txt").read_text()
+        self.assertIn("block[0] priority=0", readable)
+        self.assertIn("core$alu", readable)
+        self.assertIn("origin-sets:", readable)
+        self.assertIn("hierarchy.sv", readable)
+        accumulator = mapped_symbols["core$alu$accumulator"]
+        self.assertIn("core_alu_accumulator", accumulator["cpp_name"])
+        self.assertIn(accumulator["state_reference"], all_code)
+        (sum_value,) = [item for item in values.values() if item["symbol"] == "core$alu$sum"]
+        self.assertIn("core_alu_sum", sum_value["cpp_name"])
+        self.assertRegex(all_code, rf"\b{re.escape(sum_value['cpp_name'])}\b\s*=")
+        sum_operation = operations[sum_value["producer"]]
+        (read_value,) = [values[value_id] for value_id in sum_operation["operands"]
+                         if "producer" in values[value_id]]
+        self.assertEqual(operations[read_value["producer"]]["kind"], "grh.registerReadPort")
+        self.assertNotIn("accumulator", read_value["symbol"])
+        self.assertIn("core_alu_accumulator", read_value["cpp_name"])
+        self.assertIn(read_value["cpp_name"], all_code)
+        self.assertIn("Phase 1 Input:", all_code)
+        self.assertIn("source=", all_code)
 
 
 if __name__ == "__main__":

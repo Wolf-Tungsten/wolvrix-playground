@@ -264,7 +264,7 @@ def generate(args):
     mixed = create_manifest(args.firrtl, top=TOP, enabled_layers=LAYERS,
         include_dirs=args.include_dir, resource_roots=args.include_dir, defines=["DIFFTEST"])
     (work / "sources.json").write_text(json.dumps(mixed, indent=2) + "\n")
-    options = FlowOptions(firrtl_nodes="off")
+    options = FlowOptions()
     identity = capture_generation("xs-firrtl-replacer-compare", inputs={
         "firrtl": args.firrtl, **{f"sv_{i}": path for i, path in enumerate(sv)}},
         configuration={"top": TOP, "mixed": mixed, "flow": asdict(options)})
@@ -287,7 +287,7 @@ def generate(args):
             store_checkpoint(session, base, design="design.main", top=TOP)
             (work / f"{language}-ports.json").write_text(json.dumps(port_values(base), indent=2) + "\n")
             finish_simulation_graph(session, design="design.main", top=TOP, options=options,
-                                    stop_after="nonsink-sink-split")
+                                    stop_after="compute-commit-split")
             common = work / f"{language}-common.json"
             store_checkpoint(session, common, design="design.main", top=TOP)
             for mode in (("off", "prefer") if language == "firrtl" else ("off",)):

@@ -1,8 +1,41 @@
-# GrhSIM 当前实现
+# GRHSIM 实现与性能记录
 
-本文描述当前源码中的 GrhSIM：统一 GRH 上的仿真方言、六阶段调度、八个
-transform pass，以及单线程 C++ emitter。它是 `pdocs/` 唯一保留的文档；
-旧迁移计划、阶段记录、性能实验和调查报告不再作为当前实现说明。
+## F38 五阶段调度
+
+仿真转换直接处理完成普通优化和层次展开的 Wolvrix IR。从 FIRRTL 输入运行时，
+第四次 DCE 后依次运行 `grh-to-grhsim`、`split-event-output`、
+`split-compute-commit`、`partition-compute` 和 `partition-commit`。
+C++ emitter 读取图上的阶段归属与 Compute 拓扑顺序，以及当前 session 的
+`CommitSchedule`。加载已分区 JSON 后，运行 `partition-commit` 重建该
+session 的提交调度。
+
+```cpp
+p_input();
+do {
+    p_event();
+    p_compute();
+} while (p_commit());
+p_output();
+```
+
+Input 每次 `eval()` 采样一次端口。Event 每轮独立采样检测器并激活命中的订阅分区。
+Compute 按拓扑序执行活动分区，组合值可在同一轮发布给下游。Commit 按写口优先级
+遍历全图块，同一优先级内按规范化边沿列表分组。每条写口读取提交前的边界值并立即
+更新目标，任何标量实际改变或数组有效写入都会要求续轮。数组按整个状态激活读者。
+Output 在收敛后发布端口，使用最终的 Compute 边界值执行待输出的系统任务。
+
+生成的 C++ 固定使用来源命名、有名 frame 字段和源码注释，并附带
+`grhsim.txt` 与 `code-map.json`。变量名优先保留 FIRRTL/SV 源标识，末尾的
+IR ID 用于区分同名值。
+
+具体接口、生成模型和验证入口见
+[Wolvrix GRHSIM 文档](../wolvrix/docs/grhsim.md)。
+分区规则、对账要求和实施记录见
+[F38 计划](firrtl-ingest/F38-grhsim-scheduling-plan.md)。
+
+## F38 之前的实现与性能基线
+
+以下六阶段说明和性能结果对应当时的源码和生成模型。章节链接用于追溯测量口径。
 
 ## 1. 架构与数据边界
 
@@ -193,7 +226,7 @@ callCond、activity 和采样策略约束。旧实现曾有在 Output 再调用 
 ## 3. Pass 划分与流水线
 
 GrhSIM 的 simulation-stage transform pass 与 C++ emitter 分开注册；F22/F23
-阶段属于 `grhsim-dialect-translate` 之前的 ordinary-GRH 优化边界。
+阶段属于 `grh-to-grhsim` 之前的 ordinary-GRH 优化边界。
 共享流程按下面的顺序推进：
 
 ```text
@@ -201,7 +234,7 @@ GrhSIM 的 simulation-stage transform pass 与 C++ emitter 分开注册；F22/F2
   → dead-code-elim → expr-opt → used-bits → split-nodes → dead-code-elim
   → constant-analysis → dead-code-elim
   → alias-analysis → pattern-detect → common-expr → dead-code-elim
-  → grhsim-dialect-translate
+  → grh-to-grhsim
   → split-event-and-output
   → split-nonsink-and-sink
   → partition-nonsink
@@ -211,7 +244,7 @@ GrhSIM 的 simulation-stage transform pass 与 C++ emitter 分开注册；F22/F2
 
 | Pass | 主要职责 | 参数与默认值 |
 | --- | --- | --- |
-| `grhsim-dialect-translate` | 原地转换写端口、task/function/DPI，显式建立事件 detector、writer 顺序、调用效果和逻辑域；保留计算、声明、数组及结果身份 | `top`：唯一 top；`logic-domain=2state`，也接受 `4state` |
+| `grh-to-grhsim` | 原地转换写端口、task/function/DPI，显式建立事件 detector、writer 顺序、调用效果和逻辑域；保留计算、声明、数组及结果身份 | `top`：唯一 top；`logic-domain=2state`，也接受 `4state` |
 | `expr-opt` | 对齐 GSIM ExprOpt：首个 DCE 后折叠普通 GRH 上结构等价 MUX，并保留 SemanticTree 身份 | 唯一 top；默认忽略声明锚点 |
 | `used-bits` | 对齐 GSIM UsedBits：反向位需求、状态/值 prefix 收窄；DCE 由调用者显式执行 | 唯一 top；默认忽略声明锚点 |
 | `split-nodes` | F23 位段结构拆分；当前支持无符号 scalar 的安全纯表达式子集；DCE 由调用者显式执行 | 唯一 top；默认忽略声明锚点 |
@@ -229,7 +262,7 @@ Factory 参数沿用普通 pass 的 `-key=value` 形式；Python 使用下划线
 
 ### 3.1 转换和优化的边界
 
-`grhsim-dialect-translate` 只产生 `converted`：此时没有 partition、Output history
+`grh-to-grhsim` 只产生 `converted`：此时没有 partition、Output history
 提取、小/大状态选择或 session schedule。逻辑域转换修改真实 LogicalType、
 常量及 InitSpec，不依靠 emitter 隐式丢弃 X/Z。同域重复转换是 no-op；
 转换后半途失败的图标记 `conversion-failed`，不能继续使用。
@@ -318,15 +351,15 @@ DPI import 都是基础 GRH op，不计入此表。
 | # | Op | Ordered operands | Result 与语义 |
 | --- | --- | --- | --- |
 | 1 | `grhsim.edgeDetect` | `event` | unsigned scalar TwoState bit `fire`；按 edge 和前值检测事件 |
-| 2 | `grhsim.write` | `fire, enable, data` | 完整写寄存器 |
-| 3 | `grhsim.writeMask` | `fire, enable, data, mask` | 按位掩码写寄存器 |
-| 4 | `grhsim.writeArray` | `fire, enable, index0 … indexK-1, data` | 写前 K 维索引定位的元素或子数组 |
-| 5 | `grhsim.writeArrayMask` | `fire, enable, index0 … indexK-1, data, mask` | 对所定位宽度做按位掩码写 |
-| 6 | `grhsim.fill` | `fire, enable, data` | leaf 广播或完整 packed 填充 |
-| 7 | `grhsim.latchWrite` | `enable, data, mask` | 电平敏感 latch 写；没有 fire operand |
+| 2 | `grhsim.registerWritePort` | `fire, enable, data` | 完整写寄存器 |
+| 3 | `grhsim.registerWriteMaskPort` | `fire, enable, data, mask` | 按位掩码写寄存器 |
+| 4 | `grhsim.registerWriteArrayPort` | `fire, enable, index0 … indexK-1, data` | 写前 K 维索引定位的元素或子数组 |
+| 5 | `grhsim.registerWriteArrayMaskPort` | `fire, enable, index0 … indexK-1, data, mask` | 对所定位宽度做按位掩码写 |
+| 6 | `grhsim.registerFillPort` | `fire, enable, data` | leaf 广播或完整 packed 填充 |
+| 7 | `grhsim.latchWritePort` | `enable, data, mask` | 电平敏感 latch 写；没有 fire operand |
 | 8 | `grhsim.systemTask` | `fire, callCond, args…` | 执行系统任务 |
 | 9 | `grhsim.systemFunction` | `args…` | 一个原始类型 result；保留 pure/random/external 效果 |
-| 10 | `grhsim.dpiCall` | `fire, callCond, inputs…, inoutInputs…` | `return?, outputs…, inoutOutputs…` |
+| 10 | `grhsim.dpicCall` | `fire, callCond, inputs…, inoutInputs…` | `return?, outputs…, inoutOutputs…` |
 | 11 | `grhsim.historyWrite` | `data` | Output 全部观察后的 history 更新 |
 | 12 | `grhsim.bitSelect` | `mask, whenSet, whenClear` | mask 每 bit 选择 whenSet 或 whenClear |
 | 13 | `grhsim.prioritySelect` | `c0 … cN-1, a0 … aN-1, default` | 第一个真条件对应的 arm，否则 default |
@@ -349,9 +382,9 @@ detector 结果、合法的 pulse OR/assign 或化简出的零；不能直接传
 例如 `q` 总宽 64、shape `[4,2]`、leaf 8 bit：
 
 ```text
-grhsim.writeArray(fire, enable, i, row16)
+grhsim.registerWriteArrayPort(fire, enable, i, row16)
     // K=1，row16 覆盖 shape [2] 的一行
-grhsim.writeArrayMask(fire, enable, i, j, byte8, mask8)
+grhsim.registerWriteArrayMaskPort(fire, enable, i, j, byte8, mask8)
     // K=2，mask8 控制该 byte 的各 bit
 ```
 
@@ -363,7 +396,7 @@ grhsim.writeArrayMask(fire, enable, i, j, byte8, mask8)
             edge=posedge, prevInit=1'h0,
             sampleScope=event-round, historyUpdate=unconditional
         }
-        grhsim.write(fire, enable, data) {regSymbol=q, writerOrder=0}
+        grhsim.registerWritePort(fire, enable, data) {regSymbol=q, writerOrder=0}
 ```
 
 基础 GRH 原始写/调用仍使用自己的 raw-event 合约，不向基础方言加入仿真 phase。

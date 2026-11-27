@@ -71,8 +71,8 @@ def record_stage_event(stage: str, event: str, *, elapsed_s: float | None = None
         return
 
 
-STAGES = ("converted", "event-output-split", "nonsink-sink-split",
-          "nonsink-partitioned", "sink-partitioned")
+STAGES = ("converted", "event-output-split", "compute-commit-split",
+          "compute-partitioned", "commit-partitioned")
 
 
 def simulation_stage(metadata):
@@ -80,15 +80,16 @@ def simulation_stage(metadata):
     if "grhsim.executionFailed" in metadata:
         raise ValueError("Cannot resume a failed GRHSIM checkpoint")
     for key, stage in (
-        ("grhsim.sinkConfig", "sink-partitioned"),
-        ("grhsim.nonsinkConfig", "nonsink-partitioned"),
-        ("grhsim.memMinBytes", "nonsink-sink-split"),
-        ("grhsim.effectPolicy", "event-output-split"),
+        ("grhsim.commitPartitioned", "commit-partitioned"),
+        ("grhsim.computePartitioned", "compute-partitioned"),
+        ("grhsim.computeCommitSplit", "compute-commit-split"),
+        ("grhsim.eventOutputSplit", "event-output-split"),
         ("grhsim.logicDomain", "converted"),
     ):
         if key in metadata:
             return stage
     return None
+
 
 def checked(diagnostics: list[dict], action: str) -> list[dict]:
     errors = [entry for entry in diagnostics if str(entry.get("kind", "")).lower() == "error"]
@@ -120,59 +121,23 @@ def run_pass(session, name: str, *, design: str, top: str | None = None, **optio
 
 @dataclasses.dataclass
 class FlowOptions:
-    firrtl_nodes: str = "auto"
-    cost_model: str = "legacy"
-    nonsink_report: str | None = None
-    mem_min_bytes: int = 64
-    max_supernode_nodes: int = 128
-    segment_penalty: int = 1
-    semantic_nodes: bool = False
-    clone_shared: bool = True
-    clone_max_fanout: int = 8
-    max_clones: int = 250000
-    clone_lossy_compare: bool = True
-    enable_guard_min_size: int = 0
+    max_supernode_nodes: int = 35
+    merge_when_size: int = 5
+    merge_trace: str | None = None
 
-    @classmethod
-    def from_metadata(cls, metadata: dict) -> FlowOptions:
-        result = cls()
-        if "grhsim.memMinBytes" in metadata:
-            result.mem_min_bytes = int(metadata["grhsim.memMinBytes"])
-        if "grhsim.nonsinkConfig" in metadata:
-            config = metadata["grhsim.nonsinkConfig"]
-            if not isinstance(config, str):
-                raise ValueError("Invalid nonsink configuration")
-            fields = config.split("/")
-            if len(fields) != 9:
-                raise ValueError("Invalid nonsink configuration")
-            result.firrtl_nodes, result.cost_model = fields[7:]
-            if result.firrtl_nodes not in ("off", "prefer", "auto") or result.cost_model not in ("legacy", "bytes"):
-                raise ValueError("Unrecognized nonsink hint/cost policy")
-            keys = ("max_supernode_nodes", "segment_penalty", "semantic_nodes",
-                    "clone_shared", "clone_max_fanout", "max_clones", "clone_lossy_compare")
-            for key, raw in zip(keys, fields[:7]):
-                if isinstance(getattr(result, key), bool) and raw not in ("0", "1"):
-                    raise ValueError("Invalid nonsink boolean configuration")
-                value = int(raw)
-                if not 0 <= value <= 2**32 - 1:
-                    raise ValueError("Invalid nonsink integer configuration")
-                setattr(result, key, bool(value) if isinstance(getattr(result, key), bool) else value)
-            if not result.max_supernode_nodes or not result.clone_max_fanout:
-                raise ValueError("Node capacity and fanout must be positive")
-        if "grhsim.sinkConfig" in metadata:
-            result.enable_guard_min_size = int(metadata["grhsim.sinkConfig"])
-        return result
-
-    def nonsink_options(self) -> dict:
-        return {key: getattr(self, key) for key in (
-            "max_supernode_nodes", "segment_penalty", "semantic_nodes",
-            "clone_shared", "clone_max_fanout", "max_clones", "clone_lossy_compare",
-            "firrtl_nodes", "cost_model")}
+    def compute_options(self) -> dict:
+        options = {
+            "max_supernode_nodes": self.max_supernode_nodes,
+            "merge_when_size": self.merge_when_size,
+        }
+        if self.merge_trace is not None:
+            options["merge_trace"] = self.merge_trace
+        return options
 
 
 def finish_simulation_graph(session, *, design: str, top: str,
                             options: FlowOptions | None = None, checkpoint=None,
-                            stop_after: str = "sink-partitioned",
+                            stop_after: str = "commit-partitioned",
                             preprocessed: bool = False) -> None:
     """Resume completed graph stages and always rebuild the revision-local schedule."""
     info = session.graph_metadata(design=design, top=top)
@@ -180,15 +145,9 @@ def finish_simulation_graph(session, *, design: str, top: str,
     stage = simulation_stage(metadata)
     if stop_after not in STAGES:
         raise ValueError(f"Unknown stop stage: {stop_after}")
-    options = options or FlowOptions.from_metadata(metadata)
-    if options.firrtl_nodes not in ("off", "prefer", "auto") or options.cost_model not in ("legacy", "bytes"):
-        raise ValueError("Invalid nonsink hint/cost policy")
+    options = options or FlowOptions()
     if stage is not None and STAGES.index(stage) > STAGES.index(stop_after):
         raise ValueError("Checkpoint has already passed the requested stop stage")
-    if stage in ("nonsink-partitioned", "sink-partitioned"):
-        restored = FlowOptions.from_metadata(metadata)
-        if options.nonsink_options() != restored.nonsink_options():
-            raise ValueError("Changed activity configuration requires the nonsink-sink-split checkpoint")
 
     def run(name, **kwargs):
         # DCE and the whole-graph F22/F23 passes have no -top parameter;
@@ -221,42 +180,32 @@ def finish_simulation_graph(session, *, design: str, top: str,
         run("pattern-detect")
         run("common-expr")
         run("dead-code-elim", keep_declared_symbols=False)
-        run("grhsim-dialect-translate", logic_domain="2state")
+        run("grh-to-grhsim", logic_domain="2state")
         stage = "converted"
     elif stage is None and preprocessed:
         # F24 executes the complete ordinary-GRH prefix explicitly so its
         # stage journal matches the explicit ordinary-GRH prefix. Conversion
         # is still owned by this shared tail and establishes the checkpoint
         # stage used by restart and round-trip verification.
-        run("grhsim-dialect-translate", logic_domain="2state")
+        run("grh-to-grhsim", logic_domain="2state")
         stage = "converted"
-    if stage == "converted":
-        saved()
-        if stop_after == stage:
-            return
-        run("split-event-and-output")
-        stage = "event-output-split"
-        saved()
-    if stage == "event-output-split":
-        if stop_after == stage:
-            return
-        run("split-nonsink-and-sink", mem_min_bytes=options.mem_min_bytes)
-        stage = "nonsink-sink-split"
-        saved()
-    if stage == "nonsink-sink-split":
-        if stop_after == stage:
-            return
-        run("partition-nonsink", **options.nonsink_options(),
-            **({"report": options.nonsink_report} if options.nonsink_report else {}))
-        stage = "nonsink-partitioned"
-        saved()
-    if stage == "nonsink-partitioned":
-        if stop_after == stage:
-            return
-    # Running this on an already completed checkpoint validates its stored
-    # configuration and reconstructs SinkSchedule in the current session.
-    run("partition-sink", enable_guard_min_size=options.enable_guard_min_size)
-    stage = "sink-partitioned"
+    stages = (
+        ("split-event-output", {}),
+        ("split-compute-commit", {}),
+        ("partition-compute", options.compute_options()),
+        ("partition-commit", {}),
+    )
+    if stage == "commit-partitioned":
+        # The commit schedule uses graph-local IDs and is rebuilt after load.
+        run("partition-commit")
+    else:
+        for index in range(STAGES.index(stage), len(stages)):
+            saved()
+            if stage == stop_after:
+                return
+            name, kwargs = stages[index]
+            run(name, **kwargs)
+            stage = STAGES[index + 1]
     saved()
 
 
@@ -279,7 +228,7 @@ def emit_cpp(session, *, design: str, top: str, output: Path, overwrite: bool = 
             "firrtl_node_policy": {key: value for key, value in
                 session.graph_metadata(design=design, top=top)["metadata"].items()
                 if key in ("firrtl.nodeOptimization",
-                           "grhsim.nonsinkConfig", "grhsim.nonsinkHintStats")},
+                           "grhsim.computePartitioned")},
             "generated": generated_identity(candidate)})
         if output.exists():
             os.rename(output, backup)

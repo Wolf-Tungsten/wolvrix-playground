@@ -1928,7 +1928,8 @@ int main(int argc, char **argv)
                           << " totalRoundCount=" << pc.totalRoundCount
                           << " computeBatchExecCount=" << pc.computeBatchExecCount
                           << " commitBatchExecCount=" << pc.commitBatchExecCount
-                          << " touchedStateShadowCount=" << pc.touchedStateShadowCount
+                          << " touchedScalarStateCount=" << pc.touchedScalarStateCount
+                          << " commitEnableWordSkips=" << pc.commitEnableWordSkips
                           << " touchedWriteCount=" << pc.touchedWriteCount << "\\n";
             }
 #endif
@@ -1969,7 +1970,8 @@ int main(int argc, char **argv)
                       << " totalRoundCount=" << pc.totalRoundCount
                       << " computeBatchExecCount=" << pc.computeBatchExecCount
                       << " commitBatchExecCount=" << pc.commitBatchExecCount
-                      << " touchedStateShadowCount=" << pc.touchedStateShadowCount
+                      << " touchedScalarStateCount=" << pc.touchedScalarStateCount
+                      << " commitEnableWordSkips=" << pc.commitEnableWordSkips
                       << " touchedWriteCount=" << pc.touchedWriteCount << "\\n";
         }
 #endif

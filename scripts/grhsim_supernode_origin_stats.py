@@ -428,20 +428,20 @@ def build_grh_manifest(model_path, model, emitted_path, top=None, op_level=False
     require(len(graphs) == 1, "GRH must contain exactly one selected top: " + str(top))
     graph = graphs[0]
     metadata = {key: entry.get("v", entry.get("vs")) for key, entry in graph.get("metadata", {}).items()}
-    require(simulation_stage(metadata) == "sink-partitioned",
-            "Origin analysis requires the emitted sink-partitioned GRH checkpoint")
+    require(simulation_stage(metadata) == "commit-partitioned",
+            "Origin analysis requires the emitted commit-partitioned GRH checkpoint")
     ops = {op["sym"]: op for op in graph["ops"]}
     require(len(ops) == len(graph["ops"]), "Duplicate GRH operation symbol")
-    values = {value["sym"]: value for value in graph["vals"]}
-    expected = {symbol for symbol, op in ops.items() if grh_attr(op, "grhsim.partition", [])[:2] == ["general", "nonsink"]}
+    values = {value["id"]: value for value in graph["vals"]}
+    expected = {symbol for symbol, op in ops.items() if grh_attr(op, "grhsim.partition", [])[:1] == ["compute"]}
     module_table, module_index, kind_table, kind_index, entries = [], {}, [], {}, []
     seen = set()
-    functions = emitted.get("nonsink_functions")
-    require(isinstance(functions, list), "Emitter manifest lacks nonsink_functions source map")
+    functions = emitted.get("compute_functions")
+    require(isinstance(functions, list), "Emitter manifest lacks compute_functions source map")
     for ordinal, function in enumerate(functions):
         require(function.get("ordinal") == ordinal, "Emitter ordinals must be consecutive in generated order")
         partition = function.get("partition")
-        require(isinstance(partition, list) and len(partition) == 3 and partition[:2] == ["general", "nonsink"],
+        require(isinstance(partition, list) and len(partition) == 2 and partition[:1] == ["compute"],
                 "Invalid nonsink function partition")
         symbols = function.get("operation_symbols")
         require(isinstance(symbols, list) and symbols, "Empty or missing nonsink function membership")
@@ -450,7 +450,7 @@ def build_grh_manifest(model_path, model, emitted_path, top=None, op_level=False
             require(symbol in expected and symbol not in seen, "Unknown/duplicate emitter operation: " + str(symbol))
             seen.add(symbol)
             op = ops[symbol]
-            require(grh_attr(op, "grhsim.partition", [])[:3] == partition, "Stale emitter partition for " + symbol)
+            require(grh_attr(op, "grhsim.partition", [])[:2] == partition, "Stale emitter partition for " + symbol)
             kind = intern(kind_table, kind_index, op["kind"])
             width = max((values[name]["w"] for name in op["out"]), default=0)
             paths = grh_attr(op, "originModules", [])

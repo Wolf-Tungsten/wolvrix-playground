@@ -61,12 +61,11 @@ int main() {
     }
 }
 '''
-        cases = [(profile, annotations) for profile in ("optimized", "bringup", "one-round", "one-round-bytes")
-                 for annotations in (True, False)]
-        for profile, annotations in cases:
-            case = work / f"{profile}-{'on' if annotations else 'off'}"
+        cases = {"annotations-on": True, "annotations-off": False}
+        for name, annotations in cases.items():
+            case = work / name
             case.mkdir(parents=True, exist_ok=True)
-            with self.subTest(profile=profile, node_annotations=annotations), wolvrix.Session() as session:
+            with self.subTest(node_annotations=annotations), wolvrix.Session() as session:
                 session.diagnostics_raise_min_level = "none"
                 checked(session.read_firrtl(str(fixtures / "rename.fir"), tops=["top"],
                     firrtl_options={"node_annotations": annotations, "init_policy": "zero",
@@ -79,17 +78,13 @@ int main() {
                 with mock.patch.dict(os.environ, {"XS_GRHSIM_PIPELINE_PROFILE": "bringup"}):
                     for name, pass_options in firrtl_grh_pipeline(grh_pipeline()):
                         checked(session.run_pass(name, design="design.main", **pass_options), name)
-                options = FlowOptions(firrtl_nodes="off", max_supernode_nodes=4)
-                if profile != "optimized":
-                    options.clone_shared = False
-                if profile == "one-round-bytes":
-                    options.cost_model = "bytes"
+                options = FlowOptions(max_supernode_nodes=4)
                 with mock.patch("grhsim_flow.run_pass", wraps=run_pass) as passes:
                     finish_simulation_graph(session, design="design.main", top="top", options=options)
                 executed = [call.args[1] for call in passes.call_args_list]
-                for name in ("grhsim-dialect-translate", "split-event-and-output",
-                             "split-nonsink-and-sink", "partition-nonsink",
-                             "partition-sink"):
+                for name in ("grh-to-grhsim", "split-event-output",
+                             "split-compute-commit", "partition-compute",
+                             "partition-commit"):
                     self.assertIn(name, executed)
                 for name in ("dead-code-elim", "expr-opt", "used-bits", "split-nodes", "constant-analysis",
                              "alias-analysis", "pattern-detect", "common-expr"):
@@ -102,54 +97,33 @@ int main() {
                 self.assertLess(executed.index("expr-opt"), executed.index("used-bits"))
                 self.assertLess(executed.index("used-bits"), executed.index("split-nodes"))
                 self.assertLess(executed.index("split-nodes"), executed.index("constant-analysis"))
-                self.assertLess(executed.index("constant-analysis"), executed.index("grhsim-dialect-translate"))
+                self.assertLess(executed.index("constant-analysis"), executed.index("grh-to-grhsim"))
                 self.assertLess(executed.index("constant-analysis"), executed.index("alias-analysis"))
                 self.assertLess(executed.index("alias-analysis"), executed.index("pattern-detect"))
                 self.assertLess(executed.index("pattern-detect"), executed.index("common-expr"))
-                self.assertLess(executed.index("common-expr"), executed.index("grhsim-dialect-translate"))
-                self.assertLess(executed.index("split-nodes"), executed.index("grhsim-dialect-translate"))
+                self.assertLess(executed.index("common-expr"), executed.index("grh-to-grhsim"))
+                self.assertLess(executed.index("split-nodes"), executed.index("grh-to-grhsim"))
                 f22_start = executed.index("dead-code-elim")
-                f22_end = executed.index("grhsim-dialect-translate")
+                f22_end = executed.index("grh-to-grhsim")
                 self.assertEqual(executed[f22_start:f22_end],
                                  ["dead-code-elim", "expr-opt", "used-bits", "split-nodes",
                                   "dead-code-elim", "constant-analysis", "dead-code-elim",
                                   "alias-analysis", "pattern-detect", "common-expr", "dead-code-elim"])
-                metadata = session.graph_metadata(design="design.main", top="top")["metadata"]
                 emit_cpp(session, design="design.main", top="top", output=case / "model",
-                         overwrite=True, waveform=False, readable_names=profile != "one-round-bytes")
+                         overwrite=True, waveform=False)
             shutil.copyfile(fixtures / "workload.hpp", case / "workload.hpp")
             self.write_driver(case, driver_text=driver, top="top")
-        names = [f"{profile}-{'on' if annotations else 'off'}" for profile, annotations in cases]
-        make = ".PHONY: run " + " ".join(names) + "\nrun: " + " ".join(names) + "\n"
-        for name in names[1:]:
-            make += f"\tcmp optimized-on/outputs.txt {name}/outputs.txt\n"
-        make += " ".join(names) + ":\n\t$(MAKE) -C $@ -f run.mk run\n"
-        (work / "run.mk").write_text(make)
+        (work / "run.mk").write_text(""".PHONY: run annotations-on annotations-off
+run: annotations-on annotations-off
+\tcmp annotations-on/outputs.txt annotations-off/outputs.txt
+annotations-on annotations-off:
+\t$(MAKE) -C $@ -f run.mk run
+""")
 
-    def test_nonsink_semantic_tree_configuration_validation(self):
-        for policy in ("off", "prefer", "auto"):
-            for cost in ("legacy", "bytes"):
-                config = f"4/1/0/1/8/250000/1/{policy}/{cost}"
-                restored = FlowOptions.from_metadata({"grhsim.nonsinkConfig": config})
-                self.assertEqual((restored.firrtl_nodes, restored.cost_model, restored.max_supernode_nodes), (policy, cost, 4))
-        for config in ("",
-                       "0/1/0/1/8/250000/1/prefer/legacy",
-                       "4/1/2/1/8/250000/1/prefer/legacy",
-                       "4/1/0/1/8/250000/1/must/legacy",
-                       "4/1/0/1/8/250000/1/off/unknown"):
-            with self.assertRaises(ValueError):
-                FlowOptions.from_metadata({"grhsim.nonsinkConfig": config})
-        class Checkpoint:
-            def __init__(self, metadata):
-                self.metadata = metadata
-            def graph_metadata(self, **kwargs):
-                return {"metadata": self.metadata}
-        for extra in ({}, {"grhsim.sinkConfig": "0"}):
-            with self.subTest(metadata=extra), mock.patch("grhsim_flow.run_pass") as run:
-                with self.assertRaisesRegex(ValueError, "Invalid nonsink configuration"):
-                    finish_simulation_graph(Checkpoint({"grhsim.nonsinkConfig": "missing-fields", **extra}),
-                                            design="test", top="top")
-                run.assert_not_called()
+    def test_compute_trace_option(self):
+        self.assertEqual(FlowOptions(max_supernode_nodes=4, merge_when_size=0,
+                                     merge_trace="merge.tsv").compute_options(),
+                         {"max_supernode_nodes": 4, "merge_when_size": 0, "merge_trace": "merge.tsv"})
 
     def test_retired_api_is_absent(self):
         for name in ("lower_grhsim", "run_grhsim_pass", "run_grhsim_pipeline", "load_grhsim", "store_grhsim"):
@@ -183,8 +157,7 @@ assign mout = mem[addr];
 assign shadowout = shadow[addr];
 endmodule
 """)
-        options = FlowOptions(mem_min_bytes=4, max_supernode_nodes=4,
-                              enable_guard_min_size=2)
+        options = FlowOptions(max_supernode_nodes=4)
         checkpoints = {}
         checkpoint_stages = []
         with wolvrix.Session() as session:
@@ -205,14 +178,14 @@ endmodule
             self.assertEqual(session.kind("design.main"), "design")
             self.assertFalse(any(session.kind(key) == "grhsim-model" for key in session.keys()))
 
-        final = checkpoints["sink-partitioned"].read_bytes()
+        final = checkpoints["commit-partitioned"].read_bytes()
         for stage, path in checkpoints.items():
             graph = json.loads(path.read_bytes())["graphs"][0]
             self.assertNotIn("grhsim.stage", graph.get("metadata", {}))
             if stage == "converted":
                 self.assertFalse(any("grhsim.partition" in op.get("attrs", {}) for op in graph["ops"]))
             if stage == "event-output-split":
-                self.assertTrue(all(op["attrs"]["grhsim.partition"]["vs"][0] in ("event", "general", "output")
+                self.assertTrue(all(op["attrs"]["grhsim.partition"]["vs"][0] in ("event", "compute", "output")
                                     for op in graph["ops"] if "grhsim.partition" in op.get("attrs", {})))
             with wolvrix.Session() as session:
                 session.diagnostics_raise_min_level = "none"
@@ -223,7 +196,7 @@ endmodule
                 diagnostics = session.emit_grhsim_cpu_st_cpp(design="design.main", output=str(bad))
                 self.assertTrue(any(entry.get("kind") == "error" for entry in diagnostics))
                 self.assertFalse(bad.exists())
-                resume_options = options if stage != "sink-partitioned" else None
+                resume_options = options if stage != "commit-partitioned" else None
                 resumed_stages = []
                 finish_simulation_graph(session, design="design.main", top="flow_top", options=resume_options,
                                         checkpoint=resumed_stages.append)
@@ -231,7 +204,7 @@ endmodule
                     self.assertEqual(resumed_stages, list(STAGES))
                 rewritten = WORK / f"{stage}-resumed.json"
                 store_checkpoint(session, rewritten, design="design.main", top="flow_top")
-                if stage in ("nonsink-partitioned", "sink-partitioned"):
+                if stage in ("compute-partitioned", "commit-partitioned"):
                     self.assertEqual(rewritten.read_bytes(), final)
                 for budget in (16, 1024):
                     case = WORK / f"{stage}-b{budget}"
@@ -247,19 +220,19 @@ endmodule
                     self.assertEqual(identity["generated"], generated_identity(case / "model"))
                     self.assertLessEqual(max(fn["lines"] for fn in manifest["functions"]), budget)
                     graph_ops = json.loads(rewritten.read_bytes())["graphs"][0]["ops"]
-                    supernodes = {tuple(op["attrs"]["grhsim.partition"]["vs"][:3]) for op in graph_ops
-                                  if op.get("attrs", {}).get("grhsim.partition", {}).get("vs", [])[:2] == ["general", "nonsink"]}
+                    supernodes = {tuple(op["attrs"]["grhsim.partition"]["vs"][:2]) for op in graph_ops
+                                  if op.get("attrs", {}).get("grhsim.partition", {}).get("vs", [])[:1] == ["compute"]}
                     leaves = {tuple(op["attrs"]["grhsim.partition"]["vs"]) for op in graph_ops
                               if "grhsim.partition" in op.get("attrs", {})}
-                    self.assertEqual({tuple(fn["partition"]) for fn in manifest["nonsink_functions"]}, supernodes)
+                    self.assertEqual({tuple(fn["partition"]) for fn in manifest["compute_functions"]}, supernodes)
                     self.assertEqual(manifest["virtual_partition_count"], len(leaves))
                     origin = build_grh_manifest(rewritten, json.loads(rewritten.read_bytes()),
                                                 case / "model/manifest.json", op_level=True)
-                    self.assertEqual(len(origin["supernodes"]), len(manifest["nonsink_functions"]))
-                    self.assertTrue(all(entry["partition"] == manifest["nonsink_functions"][entry["ordinal"]]["partition"]
+                    self.assertEqual(len(origin["supernodes"]), len(manifest["compute_functions"]))
+                    self.assertTrue(all(entry["partition"] == manifest["compute_functions"][entry["ordinal"]]["partition"]
                                         for entry in origin["supernodes"]))
-                    if manifest["nonsink_functions"]:
-                        manifest["nonsink_functions"][0]["operation_symbols"].append("missing-operation")
+                    if manifest["compute_functions"]:
+                        manifest["compute_functions"][0]["operation_symbols"].append("missing-operation")
                         corrupted = case / "stale-manifest.json"
                         corrupted.write_text(json.dumps(manifest))
                         with self.assertRaisesRegex(ValueError, "Unknown/duplicate"):

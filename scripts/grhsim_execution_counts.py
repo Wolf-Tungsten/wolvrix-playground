@@ -1,7 +1,7 @@
 """Bind native emitted operation visits to their exact GRH snapshot and sites.
 
 Counts describe logical execution of emitted sites, not instructions or time.
-Effect counts are separate from guarded operation visits. Writer sample/commit
+Effect counts are separate from guarded operation visits. Writer commit
 counts are visits, not successful state changes. Initialization is included;
 init resets the counters. No legacy mapping IDs or inferred cycles are used.
 """
@@ -17,10 +17,10 @@ from grhsim_grh_reader import GraphReader, READ_KINDS, WRITE_KINDS, attribute
 
 SCHEMA = "grhsim-execution-counts.v1"
 MAX_COUNT = (1 << 64) - 1
-CATEGORIES = {"operation", "effect", "writer-sample", "writer-commit", "history-write"}
+CATEGORIES = {"operation", "effect", "writer-commit", "deferred-effect"}
 NON_COMPUTE = READ_KINDS | WRITE_KINDS | {
     "grh.constant", "grh.registerDecl", "grh.latch", "grh.dpicImport", "grhsim.edgeDetect",
-    "grhsim.systemTask", "grhsim.systemFunction", "grhsim.dpiCall", "grhsim.historyWrite"}
+    "grhsim.systemTask", "grhsim.systemFunction", "grhsim.dpicCall"}
 
 
 def binding(snapshot, sites, program_files=None):
@@ -88,14 +88,15 @@ class NativeExecutionCounts:
             if name not in self.reader.ops or category not in CATEGORIES:
                 raise ValueError("unknown native execution operation/category")
             kind = self.reader.ops[name]["kind"]
-            if ((category.startswith("writer-") and kind not in WRITE_KINDS) or
-                    (category == "history-write" and kind != "grhsim.historyWrite") or
+            if ((category == "writer-commit" and kind not in WRITE_KINDS) or
+                    (category == "deferred-effect" and
+                     (kind != "grhsim.systemTask" or attribute(self.reader.ops[name], "name") not in {"monitor", "strobe"})) or
                     (category == "effect" and kind not in
-                     {"grhsim.systemTask", "grhsim.systemFunction", "grhsim.dpiCall"})):
+                     {"grhsim.systemTask", "grhsim.systemFunction", "grhsim.dpicCall"})):
                 raise ValueError("execution category disagrees with native operation")
-            if category == "effect":
+            if category in {"effect", "deferred-effect"}:
                 effects.add(name)
-            elif category != "writer-commit":
+            else:
                 primary.add(name)
         elided = metadata.get("elided_operations", [])
         if not isinstance(elided, list) or len(elided) != len(set(elided)) or any(

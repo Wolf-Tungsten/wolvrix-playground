@@ -10,8 +10,7 @@ import unittest
 from unittest import mock
 
 from check_remove_grhsim_ir import cpp_issues, python_issues
-from grhsim_declared_pack_census import declared_names
-from grhsim_grh_reader import graph_snapshot
+from grhsim_grh_reader import declared_symbols, graph_snapshot
 import reemit_grhsim
 import wolvrix_xs_grhsim
 
@@ -24,17 +23,18 @@ class ToolingTest(unittest.TestCase):
         first = {"symbol": "first", "ops": [], "vals": [], "declaredSymbols": ["q", "sub$x"]}
         second = {"symbol": "second", "ops": [], "vals": [], "declaredSymbols": ["q", "y"]}
         design = {"tops": ["first"], "graphs": [first, second], "declaredSymbols": []}
-        self.assertEqual(declared_names(design), {"q", "sub$x"})
-        self.assertEqual(declared_names(design, "second"), {"q", "y"})
+        self.assertEqual(declared_symbols(design), {"q", "sub$x"})
+        self.assertEqual(declared_symbols(design, "second"), {"q", "y"})
         self.assertIs(graph_snapshot(design), first)
-        self.assertEqual(declared_names(first), {"q", "sub$x"})
-        self.assertEqual(declared_names({"strings": ["old"], "declaredSymbols": [1]}), {"old"})
+        self.assertEqual(declared_symbols(first), {"q", "sub$x"})
+        with self.assertRaisesRegex(ValueError, "ordinary GRH"):
+            declared_symbols({"strings": ["old"], "declaredSymbols": [1]})
         with self.assertRaisesRegex(ValueError, "explicit top"):
-            declared_names({**design, "tops": ["first", "second"]})
+            declared_symbols({**design, "tops": ["first", "second"]})
         with self.assertRaisesRegex(ValueError, "exactly one GRH"):
             graph_snapshot(design, "missing")
         with self.assertRaisesRegex(ValueError, "textual"):
-            declared_names({**first, "declaredSymbols": [1]})
+            declared_symbols({**first, "declaredSymbols": [1]})
 
     def test_production_audit_rejects_legacy_dependencies(self):
         for called in ("lower_grh_to_grhsim", "run_grhsim_pass", "emit_grhsim_cpu"):
@@ -54,14 +54,14 @@ class ToolingTest(unittest.TestCase):
         env["WOLF_ENV_SOURCED"] = "1"
         result = subprocess.run(
             ["make", "--no-print-directory", "-n", "reemit_grhsim", "SKIP_PY_INSTALL=1",
-             "GRHSIM_REEMIT_OVERWRITE=1", "GRHSIM_REEMIT_MEM_ENABLE_BITMAP=off",
+             "GRHSIM_REEMIT_OVERWRITE=1", "GRHSIM_REEMIT_MERGE_TRACE=ptmp/merge.tsv",
              "GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES=34359738368",
-             "GRHSIM_REEMIT_MEM_WRITE_ACTIVATE=on-change"],
+             "GRHSIM_REEMIT_MERGE_WHEN_SIZE=6"],
             cwd=ROOT, env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('--mem-write-activate "on-change"', result.stdout)
-        self.assertIn('--mem-enable-bitmap "off"', result.stdout)
+        self.assertIn("--merge-when-size 6", result.stdout)
+        self.assertIn(f'--merge-trace "{ROOT / "ptmp/merge.tsv"}"', result.stdout)
         self.assertIn('--max-output-file-bytes "34359738368"', result.stdout)
         self.assertIn("--overwrite", result.stdout)
 
@@ -69,16 +69,14 @@ class ToolingTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             args = wolvrix_xs_grhsim.parse_args(
                 ["rtl.f", "top", "flat.json", "graph.json", "roundtrip.json", "read_args.txt",
-                 "--mem-enable-bitmap", "off"])
-        self.assertEqual(args.mem_enable_bitmap, "off")
+                 "--merge-trace", "merge.tsv"])
+        self.assertEqual(args.merge_trace, "merge.tsv")
         with mock.patch.dict(os.environ, {
-            "XS_GRHSIM_SEMANTIC_NODES": "1", "XS_GRHSIM_MAX_SUPERNODE_NODES": "17",
-            "XS_GRHSIM_SEGMENT_PENALTY": "3",
-            "XS_GRHSIM_SINK_GUARD_MIN": "6",
+            "XS_GRHSIM_MAX_SUPERNODE_NODES": "17",
+            "XS_GRHSIM_MERGE_WHEN_SIZE": "3",
         }, clear=True):
             options = wolvrix_xs_grhsim.default_flow_options()
-        self.assertEqual((options.semantic_nodes, options.max_supernode_nodes,
-                          options.segment_penalty, options.enable_guard_min_size), (True, 17, 3, 6))
+        self.assertEqual((options.max_supernode_nodes, options.merge_when_size), (17, 3))
 
     def test_pre_simplify_dump_is_scoped_to_sv(self):
         base = ["rtl.f", "top", "flat.json", "graph.json", "roundtrip.json", "read_args.txt"]
@@ -109,6 +107,7 @@ class ToolingTest(unittest.TestCase):
             ["--dump-post-lower-json", "old.json"], ["--remap"], ["--bitwise-muxes"],
             ["--mux-chain-fold"], ["--used-bits"], ["--canonicalize-compute"],
             ["--helper-max-estimated-lines", "128"],
+            ["--mem-write-activate", "on-change"], ["--mem-enable-bitmap", "off"],
         )
         with mock.patch.dict(os.environ, {}, clear=True):
             for parse, base in entries:
@@ -120,28 +119,10 @@ class ToolingTest(unittest.TestCase):
                         self.assertEqual(status.exception.code, 2)
                         self.assertIn("unrecognized arguments", error.getvalue())
 
-    def test_reemit_forwards_bitmap_as_boolean(self):
+    def test_reemit_skips_redundant_commit_checkpoint(self):
         work = ROOT / "ptmp/remove-grhsim-ir"
         work.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="tooling-", dir=work) as directory:
-            for bitmap in ("off", "on"):
-                argv = ["reemit", "--model", "unused.json", "--flow", directory, "--mem-enable-bitmap", bitmap]
-                with mock.patch.dict(os.environ, {}, clear=True), mock.patch("sys.argv", argv), \
-                     mock.patch.object(reemit_grhsim.wolvrix, "Session") as factory, \
-                     mock.patch.object(reemit_grhsim, "finish_simulation_graph"), \
-                     mock.patch.object(reemit_grhsim, "store_checkpoint"), \
-                     mock.patch.object(reemit_grhsim, "capture_generation", return_value={}), \
-                     mock.patch.object(reemit_grhsim, "emit_cpp") as emit, contextlib.redirect_stdout(io.StringIO()):
-                    session = factory.return_value.__enter__.return_value
-                    session.read_json_file.return_value = []
-                    session.graph_metadata.return_value = {"symbol": "top", "metadata": {}}
-                    self.assertEqual(reemit_grhsim.main(), 0)
-                    self.assertIs(emit.call_args.kwargs["mem_enable_bitmap"], bitmap == "on")
-
-    def test_reemit_skips_redundant_sink_checkpoint(self):
-        work = ROOT / "ptmp/remove-grhsim-ir"
-        work.mkdir(parents=True, exist_ok=True)
-        metadata = {"grhsim.sinkConfig": "0", "grhsim.memMinBytes": "64"}
+        metadata = {"grhsim.commitPartitioned": True}
         with tempfile.TemporaryDirectory(prefix="tooling-", dir=work) as directory:
             for store in (False, True):
                 argv = ["reemit", "--model", "unused.json", "--flow", directory]
