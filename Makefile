@@ -875,12 +875,24 @@ F38_MAX_SUPERNODE_NODES ?= 35
 F38_WHEN_SIZE ?= 5
 F38_THREADS ?= 8
 F38_EMIT ?= 0
+F38_TRACE ?= 1
+F38_INSPECTION_ARTIFACTS ?= 1
+F38_INLINE_COMPUTE_SEGMENT_BYTES ?= 0
+F38_PARTITION_CHECKPOINT ?=
 F38_SOURCES_MANIFEST ?=
 F38_FOURTH_DCE_CHECKPOINT ?=
 F38_RESUME_FOURTH_DCE ?= 0
 F38_GSIM_TRACE ?= $(F38_OUTPUT)/gsim.tsv
 F38_WOLVRIX_TRACE ?= $(F38_OUTPUT)/wolvrix.tsv
 F38_COMPARISON_SAMPLES ?= 5
+GRHSIM_CPP_DISABLE ?=
+GRHSIM_CPP_ENABLE ?=
+GRHSIM_CPP_SPARSE_COMMIT_WORDS ?=
+GRHSIM_CPP_SPARSE_COMPUTE_BYTES ?=
+grhsim_cpp_switches = $(foreach feature,$(GRHSIM_CPP_DISABLE),--no-$(feature)) \
+	$(foreach feature,$(GRHSIM_CPP_ENABLE),--$(feature)) \
+	$(if $(strip $(GRHSIM_CPP_SPARSE_COMMIT_WORDS)),--sparse-commit-words "$(GRHSIM_CPP_SPARSE_COMMIT_WORDS)",) \
+	$(if $(strip $(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)),--sparse-compute-bytes "$(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)",)
 .PHONY: f38_gsim_build f38_python f38_trace_gsim f38_trace_wolvrix compare_f38_partition_traces f38_replay_gsim_trace
 .PHONY: test_f38_partition_traces
 f38_gsim_build:
@@ -900,9 +912,14 @@ f38_trace_wolvrix:
 		--input "$(F38_INPUT)" --top "$(F38_TOP)" --output "$(F38_OUTPUT)" --threads $(F38_THREADS) \
 		--supernode-max-size $(F38_MAX_SUPERNODE_NODES) --when-size $(F38_WHEN_SIZE) \
 		--max-tu-bytes $(XS_FIRRTL_GRHSIM_MAX_TU_BYTES) --max-output-file-bytes $(XS_FIRRTL_GRHSIM_MAX_OUTPUT_FILE_BYTES) \
+		--inline-compute-segment-bytes $(F38_INLINE_COMPUTE_SEGMENT_BYTES) \
+		$(grhsim_cpp_switches) \
 		$(if $(strip $(F38_SOURCES_MANIFEST)),--sources-manifest "$(F38_SOURCES_MANIFEST)",) \
 		$(if $(strip $(F38_FOURTH_DCE_CHECKPOINT)),--fourth-dce-checkpoint "$(F38_FOURTH_DCE_CHECKPOINT)",) \
 		$(if $(filter 1,$(F38_RESUME_FOURTH_DCE)),--resume-fourth-dce,) \
+		$(if $(filter 0,$(F38_TRACE)),--no-trace,) \
+		$(if $(filter 0,$(F38_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
+		$(if $(strip $(F38_PARTITION_CHECKPOINT)),--partition-checkpoint "$(F38_PARTITION_CHECKPOINT)",) \
 		$(if $(filter 1,$(F38_EMIT)),--emit,)
 compare_f38_partition_traces:
 	@mkdir -p "$(F38_OUTPUT)"
@@ -917,6 +934,20 @@ f38_replay_gsim_trace:
 test_f38_partition_traces:
 	@mkdir -p "$(F38_WORK)/tmp"
 	TMPDIR="$(F38_WORK)/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_f38_partition_traces.py
+
+F39_WORK ?= ptmp/firrtl-ingest/F39
+F39_MEMBERSHIP_BASELINE ?= $(F38_WORK)/xiangshan-source-owner/wolvrix.tsv
+F39_MEMBERSHIP_CANDIDATE ?=
+F39_MEMBERSHIP_GSIM ?= $(F38_WORK)/xiangshan/gsim.tsv
+F39_MEMBERSHIP_OUTPUT ?= $(F39_WORK)/membership-census.json
+F39_MEMBERSHIP_SAMPLES ?= 5
+.PHONY: f39_compute_membership
+f39_compute_membership:
+	@mkdir -p "$(dir $(F39_MEMBERSHIP_OUTPUT))"
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/census_f39_compute_membership.py \
+		--baseline "$(F39_MEMBERSHIP_BASELINE)" --gsim "$(F39_MEMBERSHIP_GSIM)" \
+		$(if $(strip $(F39_MEMBERSHIP_CANDIDATE)),--candidate "$(F39_MEMBERSHIP_CANDIDATE)",) \
+		--samples "$(F39_MEMBERSHIP_SAMPLES)" --output "$(F39_MEMBERSHIP_OUTPUT)"
 
 f35_work:
 	@mkdir -p "$(F35_WORK)/tmp" "$(F35_WORK)/launch"
@@ -2682,11 +2713,14 @@ profile_grhsim_ir:
 GRHSIM_REEMIT_MAX_FUNCTION_LINES ?= 1024
 GRHSIM_REEMIT_MAX_TU_BYTES ?= 1048576
 GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES ?= 4294967296
+GRHSIM_REEMIT_INSPECTION_ARTIFACTS ?= 1
 reemit_grhsim: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/reemit_grhsim.py \
 		--model "$(GRHSIM_REEMIT_MODEL)" --flow "$(GRHSIM_REEMIT_FLOW)" \
 		--max-function-lines "$(GRHSIM_REEMIT_MAX_FUNCTION_LINES)" --max-tu-bytes "$(GRHSIM_REEMIT_MAX_TU_BYTES)" \
 		--max-output-file-bytes "$(GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES)" \
+		$(grhsim_cpp_switches) \
+		$(if $(filter 0,$(GRHSIM_REEMIT_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
 		$(if $(filter 1,$(GRHSIM_REEMIT_EXECUTION_COUNTERS)),--execution-counters,) \
 		$(if $(filter 1,$(GRHSIM_REEMIT_OVERWRITE)),--overwrite,) \
 		$(if $(strip $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES)),--max-supernode-nodes $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES),) \
@@ -3636,7 +3670,7 @@ xs_firrtl_pipeline_manifest: xs_firrtl_inputs
 		echo '    "split-nodes", "dead-code-elim", "constant-analysis", "dead-code-elim",'; \
 		echo '    "alias-analysis", "pattern-detect", "common-expr", "dead-code-elim",'; \
 		echo '    "grh-to-grhsim", "split-event-output",'; \
-		echo '    "split-compute-commit", "partition-compute", "partition-commit",'; \
+		echo '    "activity-partition", "split-compute-commit",'; \
 		echo '    "emit-grhsim-cpp"'; \
 		echo '  ]'; \
 	echo '}'; \
@@ -3758,6 +3792,7 @@ XS_GRHSIM_FLAGS = \
 	--merge-when-size $(XS_GRHSIM_MERGE_WHEN_SIZE) \
 	$(if $(strip $(XS_GRHSIM_MERGE_TRACE)),--merge-trace "$(abspath $(XS_GRHSIM_MERGE_TRACE))",) \
 	--max-function-lines $(XS_GRHSIM_MAX_FUNCTION_LINES) --max-tu-bytes $(XS_GRHSIM_MAX_TU_BYTES) \
+	$(grhsim_cpp_switches) \
 	$(if $(filter-out 4294967296,$(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES)),--max-output-file-bytes $(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES),) \
 	$(if $(strip $(XS_GRHSIM_MODEL_OUTPUT)),--emit-cpp-dir "$(abspath $(XS_GRHSIM_MODEL_OUTPUT))",) \
 	$(if $(filter 0,$(XS_GRHSIM_OVERWRITE_CPP)),--no-overwrite-emit-cpp,) \
@@ -3923,6 +3958,7 @@ xs_grhsim_reemit: check_xs_aggregate_rtl
 		--model "$(XS_GRHSIM_JSON_ABS)" --flow "$(XS_GRHSIM_BUILD_ABS)" \
 		--overwrite \
 		--max-function-lines "$(XS_GRHSIM_MAX_FUNCTION_LINES)" --max-tu-bytes "$(XS_GRHSIM_MAX_TU_BYTES)" \
+		$(grhsim_cpp_switches) \
 		$(if $(filter 1,$(WOLVRIX_GRHSIM_WAVEFORM)),--emit-waveform,)
 
 xs_grhsim_emu: xs_grhsim

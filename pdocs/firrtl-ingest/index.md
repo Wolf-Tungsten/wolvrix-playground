@@ -84,6 +84,12 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 
 [F37](F37-core-dialect-decoupling.md) 将 GRHSIM 的图级执行校验移到仿真流程。Wolvrix IR 通过 `OpDefination` 接入方言，GRH 和 GRHSIM 统一使用小驼峰 op 注册名。
 
+[F39](F39-compute-partition-alignment-plan.md) 从 F38 香山分图基线选取具体 Node 样本，沿 ingest 到最终分图追踪拆分与额外合并的根因，逐轮修复并复验。
+
+[F40](F40-generated-cpp-performance-review.md) 对照最新生成的 GRHSIM 与 GSIM C++，用硬件计数器把 3.3 倍耗时差距分到 SuperNode 函数体、Commit 和 Compute 分发，并列出待验证的问题。
+
+[F41](F41-branch-optimization-plan.md) 以香山 CoreMark 50k 的配对耗时和 CPU 周期衡量运行时收益，用退休分支与预测失败归因，并以热点生成代码回放和模块基准筛选候选。
+
 目标是在 Wolvrix 内实现不依赖 CIRCT 的 FIRRTL 前端，与现有 SV 前端共同
 构建设计。FIRRTL `node` 与 ops 的关联以 attribute 保存；普通 GRH 优化与
 仿真转换不受来源标注限制，允许跨 node CSE、内联、重关联和 DCE。分图
@@ -139,6 +145,9 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 | [F34-post-third-dce-alignment-plan.md](F34-post-third-dce-alignment-plan.md) | 第三次 DCE 后至第四次 DCE 的实现步骤、五界核对与性能验收 |
 | [F35-fourth-dce-alignment-plan.md](F35-fourth-dce-alignment-plan.md) | 第四次 DCE 后的香山全图同名率、逐 pass 耗时与收尾记录 |
 | [F36-state-port-alignment-plan.md](F36-state-port-alignment-plan.md) | 第四次 DCE 后的状态与读写访问形状，以及双端采集方法 |
+| [F39-compute-partition-alignment-plan.md](F39-compute-partition-alignment-plan.md) | Compute 分图的香山基线、结构指标、差异样本与迭代记录 |
+| [F40-generated-cpp-performance-review.md](F40-generated-cpp-performance-review.md) | 生成 C++ 的阶段耗时分解、与 GSIM 的代码形态差异和待验证问题清单 |
+| [F41-branch-optimization-plan.md](F41-branch-optimization-plan.md) | 动态分支优化计划、热点小模块回放和整机 A/B 流程 |
 | [pass-optimization-20261101.md](pass-optimization-20261101.md) | 保留完整优化的 flatten/simplify 实现加速、严格 A/B 与 20 分钟整机复测 |
 | [F10-components.md](F10-components.md) | 真实代表模块的双路线比较、激励、记分板及当前证据 |
 | [F10-replacer.md](F10-replacer.md) | AheadBtbReplacer 独立 PLRU 记分板、四路线执行与 reference 断言缩减 |
@@ -211,6 +220,9 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 | [F34](F34-post-third-dce-alignment-plan.md) | AliasAnalysis、PatternDetect、CommonExpr 与第四次 DCE 对齐 | 历史版本的香山五界采集及功能守卫已通过。§8 按 R0 右值根签名追踪前缀差异，并按 GSIM 判定重写 AliasAnalysis。当前 R1 唯一同名率验收门为 99.6%，同时检查双向退役差异。 |
 | [F35](F35-fourth-dce-alignment-plan.md) | 第四次 DCE 后的全图 Node 对齐 | 按用户要求收尾。第十四轮全图同名率 99.39027%，剩余 15,328 个差异，99.50% 目标暂停。 |
 | [F36](F36-state-port-alignment-plan.md) | 第四次 DCE 后的状态与读写访问对齐 | 145,007 / 145,103 个配对状态读写一致，写侧差异 0，读侧差异 96，未配对 1,997。 |
+| [F39](F39-compute-partition-alignment-plan.md) | Compute 超图结构对齐 | 第七轮将跨三个 replay lane 的 115 成员组改为 40、37、37 三组。同一改写拆开 LoadQueueRAR 的三个 `matchMask` 组。候选归档，工作树恢复第六轮。第七轮候选的香山 CoreMark 50k 可读版关闭计数和 PGO 测得 62.691 秒，GSIM 非 PGO 版为 20.759 秒。每轮逐步记录，满 1 小时检查并加速，满 2 小时硬截止。 |
+| [F40](F40-generated-cpp-performance-review.md) | 生成 C++ 的性能差距复盘与影子分区 Commit | 影子分区及 4.3 到 4.6 的发射改动已接入。全开版香山 CoreMark 50k 通过 NEMU difftest，耗时 128.856 秒，F39 同机复跑为 68.154 秒。单项对照中关闭 SuperNode 内联为 81.010 秒。全开的 writer body 次数较 F39 下降 78.0%。[实现与复测记录](F40-generated-cpp-performance-review.md#712-实现与-coremark-50k-复测) |
+| [F41](F41-branch-optimization-plan.md) | 仿真运行时性能 | 按用户要求在第 16 轮收尾，保留完整 Commit 脏位提示作为性能对照。两侧关闭 PGO 的香山 CoreMark 50k 同批复测中，GRHSIM 容量 64 平均 34.36 秒，GSIM 容量 15 平均 21.31 秒，退休分支为 8.409G 对 4.470G。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按

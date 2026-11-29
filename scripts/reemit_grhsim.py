@@ -10,8 +10,8 @@ import time
 
 import wolvrix
 
-from grhsim_flow import (FlowOptions, STAGES, checked, emit_cpp, finish_simulation_graph, simulation_stage,
-                         store_checkpoint)
+from grhsim_flow import (FlowOptions, STAGES, add_cpp_emit_switches, checked, cpp_emit_switches,
+                         emit_cpp, finish_simulation_graph, simulation_stage, store_checkpoint)
 from grhsim_provenance import capture_generation, write_identity
 
 
@@ -24,6 +24,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--store-checkpoint", action="store_true",
                         help="write the resumed checkpoint even when the input is already commit-partitioned")
     parser.add_argument("--emit-waveform", action="store_true")
+    parser.add_argument("--no-inspection-artifacts", action="store_true")
+    add_cpp_emit_switches(parser)
     parser.add_argument("--execution-counters", action="store_true", help="diagnostic native operation/site counts; changes generated ABI")
     parser.add_argument("--max-function-lines", type=int, default=1024)
     parser.add_argument("--max-tu-bytes", type=int, default=1024 * 1024)
@@ -70,9 +72,9 @@ def main() -> int:
             if getattr(args, field.name) is not None:
                 setattr(options, field.name, getattr(args, field.name))
         stage = simulation_stage(metadata)
-        if stage in ("compute-partitioned", "commit-partitioned"):
+        if stage in ("activity-partitioned", "compute-partitioned", "commit-partitioned"):
             if any(getattr(args, field.name) is not None for field in dataclasses.fields(options)):
-                parser.error("Compute options require a checkpoint at or before compute-commit-split")
+                parser.error("Activity options require a checkpoint taken before activity-partition")
         finish_simulation_graph(session, design="design.main", top=top, options=options, stop_after=args.stop_after)
         progress("schedule ready")
         # A commit-partitioned checkpoint already contains the complete graph
@@ -85,11 +87,15 @@ def main() -> int:
             store_checkpoint(session, flow / "xiangshan_grhsim.json", design="design.main", top=top)
         if args.stop_after == "commit-partitioned":
             progress("emit model")
+            switches = cpp_emit_switches(args, when_size=options.merge_when_size)
+            if args.no_inspection_artifacts:
+                switches["inspection_artifacts"] = False
             emit_cpp(session, design="design.main", top=top, output=flow / "model", overwrite=args.overwrite,
                      generation_identity=identity,
                      max_function_lines=args.max_function_lines, max_tu_bytes=args.max_tu_bytes,
                      max_output_file_bytes=args.max_output_file_bytes,
-                     max_round=args.max_round, waveform=args.emit_waveform, execution_counters=args.execution_counters)
+                     max_round=args.max_round, waveform=args.emit_waveform, execution_counters=args.execution_counters,
+                     **switches)
             progress("model published")
     print("CHECKPOINT SCREENING ONLY: this timing does not qualify as full SV generation", flush=True)
     return 0

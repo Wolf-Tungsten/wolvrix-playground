@@ -14,8 +14,8 @@ from pathlib import Path
 
 import wolvrix
 
-from grhsim_flow import (FlowOptions, checked, emit_cpp, finish_simulation_graph,
-                         record_stage_event, run_pass, stage_journal_scope,
+from grhsim_flow import (FlowOptions, add_cpp_emit_switches, checked, cpp_emit_switches, emit_cpp,
+                         finish_simulation_graph, record_stage_event, run_pass, stage_journal_scope,
                          store_checkpoint)
 
 
@@ -177,6 +177,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--emit-cpp-dir", type=Path)
     parser.add_argument("--overwrite-emit-cpp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--emit-waveform", action="store_true")
+    add_cpp_emit_switches(parser)
     parser.add_argument("--max-function-lines", type=int, default=1024,
                         help="actual line limit for every emitted function, including dispatchers")
     parser.add_argument("--max-tu-bytes", type=int, default=1024 * 1024)
@@ -364,7 +365,7 @@ def main() -> int:
         def checkpoint(stage):
             if stage == "converted" and args.dump_post_conversion_json:
                 store_checkpoint(session, args.dump_post_conversion_json.resolve(), design="design.main", top=args.top)
-            if stage == "compute-commit-split" and args.dump_pre_partition_json:
+            if stage == "event-output-split" and args.dump_pre_partition_json:
                 store_checkpoint(session, args.dump_pre_partition_json.resolve(), design="design.main", top=args.top)
             if args.checkpoint_dir:
                 store_checkpoint(session, args.checkpoint_dir.resolve() / f"{stage}.json", design="design.main", top=args.top)
@@ -380,7 +381,8 @@ def main() -> int:
                 generation_identity=identity,
                 overwrite=args.overwrite_emit_cpp, max_function_lines=args.max_function_lines,
                 max_tu_bytes=args.max_tu_bytes, max_round=args.max_round, waveform=args.emit_waveform,
-                max_output_file_bytes=args.max_output_file_bytes))
+                max_output_file_bytes=args.max_output_file_bytes,
+                **cpp_emit_switches(args, when_size=options.merge_when_size)))
     if args.roundtrip_verify:
         def verify_roundtrip():
             with wolvrix.Session() as session:

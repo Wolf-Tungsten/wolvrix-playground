@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from census_f39_compute_membership import membership_changes, pairing_changes, summarize
 from compare_f38_partition_traces import STAGES, Trace, match_nodes
 
 
@@ -70,3 +71,43 @@ class PartitionTraceTest(unittest.TestCase):
         self.assertEqual(list(lhs), [0, 2])
         self.assertEqual(list(rhs), [0, 1])
         self.assertEqual(exact, 1)
+
+    def test_membership_census_counts_split_and_combined_pairs(self):
+        summary = summarize(3, [10, 10, 10, 11], 2, [12, 12, 13, 13], 1)
+        self.assertEqual(summary["nonempty_intersections"], 3)
+        self.assertEqual(summary["split_gsim_groups"], 1)
+        self.assertEqual(summary["combined_wolvrix_groups"], 1)
+        self.assertEqual(summary["gsim_groups_without_cohort_members"], 1)
+        self.assertEqual(summary["wolvrix_groups_without_cohort_members"], 0)
+        self.assertEqual(summary["extra_blocks_split_from_gsim_groups"], 1)
+        self.assertEqual(summary["extra_blocks_combined_by_wolvrix_groups"], 1)
+        self.assertEqual(summary["cohort_pairs_separated_in_wolvrix"], 2)
+        self.assertEqual(summary["cohort_pairs_combined_in_wolvrix"], 1)
+        self.assertEqual(summary["split_samples"], [{
+            "gsim_supernode": 10,
+            "separated_pairs": 2,
+            "cohort_members": 3,
+            "wolvrix_supernodes": {12: [0, 1], 13: [2]},
+        }])
+
+    def test_membership_census_identifies_pairing_changes(self):
+        gsim = self.trace("gsim", HEADER + nodes("shared", "lost", "recovered"))
+        sides = [({}, None, [7, 8], [0, 1]), ({}, None, [9, 10], [0, 2])]
+        self.assertEqual(pairing_changes(gsim.path, [0], sides), {
+            "lost": [{"gsim_node": 1, "wolvrix_node": 8, "names": ["lost"]}],
+            "recovered": [{"gsim_node": 2, "wolvrix_node": 10, "names": ["recovered"]}],
+        })
+
+    def test_membership_census_reports_pair_changes_with_unchanged_totals(self):
+        gsim = [1, 1, 1, 2, 3]
+        before = [10, 10, 11, 11, 12]
+        after = [21, 20, 20, 22, 21]
+        baseline = summarize(3, gsim, 3, before, 0)
+        candidate = summarize(3, gsim, 3, after, 0)
+        self.assertEqual(baseline, candidate)
+        self.assertEqual(membership_changes(gsim, before, after, baseline, candidate), {
+            "cohort_pairs_reunited_in_wolvrix": 1,
+            "cohort_pairs_newly_separated_in_wolvrix": 1,
+            "cohort_pairs_no_longer_combined_in_wolvrix": 1,
+            "cohort_pairs_newly_combined_in_wolvrix": 1,
+        })

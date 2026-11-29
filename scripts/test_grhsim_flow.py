@@ -82,10 +82,8 @@ int main() {
                 with mock.patch("grhsim_flow.run_pass", wraps=run_pass) as passes:
                     finish_simulation_graph(session, design="design.main", top="top", options=options)
                 executed = [call.args[1] for call in passes.call_args_list]
-                for name in ("grh-to-grhsim", "split-event-output",
-                             "split-compute-commit", "partition-compute",
-                             "partition-commit"):
-                    self.assertIn(name, executed)
+                self.assertEqual(executed[-4:], ["grh-to-grhsim", "split-event-output",
+                                                 "activity-partition", "split-compute-commit"])
                 for name in ("dead-code-elim", "expr-opt", "used-bits", "split-nodes", "constant-analysis",
                              "alias-analysis", "pattern-detect", "common-expr"):
                     self.assertIn(name, executed)
@@ -124,6 +122,25 @@ annotations-on annotations-off:
         self.assertEqual(FlowOptions(max_supernode_nodes=4, merge_when_size=0,
                                      merge_trace="merge.tsv").compute_options(),
                          {"max_supernode_nodes": 4, "merge_when_size": 0, "merge_trace": "merge.tsv"})
+
+    def test_emit_without_inspection_artifacts(self):
+        work = WORK / "inspection-artifacts"
+        fixture = ROOT / "wolvrix/tests/ingest/data/firrtl/state/rename.fir"
+        with wolvrix.Session() as session:
+            checked(session.read_firrtl(str(fixture), tops=["top"]), "read inspection artifact fixture")
+            finish_simulation_graph(session, design="design.main", top="top")
+            for name, inspection in (("default", True), ("lean", False)):
+                emit_cpp(session, design="design.main", top="top", output=work / name, overwrite=True,
+                         inspection_artifacts=inspection)
+        complete, lean = work / "default", work / "lean"
+        manifest = json.loads((lean / "manifest.json").read_text())
+        for name in ("grhsim.txt", "code-map.json"):
+            self.assertTrue((complete / name).is_file())
+            self.assertFalse((lean / name).exists())
+        self.assertNotIn("code_map", manifest)
+        for name in (*manifest["sources"], "grhsim_top.hpp", "Makefile",
+                     "activation-stats.json", "commit-stats.json", "private-mux-stats.json"):
+            self.assertEqual((complete / name).read_bytes(), (lean / name).read_bytes(), name)
 
     def test_retired_api_is_absent(self):
         for name in ("lower_grhsim", "run_grhsim_pass", "run_grhsim_pipeline", "load_grhsim", "store_grhsim"):
@@ -179,6 +196,28 @@ endmodule
             self.assertFalse(any(session.kind(key) == "grhsim-model" for key in session.keys()))
 
         final = checkpoints["commit-partitioned"].read_bytes()
+        # The old pre-Compute stage stored writers under a singleton Commit
+        # owner. Those writers still take part in Activity partitioning on replay.
+        legacy = json.loads(checkpoints["event-output-split"].read_bytes())
+        graph = legacy["graphs"][0]
+        graph["metadata"]["grhsim.computeCommitSplit"] = {"t": "bool", "v": True}
+        writers = [op for op in graph["ops"] if op["kind"].startswith("grhsim.registerWrite")]
+        self.assertTrue(writers)
+        for op in writers:
+            op["attrs"]["grhsim.partition"]["vs"] = ["commit"]
+        legacy_path = WORK / "legacy-compute-commit-split.json"
+        legacy_path.write_text(json.dumps(legacy))
+        with wolvrix.Session() as session:
+            checked(session.read_json_file(str(legacy_path), out_design="design.main"),
+                    "load legacy compute/commit checkpoint")
+            with mock.patch("grhsim_flow.run_pass", wraps=run_pass) as passes:
+                finish_simulation_graph(session, design="design.main", top="flow_top", options=options)
+            self.assertEqual([call.args[1] for call in passes.call_args_list],
+                             ["activity-partition", "split-compute-commit"])
+            rewritten = WORK / "legacy-compute-commit-split-resumed.json"
+            store_checkpoint(session, rewritten, design="design.main", top="flow_top")
+            self.assertEqual(rewritten.read_bytes(), final)
+
         for stage, path in checkpoints.items():
             graph = json.loads(path.read_bytes())["graphs"][0]
             self.assertNotIn("grhsim.stage", graph.get("metadata", {}))
@@ -204,7 +243,7 @@ endmodule
                     self.assertEqual(resumed_stages, list(STAGES))
                 rewritten = WORK / f"{stage}-resumed.json"
                 store_checkpoint(session, rewritten, design="design.main", top="flow_top")
-                if stage in ("compute-partitioned", "commit-partitioned"):
+                if stage in ("activity-partitioned", "commit-partitioned"):
                     self.assertEqual(rewritten.read_bytes(), final)
                 for budget in (16, 1024):
                     case = WORK / f"{stage}-b{budget}"

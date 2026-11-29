@@ -22,8 +22,8 @@ RETIRED_CPP = re.compile(r"\b(?:GrhSimModel|CpuProgram|CpuMapping|lowerGrhToGrhS
                          r"load_grhsim|store_grhsim)|py_list_grhsim_passes)\b")
 RETIRED_SYMBOL = "wolvrix::lib::grhsim::"
 RETIRED_TREES = ("wolvrix/include/grhsim", "wolvrix/lib/grhsim")
-PASS_ORDER = ("grh-to-grhsim", "split-event-output", "split-compute-commit",
-              "partition-compute", "partition-commit")
+PASS_ORDER = ("grh-to-grhsim", "split-event-output", "activity-partition",
+              "split-compute-commit")
 
 
 def python_issues(source, name):

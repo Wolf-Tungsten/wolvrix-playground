@@ -417,7 +417,7 @@ def generate(args, top):
             store_checkpoint(session, base, design="design.main", top=top)
             (work / f"{language}-ports.json").write_text(json.dumps(port_values(base), indent=2) + "\n")
             finish_simulation_graph(session, design="design.main", top=top, options=options,
-                                    stop_after="compute-commit-split")
+                                    stop_after="event-output-split")
             common = work / f"{language}-common.json"
             store_checkpoint(session, common, design="design.main", top=top)
             common_identity = file_identity(common)

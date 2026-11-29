@@ -322,7 +322,7 @@ circuit SimTop :
                           if row["scope"] == "pipeline" and row["event"] == "done"],
                          ["ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline()],
                           "grh-to-grhsim", "split-event-output",
-                          "split-compute-commit", "partition-compute", "partition-commit",
+                          "activity-partition", "split-compute-commit",
                           "emit-grhsim-cpp"])
         # eq(invalid, 0) must evaluate as eq(0, 0) before constant-analysis.
         # A manifest ignored until TwoState projection would produce zero.
@@ -823,14 +823,14 @@ circuit SimTop :
         rows = [json.loads(line) for line in journal.read_text().splitlines()]
         production = [row for row in rows if row["scope"] == "pipeline"]
         expected = ["ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline()],
-                    "grh-to-grhsim", "split-event-output", "split-compute-commit",
-                    "partition-compute", "partition-commit", "emit-grhsim-cpp"]
+                    "grh-to-grhsim", "split-event-output", "activity-partition",
+                    "split-compute-commit", "emit-grhsim-cpp"]
         self.assertEqual([(row["stage"], row["event"]) for row in production],
                          [(stage, event) for stage in expected for event in ("start", "done")])
         verification = [row for row in rows if row["scope"] == "verification"]
         self.assertEqual([(row["stage"], row["event"]) for row in verification], [
-            ("verify-roundtrip", "start"), ("partition-commit", "start"),
-            ("partition-commit", "done"), ("verify-roundtrip", "done"),
+            ("verify-roundtrip", "start"), ("split-compute-commit", "start"),
+            ("split-compute-commit", "done"), ("verify-roundtrip", "done"),
         ] if checkpoints else [])
         if checkpoints:
             # Resume without the source manifest: checkpoint evidence, not the
@@ -850,7 +850,7 @@ circuit SimTop :
             self.assertEqual([row["stage"] for row in resume_rows
                               if row["scope"] == "pipeline" and row["event"] == "done"], [
                 "load flat GRH", "grh-to-grhsim", "split-event-output",
-                "split-compute-commit", "partition-compute", "partition-commit", "emit-grhsim-cpp",
+                "activity-partition", "split-compute-commit", "emit-grhsim-cpp",
             ])
             self.assertTrue(resumed.is_file())
             self.assertTrue((self.work / "resumed-model/grhsim.txt").is_file())
@@ -868,13 +868,13 @@ circuit SimTop :
                                  for op in explicit["graphs"][0]["ops"]))
             pre_partition = json.loads((self.work / "explicit-pre-partition.json").read_text())
             metadata = pre_partition["graphs"][0]["metadata"]
-            self.assertIn("grhsim.computeCommitSplit", metadata)
-            self.assertNotIn("grhsim.computePartitioned", metadata)
+            self.assertIn("grhsim.eventOutputSplit", metadata)
+            self.assertNotIn("grhsim.activityPartitioned", metadata)
         identity = json.loads((model / "generation-identity.json").read_text())
         self.assertEqual(identity["kind"], "original-firrtl-mixed")
         self.assertTrue(identity["ingest_dependencies"])
         self.assertIn("source_0", identity["inputs"])
-        self.assertIs(identity["firrtl_node_policy"]["grhsim.computePartitioned"], True)
+        self.assertIs(identity["firrtl_node_policy"]["grhsim.activityPartitioned"], True)
         (self.work / "driver.cpp").write_text("""#include "model/grhsim_SimTop.hpp"
 #include <cassert>
 int main(){GrhSIM_SimTop m;m.init();for(unsigned a=0;a<256;++a){m.a=a;m.eval();assert(m.y==(((a^165)+3)&255));}}

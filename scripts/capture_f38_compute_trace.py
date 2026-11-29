@@ -6,7 +6,8 @@ from pathlib import Path
 
 import wolvrix
 
-from grhsim_flow import FlowOptions, checked, emit_cpp, finish_simulation_graph, run_pass, store_checkpoint
+from grhsim_flow import (FlowOptions, add_cpp_emit_switches, checked, cpp_emit_switches, emit_cpp,
+                         finish_simulation_graph, run_pass, store_checkpoint)
 from grhsim_provenance import capture_generation, file_identity, write_identity
 from wolvrix_xs_grhsim import firrtl_canonical_pipeline, flat_checkpoint_stat, read_source_manifest
 
@@ -66,11 +67,19 @@ def main():
     parser.add_argument("--fourth-dce-checkpoint", type=Path)
     parser.add_argument("--resume-fourth-dce", action="store_true")
     parser.add_argument("--emit", action="store_true")
+    parser.add_argument("--no-trace", action="store_true", help="skip the partition TSV")
+    parser.add_argument("--no-inspection-artifacts", action="store_true",
+                        help="skip the readable GRHSIM dump and code map for an emit-only measurement")
+    parser.add_argument("--partition-checkpoint", type=Path,
+                        help="save the final partitioned graph for re-emission")
+    add_cpp_emit_switches(parser)
     parser.add_argument("--max-tu-bytes", type=int, default=16777216)
     parser.add_argument("--max-output-file-bytes", type=int, default=34359738368)
     args = parser.parse_args()
     if args.resume_fourth_dce and args.fourth_dce_checkpoint is None:
         parser.error("--resume-fourth-dce requires --fourth-dce-checkpoint")
+    if not 0 <= args.inline_compute_segment_bytes < 2**64:
+        parser.error("--inline-compute-segment-bytes must be a uint64")
     args.output.mkdir(parents=True, exist_ok=True)
     request = read_request(args)
     input_files = {source["path"]: file_identity(source["path"]) for source in request["sources"]}
@@ -81,11 +90,16 @@ def main():
             path = Path(request["input_root"]) / path
         input_files[str(path.resolve())] = file_identity(path)
     source_identity = {"request": request, "inputs": input_files}
+    emit_switches = cpp_emit_switches(args, when_size=args.when_size)
+    if args.no_inspection_artifacts:
+        emit_switches["inspection_artifacts"] = False
     settings = {
         "input": str(args.input.resolve()), "top": args.top, "source": source_identity,
         "max_supernode_nodes": args.supernode_max_size, "merge_when_size": args.when_size,
         "input_sha256": input_files[str(args.input.resolve())]["sha256"],
     }
+    if args.emit:
+        settings["emit"] = emit_switches
     identity = capture_generation("f38-partition", configuration=settings)
     write_identity(args.output / "wolvrix-input.json", settings)
     write_identity(args.output / "wolvrix-generation.json", identity)
@@ -95,13 +109,16 @@ def main():
         prepare_graph(session, design, args, request, source_identity)
         finish_simulation_graph(
             session, design=design, top=args.top, preprocessed=True,
-            options=FlowOptions(args.supernode_max_size, args.when_size, str(args.output / "wolvrix.tsv")),
-            stop_after="commit-partitioned" if args.emit else "compute-partitioned",
+            options=FlowOptions(args.supernode_max_size, args.when_size,
+                                None if args.no_trace else str(args.output / "wolvrix.tsv")),
+            stop_after="commit-partitioned" if args.emit else "activity-partitioned",
         )
+        if args.partition_checkpoint:
+            store_checkpoint(session, args.partition_checkpoint, design=design, top=args.top)
         if args.emit:
             emit_cpp(session, design=design, top=args.top, output=args.output / "model", overwrite=True,
                      generation_identity=identity, max_tu_bytes=args.max_tu_bytes,
-                     max_output_file_bytes=args.max_output_file_bytes)
+                     max_output_file_bytes=args.max_output_file_bytes, **emit_switches)
 
 
 if __name__ == "__main__":
