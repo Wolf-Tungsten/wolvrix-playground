@@ -62,6 +62,10 @@ def add_cpp_emit_switches(parser: argparse.ArgumentParser) -> None:
                         default=False, help="evaluate private scalar write arguments inside the task guard")
     parser.add_argument("--nested-private-mux-regions", action=argparse.BooleanOptionalAction,
                         default=False, help="include private nested muxes in the enclosing arm")
+    parser.add_argument("--dense-next-arrays", action=argparse.BooleanOptionalAction,
+                        default=False, help="use fixed NEXT slots for small arrays in the single-clock model")
+    parser.add_argument("--sparse-next-commit", action=argparse.BooleanOptionalAction,
+                        default=False, help="dispatch only set state bits in single-clock Commit")
 
 
 def cpp_emit_switches(args: argparse.Namespace, *, when_size: int) -> dict:
@@ -95,6 +99,10 @@ def cpp_emit_switches(args: argparse.Namespace, *, when_size: int) -> dict:
         options["guard_write_arguments"] = True
     if args.nested_private_mux_regions:
         options["nested_private_mux_regions"] = True
+    if args.dense_next_arrays:
+        options["dense_next_arrays"] = True
+    if args.sparse_next_commit:
+        options["sparse_next_commit"] = True
     return options
 
 
@@ -149,6 +157,7 @@ def record_stage_event(stage: str, event: str, *, elapsed_s: float | None = None
 
 
 STAGES = ("converted", "event-output-split", "activity-partitioned", "commit-partitioned")
+SINGLE_CLOCK_STAGES = ("converted", "event-free-activity-partitioned")
 
 
 def simulation_stage(metadata):
@@ -156,6 +165,7 @@ def simulation_stage(metadata):
     if "grhsim.executionFailed" in metadata:
         raise ValueError("Cannot resume a failed GRHSIM checkpoint")
     for key, stage in (
+        ("grhsim.eventFreeActivityPartitioned", SINGLE_CLOCK_STAGES[-1]),
         ("grhsim.commitPartitioned", "commit-partitioned"),
         ("grhsim.activityPartitioned", "activity-partitioned"),
         ("grhsim.computePartitioned", "compute-partitioned"),
@@ -201,6 +211,7 @@ class FlowOptions:
     max_supernode_nodes: int = 35
     merge_when_size: int = 5
     merge_trace: str | None = None
+    isolate_rising_calls: bool | None = None
 
     def compute_options(self) -> dict:
         options = {
@@ -214,20 +225,24 @@ class FlowOptions:
 
 def finish_simulation_graph(session, *, design: str, top: str,
                             options: FlowOptions | None = None, checkpoint=None,
-                            stop_after: str = "commit-partitioned",
+                            stop_after: str | None = None,
                             preprocessed: bool = False) -> None:
     """Resume completed graph stages and always rebuild the revision-local schedule."""
     info = session.graph_metadata(design=design, top=top)
     metadata = info["metadata"]
     stage = simulation_stage(metadata)
-    if stop_after not in STAGES:
+    single_clock = metadata.get("grhsim.model") == "single-clock"
+    sequence = SINGLE_CLOCK_STAGES if single_clock else STAGES
+    if stop_after is None:
+        stop_after = sequence[-1]
+    if stop_after not in sequence:
         raise ValueError(f"Unknown stop stage: {stop_after}")
     options = options or FlowOptions()
     # The old pre-Compute checkpoint still contains all inputs to Activity.
     # The old post-Compute checkpoint can also finish its original schedule.
     stage_index = {"compute-commit-split": 1, "compute-partitioned": 2}
-    index = stage_index.get(stage) if stage not in STAGES else STAGES.index(stage)
-    if index is not None and index > STAGES.index(stop_after):
+    index = stage_index.get(stage) if stage not in sequence else sequence.index(stage)
+    if index is not None and index > sequence.index(stop_after):
         raise ValueError("Checkpoint has already passed the requested stop stage")
 
     def run(name, **kwargs):
@@ -270,6 +285,22 @@ def finish_simulation_graph(session, *, design: str, top: str,
         # stage used by restart and round-trip verification.
         run("grh-to-grhsim", logic_domain="2state")
         stage = "converted"
+    if single_clock:
+        if stage == "converted":
+            saved()
+            if stage == stop_after:
+                return
+            compute_options = options.compute_options()
+            if options.isolate_rising_calls:
+                compute_options["isolate_rising_calls"] = True
+            run("event-free-activity-partition", **compute_options)
+        elif stage == sequence[-1]:
+            run("event-free-activity-partition")
+        else:
+            raise ValueError(f"Incompatible stage for single-clock model: {stage}")
+        stage = sequence[-1]
+        saved()
+        return
     stages = (
         ("split-event-output", {}),
         ("activity-partition", options.compute_options()),
@@ -303,13 +334,18 @@ def emit_cpp(session, *, design: str, top: str, output: Path, overwrite: bool = 
     backup = candidate.with_name(candidate.name + ".previous")
     try:
         identity = generation_identity if generation_identity is not None else capture_generation("api-emit")
-        checked(session.emit_grhsim_cpu_st_cpp(design=design, top=[top], output=str(candidate), **options), "emit grhsim-cpu-st-cpp")
+        metadata = session.graph_metadata(design=design, top=top)["metadata"]
+        single_clock = metadata.get("grhsim.model") == "single-clock"
+        emitter = (session.emit_grhsim_single_clock_cpu_st_cpp if single_clock
+                   else session.emit_grhsim_cpu_st_cpp)
+        checked(emitter(design=design, top=[top], output=str(candidate), **options), emitter.__name__)
         write_identity(candidate / "generation-identity.json", {
-            **identity, "emit": {"top": top, "options": options},
+            **identity, "emit": {"top": top, "options": options, "model": metadata.get("grhsim.model", "event")},
             "firrtl_node_policy": {key: value for key, value in
-                session.graph_metadata(design=design, top=top)["metadata"].items()
+                metadata.items()
                 if key in ("firrtl.nodeOptimization",
-                           "grhsim.activityPartitioned", "grhsim.computePartitioned")},
+                           "grhsim.activityPartitioned", "grhsim.computePartitioned",
+                           "grhsim.eventFreeActivityPartitioned")},
             "generated": generated_identity(candidate)})
         if output.exists():
             os.rename(output, backup)

@@ -10,7 +10,7 @@ import time
 
 import wolvrix
 
-from grhsim_flow import (FlowOptions, STAGES, add_cpp_emit_switches, checked, cpp_emit_switches,
+from grhsim_flow import (FlowOptions, STAGES, SINGLE_CLOCK_STAGES, add_cpp_emit_switches, checked, cpp_emit_switches,
                          emit_cpp, finish_simulation_graph, simulation_stage, store_checkpoint)
 from grhsim_provenance import capture_generation, write_identity
 
@@ -35,7 +35,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--max-supernode-nodes", type=int, help="maximum unified nodes per supernode")
     parser.add_argument("--merge-when-size", type=int)
     parser.add_argument("--merge-trace")
-    parser.add_argument("--stop-after", choices=STAGES, default=STAGES[-1])
+    parser.add_argument("--isolate-rising-calls", action="store_true", default=None)
+    parser.add_argument("--stop-after", choices=(*STAGES, SINGLE_CLOCK_STAGES[-1]))
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     flow = args.flow.resolve()
@@ -72,10 +73,19 @@ def main() -> int:
             if getattr(args, field.name) is not None:
                 setattr(options, field.name, getattr(args, field.name))
         stage = simulation_stage(metadata)
-        if stage in ("activity-partitioned", "compute-partitioned", "commit-partitioned"):
+        final_stage = SINGLE_CLOCK_STAGES[-1] if metadata.get("grhsim.model") == "single-clock" else STAGES[-1]
+        if stage in ("activity-partitioned", "compute-partitioned", final_stage):
             if any(getattr(args, field.name) is not None for field in dataclasses.fields(options)):
                 parser.error("Activity options require a checkpoint taken before activity-partition")
-        finish_simulation_graph(session, design="design.main", top=top, options=options, stop_after=args.stop_after)
+        preprocessed = False
+        if stage is None and args.model.with_name(args.model.stem + ".prefix-identity.json").is_file():
+            from wolvrix_xs_grhsim import resolve_flat_prefix
+
+            preprocessed, _ = resolve_flat_prefix(args.model, top=top)
+        if options.isolate_rising_calls and final_stage != SINGLE_CLOCK_STAGES[-1]:
+            parser.error("--isolate-rising-calls requires a single-clock checkpoint")
+        finish_simulation_graph(session, design="design.main", top=top, options=options,
+                                stop_after=args.stop_after, preprocessed=preprocessed)
         progress("schedule ready")
         # A commit-partitioned checkpoint already contains the complete graph
         # state needed by the emitter.  Re-saving a multi-gigabyte JSON after
@@ -83,9 +93,9 @@ def main() -> int:
         # can dominate a checkpoint re-emit.  Keep the old artifact-producing
         # behavior for earlier stages, and allow callers to request the
         # redundant write explicitly when they need a fresh checkpoint file.
-        if stage != "commit-partitioned" or args.store_checkpoint:
+        if stage != final_stage or args.store_checkpoint:
             store_checkpoint(session, flow / "xiangshan_grhsim.json", design="design.main", top=top)
-        if args.stop_after == "commit-partitioned":
+        if args.stop_after in (None, final_stage):
             progress("emit model")
             switches = cpp_emit_switches(args, when_size=options.merge_when_size)
             if args.no_inspection_artifacts:

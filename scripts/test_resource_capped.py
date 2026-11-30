@@ -133,6 +133,54 @@ class ResourceCapTests(unittest.TestCase):
             self.assertIn(argument, arguments)
         self.assertEqual(arguments[-4:], ["--", "make", "-j1", "run"])
 
+    def test_pressure_already_high_refuses_to_start_workload(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as directory:
+            output = Path(directory) / "report.json"
+            with mock.patch.object(cap, "unified_cgroup", return_value="/parent"), \
+                 mock.patch.object(cap, "control", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                 mock.patch.object(cap.MemoryPressureGuard, "read", return_value=(16.0, 100)), \
+                 mock.patch.object(cap.subprocess, "Popen") as launch:
+                self.assertEqual(cap.run(["must-not-run"], 123, output, pressure_percent=15), 125)
+            launch.assert_not_called()
+            self.assertIn("memory pressure already high", json.loads(output.read_text())["error"])
+
+    def test_pressure_must_persist_at_the_same_source(self):
+        with mock.patch.object(cap.time, "monotonic", side_effect=(0, 1, 2, 3, 4, 5)), \
+             mock.patch.object(cap.MemoryPressureGuard, "read", side_effect=(
+                 (0.0, 0), (0.0, 0),
+                 (0.0, 200_000), (0.0, 0),
+                 (0.0, 200_000), (0.0, 200_000),
+                 (0.0, 200_000), (0.0, 400_000),
+                 (0.0, 200_000), (0.0, 400_000),
+                 (0.0, 200_000), (0.0, 600_000),
+             )):
+            guard = cap.MemoryPressureGuard(15, 2, "/user.slice/user@1000.service/work.scope")
+            self.assertIsNone(guard.observe())
+            self.assertIsNone(guard.observe())
+            self.assertEqual(guard.observe(), {
+                "source": "/sys/fs/cgroup/user.slice/user@1000.service/memory.pressure",
+                "stall_percent": 20.0, "sustained_s": 2,
+            })
+
+    def test_pressure_trigger_stops_only_this_service(self):
+        trigger = {"source": "/proc/pressure/memory", "stall_percent": 20.0, "sustained_s": 3.0}
+        with mock.patch.object(cap.MemoryPressureGuard, "read", return_value=(0.0, 0)):
+            guard = cap.MemoryPressureGuard(15, 3, "/parent")
+        child = mock.MagicMock()
+        child.__enter__.return_value = child
+        child.wait.side_effect = [subprocess.TimeoutExpired("systemd-run", 0.5), 137]
+        child.poll.side_effect = [None, 137]
+        report = {}
+        with mock.patch.object(guard, "observe", return_value=trigger), \
+             mock.patch.object(cap.subprocess, "Popen", return_value=child), \
+             mock.patch.object(cap, "control", return_value=subprocess.CompletedProcess([], 0, "", "")) as stop, \
+             mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(guard.run(["systemd-run"], {}, "x.service", report), 125)
+        stop.assert_called_once_with(["stop", "x.service"])
+        child.kill.assert_not_called()
+        self.assertEqual(report["pressure_trigger"], trigger)
+        self.assertEqual(report["systemd_run_returncode"], 137)
+
     def test_nonpositive_deadline_never_launches_workload(self):
         for value in ("0", "-1"):
             with self.subTest(value=value), \

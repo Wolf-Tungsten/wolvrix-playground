@@ -75,6 +75,19 @@ class FirrtlHarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "snapshot files differ"):
             self.prepare()
 
+    def test_snapshot_pins_native_external_models(self):
+        model = self.work / "model.cpp"
+        model.write_text("void model() {}\n")
+        first = self.prepare(extra_sources=[model])
+        self.assertEqual(first["generated_directory"], str(self.output / "generated-src"))
+        self.assertEqual((self.output / "generated-src/model.cpp").read_text(), model.read_text())
+        self.assertEqual(self.prepare(extra_sources=[model])["snapshot_sha256"], first["snapshot_sha256"])
+        model.write_text("void changed_model() {}\n")
+        with self.assertRaisesRegex(ValueError, "external harness sources changed"):
+            self.prepare(extra_sources=[model])
+        refreshed = self.prepare(extra_sources=[model], refresh=True)
+        self.assertNotEqual(refreshed["snapshot_sha256"], first["snapshot_sha256"])
+
     def test_firrtl_change_rejected_refresh_preserves_previous_snapshot(self):
         first = self.prepare()
         self.firrtl.write_text("FIRRTL version 6.0.0\ncircuit Changed :\n")

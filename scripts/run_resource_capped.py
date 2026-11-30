@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -140,7 +141,8 @@ def service_environment(environment: dict[str, str]) -> dict[str, str]:
 
 def make_command(command: list[str], unit: str, limit: int, output: Path,
                  parent: str, environment: dict[str, str],
-                 runtime_max_seconds: int | None = None, oom_preference: str = "none") -> list[str]:
+                 runtime_max_seconds: int | None = None, oom_preference: str = "none",
+                 guard_pressure: bool = False) -> list[str]:
     script = str(Path(__file__).resolve())
     common = [sys.executable, script, "--memory-max-bytes", str(limit),
               "--parent-cgroup", parent, "--unit-id", unit]
@@ -162,8 +164,9 @@ def make_command(command: list[str], unit: str, limit: int, output: Path,
         # A service deadline reaches nested process groups as well. Keep the
         # recorder outside the service and collect evidence in ExecStopPost.
         arguments.extend(("--property=RuntimeMaxSec=" + str(runtime_max_seconds) + "s",
-                          "--property=RuntimeRandomizedExtraSec=0",
-                          "--property=KillSignal=SIGKILL", "--property=SendSIGKILL=yes"))
+                          "--property=RuntimeRandomizedExtraSec=0"))
+    if runtime_max_seconds is not None or guard_pressure:
+        arguments.extend(("--property=KillSignal=SIGKILL", "--property=SendSIGKILL=yes"))
     # NAME without '=value' tells systemd-run to copy its own environment.
     # Values (which may contain secrets) never enter the command line or report.
     arguments.extend("--setenv=" + name for name in sorted(environment)
@@ -177,6 +180,81 @@ def control(arguments: list[str]) -> subprocess.CompletedProcess:
                           timeout=15, check=False)
 
 
+class MemoryPressureGuard:
+    def __init__(self, percent: float, seconds: float, parent: str):
+        self.percent = percent
+        self.seconds = seconds
+        self.sources = [Path("/proc/pressure/memory")]
+        for group in Path(parent).parents:
+            if re.fullmatch(r"user@\d+\.service", group.name):
+                self.sources.append(Path("/sys/fs/cgroup") / str(group).lstrip("/") / "memory.pressure")
+                break
+        self.previous_time = time.monotonic()
+        self.previous_totals = {}
+        self.sustained_since = {}
+        for source in self.sources:
+            avg10, total = self.read(source)
+            if avg10 >= percent:
+                raise RuntimeError(f"memory pressure already high at {source}: avg10={avg10}%")
+            self.previous_totals[source] = total
+
+    @staticmethod
+    def read(source: Path) -> tuple[float, int]:
+        for line in source.read_text().splitlines():
+            name, _, fields = line.partition(" ")
+            if name != "some":
+                continue
+            values = dict(field.split("=", 1) for field in fields.split())
+            avg10 = float(values.get("avg10", "nan"))
+            total = int(values.get("total", "-1"))
+            if 0 <= avg10 <= 100 and total >= 0:
+                return avg10, total
+        raise ValueError(f"invalid memory PSI at {source}")
+
+    def observe(self) -> dict | None:
+        now = time.monotonic()
+        elapsed = now - self.previous_time
+        if elapsed <= 0:
+            return None
+        for source in self.sources:
+            _, total = self.read(source)
+            # PSI total counts wall time spent stalled in microseconds.
+            percent = (total - self.previous_totals[source]) / (elapsed * 10_000)
+            self.previous_totals[source] = total
+            if percent < self.percent:
+                self.sustained_since.pop(source, None)
+                continue
+            sustained = now - self.sustained_since.setdefault(source, self.previous_time)
+            if sustained >= self.seconds:
+                return {"source": str(source), "stall_percent": percent, "sustained_s": sustained}
+        self.previous_time = now
+        return None
+
+    def run(self, arguments: list[str], environment: dict[str, str], unit: str, report: dict) -> int:
+        with subprocess.Popen(arguments, env=environment) as child:
+            try:
+                while True:
+                    try:
+                        return child.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        trigger = self.observe()
+                        if trigger:
+                            report["pressure_trigger"] = trigger
+                            print(f"[resource-cap] stopping {unit} for memory pressure at {trigger['source']}",
+                                  file=sys.stderr, flush=True)
+                            return 125
+            finally:
+                if child.poll() is None:
+                    try:
+                        stopped = control(["stop", unit])
+                        if stopped.returncode:
+                            raise RuntimeError("could not stop pressure-guarded service: " + stopped.stderr.strip())
+                        report["systemd_run_returncode"] = child.wait(timeout=15)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
+
 def read_json(path: Path) -> dict | None:
     try:
         return json.loads(path.read_text())
@@ -185,7 +263,8 @@ def read_json(path: Path) -> dict | None:
 
 
 def run(command: list[str], limit: int, output: Path,
-        runtime_max_seconds: int | None = None, oom_preference: str = "none") -> int:
+        runtime_max_seconds: int | None = None, oom_preference: str = "none",
+        pressure_percent: float | None = None, pressure_seconds: float = 3.0) -> int:
     output = output.resolve()
     unit = "wolvrix-capped-" + uuid.uuid4().hex + ".service"
     report = {"schema": SCHEMA, "unit": unit, "memory_max_bytes": limit,
@@ -195,6 +274,9 @@ def run(command: list[str], limit: int, output: Path,
         report["managed_oom_preference_requested"] = oom_preference
     if runtime_max_seconds is not None:
         report["runtime_max_seconds"] = runtime_max_seconds
+    if pressure_percent is not None:
+        report["pressure_limit_percent"] = pressure_percent
+        report["pressure_limit_s"] = pressure_seconds
     write_json(output, report)
     started = time.monotonic()
     launched = False
@@ -210,8 +292,11 @@ def run(command: list[str], limit: int, output: Path,
         availability = control(["show", "--property=Version"])
         if availability.returncode:
             raise RuntimeError("user systemd manager unavailable: " + availability.stderr.strip())
+        pressure = (MemoryPressureGuard(pressure_percent, pressure_seconds, parent)
+                    if pressure_percent is not None else None)
         environment = service_environment(dict(os.environ))
-        arguments = make_command(command, unit, limit, output, parent, environment, runtime_max_seconds, oom_preference)
+        arguments = make_command(command, unit, limit, output, parent, environment,
+                                 runtime_max_seconds, oom_preference, guard_pressure=pressure is not None)
 
         def interrupt(signum, frame):
             raise KeyboardInterrupt
@@ -220,8 +305,12 @@ def run(command: list[str], limit: int, output: Path,
             previous_handlers[signum] = signal.signal(signum, interrupt)
         launched = True
         print(f"[resource-cap] unit={unit} memory_max_bytes={limit} swap_max_bytes=0", flush=True)
-        status = subprocess.run(arguments, env=environment, check=False).returncode
-        report["systemd_run_returncode"] = status
+        if pressure is None:
+            status = subprocess.run(arguments, env=environment, check=False).returncode
+            report["systemd_run_returncode"] = status
+        else:
+            status = pressure.run(arguments, environment, unit, report)
+            report.setdefault("systemd_run_returncode", status)
     except KeyboardInterrupt:
         interrupted = True
         status = 130
@@ -290,6 +379,10 @@ def main() -> int:
                         help="optional service-wide runtime deadline with immediate group SIGKILL")
     parser.add_argument("--managed-oom-preference", choices=("none", "avoid", "omit"), default="none",
                         help="optional preference for this service under user-manager memory pressure")
+    parser.add_argument("--pressure-percent", type=float,
+                        help="stop the service on sustained host or user-manager memory PSI")
+    parser.add_argument("--pressure-seconds", type=float, default=3.0,
+                        help="minimum time over the memory PSI limit")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--parent-cgroup", help=argparse.SUPPRESS)
     parser.add_argument("--unit-id", help=argparse.SUPPRESS)
@@ -302,6 +395,10 @@ def main() -> int:
         parser.error("--memory-max-bytes must be positive")
     if args.runtime_max_seconds is not None and args.runtime_max_seconds <= 0:
         parser.error("--runtime-max-seconds must be positive")
+    if args.pressure_percent is not None and not 0 < args.pressure_percent <= 100:
+        parser.error("--pressure-percent must be in (0, 100]")
+    if not math.isfinite(args.pressure_seconds) or args.pressure_seconds <= 0:
+        parser.error("--pressure-seconds must be finite and positive")
     if args.verify_cgroup or args.collect_cgroup:
         if not args.parent_cgroup:
             parser.error("collector requires --parent-cgroup")
@@ -310,7 +407,8 @@ def main() -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not args.output or not command:
         parser.error("--output and a command after -- are required")
-    return run(command, args.memory_max_bytes, args.output, args.runtime_max_seconds, args.managed_oom_preference)
+    return run(command, args.memory_max_bytes, args.output, args.runtime_max_seconds,
+               args.managed_oom_preference, args.pressure_percent, args.pressure_seconds)
 
 
 if __name__ == "__main__":

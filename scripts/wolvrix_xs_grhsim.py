@@ -84,7 +84,9 @@ def firrtl_grh_pipeline(pipeline: list[tuple[str, dict]]) -> list[tuple[str, dic
     return result
 
 
-def firrtl_canonical_pipeline(*, remove_singleton_state_axis: bool = True) -> list[tuple[str, dict]]:
+def firrtl_canonical_pipeline(*, remove_singleton_state_axis: bool = True,
+                             single_clock: bool = False, clock: str = "clock",
+                             reset: str = "reset") -> list[tuple[str, dict]]:
     """Return the FIRRTL stages before dialect translation.
 
     Ingest itself is timed separately.  Conversion and the partition/emitter
@@ -112,6 +114,8 @@ def firrtl_canonical_pipeline(*, remove_singleton_state_axis: bool = True) -> li
     ]
     if remove_singleton_state_axis:
         pipeline.insert(2, ("remove-singleton-state-axis", {}))
+    if single_clock:
+        pipeline.insert(2, ("event-exemption", {"clock": clock, "reset": reset}))
     return pipeline
 
 
@@ -170,6 +174,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("log_level", nargs="?", default="info")
     parser.add_argument("--sources-manifest", type=Path,
                         help="mixed FIRRTL/SV read_sources request; bypass the SV filelist")
+    parser.add_argument("--simulation-model", choices=("single-clock", "event"),
+                        help="select the FIRRTL execution model; checkpoints retain their model")
+    parser.add_argument("--clock-port", default="clock")
+    parser.add_argument("--reset-port", default="reset")
+    parser.add_argument("--flatten-threads", type=int,
+                        help="worker count for FIRRTL hierarchy flattening (0 uses the pass default)")
     parser.add_argument("--resume-from-flat-grh", action="store_true")
     parser.add_argument("--roundtrip-verify", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--store-grh-checkpoints", action=argparse.BooleanOptionalAction, default=True,
@@ -177,6 +187,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--emit-cpp-dir", type=Path)
     parser.add_argument("--overwrite-emit-cpp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--emit-waveform", action="store_true")
+    parser.add_argument("--no-inspection-artifacts", action="store_true",
+                        help="omit the readable GRHSIM graph and C++ code map")
     add_cpp_emit_switches(parser)
     parser.add_argument("--max-function-lines", type=int, default=1024,
                         help="actual line limit for every emitted function, including dispatchers")
@@ -194,6 +206,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--merge-when-size", type=int)
     parser.add_argument("--merge-trace", help="write the Compute partition decisions as TSV")
     args = parser.parse_args(argv)
+    if args.simulation_model == "single-clock" and not (args.sources_manifest or args.resume_from_flat_grh):
+        parser.error("single-clock execution requires FIRRTL input")
     if args.sources_manifest and args.dump_pre_simplify_json:
         parser.error("--dump-pre-simplify-json is only supported by the SV route; "
                      "canonical FIRRTL has no simplify stage")
@@ -311,8 +325,14 @@ def main() -> int:
     from grhsim_provenance import capture_generation, write_identity
     mixed_request = read_source_manifest(args.sources_manifest, args.top) if args.sources_manifest else None
     if mixed_request:
-        pipeline = firrtl_canonical_pipeline()
+        pipeline = firrtl_canonical_pipeline(single_clock=args.simulation_model == "single-clock",
+                                             clock=args.clock_port, reset=args.reset_port)
+        if args.flatten_threads is not None:
+            for name, pass_options in pipeline:
+                if name == "hier-flatten":
+                    pass_options["args"] = [f"-threads={args.flatten_threads}"]
     flat_preprocessed = bool(mixed_request)
+    single_clock = args.simulation_model == "single-clock"
     inputs = {"filelist": args.filelist, "read_args": args.read_args_file}
     if mixed_request:
         inputs = {"sources_manifest": args.sources_manifest}
@@ -335,6 +355,11 @@ def main() -> int:
                 return session.read_json_file(str(flat_path), out_design="design.main")
 
             timed("load flat GRH", load_flat_grh, check_diagnostics=True)
+            metadata = session.graph_metadata(design="design.main", top=args.top)["metadata"]
+            checkpoint_model = metadata.get("grhsim.model", "event")
+            if args.simulation_model and checkpoint_model != args.simulation_model:
+                raise ValueError("Flat checkpoint execution model differs from --simulation-model")
+            single_clock = checkpoint_model == "single-clock"
             write_identity(final_path.with_name(final_path.stem + ".generation-identity.json"), identity)
         else:
             if mixed_request:
@@ -349,6 +374,8 @@ def main() -> int:
             write_identity(final_path.with_name(final_path.stem + ".generation-identity.json"), identity)
             for name, pass_options in pipeline:
                 pass_options = dict(pass_options)
+                if name == "event-exemption":
+                    pass_options["top"] = args.top
                 if name == "simplify" and args.dump_pre_simplify_json:
                     store_checkpoint(session, args.dump_pre_simplify_json.resolve(), design="design.main", top=args.top)
                 explicit_keep = pass_options.pop("keep_declared_symbols", None)
@@ -362,10 +389,12 @@ def main() -> int:
                     flat_path, top=args.top, stage="post-opt" if flat_preprocessed else "pre-opt")
                 write_identity(final_path.with_name(final_path.stem + ".generation-identity.json"), identity)
 
+        before_partition = "converted" if single_clock else "event-output-split"
+
         def checkpoint(stage):
             if stage == "converted" and args.dump_post_conversion_json:
                 store_checkpoint(session, args.dump_post_conversion_json.resolve(), design="design.main", top=args.top)
-            if stage == "event-output-split" and args.dump_pre_partition_json:
+            if args.dump_pre_partition_json and stage == before_partition:
                 store_checkpoint(session, args.dump_pre_partition_json.resolve(), design="design.main", top=args.top)
             if args.checkpoint_dir:
                 store_checkpoint(session, args.checkpoint_dir.resolve() / f"{stage}.json", design="design.main", top=args.top)
@@ -376,13 +405,16 @@ def main() -> int:
         if args.store_grh_checkpoints:
             store_checkpoint(session, final_path, design="design.main", top=args.top)
         if args.emit_cpp_dir:
+            switches = cpp_emit_switches(args, when_size=options.merge_when_size)
+            if args.no_inspection_artifacts:
+                switches["inspection_artifacts"] = False
             timed("emit-grhsim-cpp", lambda: emit_cpp(
                 session, design="design.main", top=args.top, output=args.emit_cpp_dir,
                 generation_identity=identity,
                 overwrite=args.overwrite_emit_cpp, max_function_lines=args.max_function_lines,
                 max_tu_bytes=args.max_tu_bytes, max_round=args.max_round, waveform=args.emit_waveform,
                 max_output_file_bytes=args.max_output_file_bytes,
-                **cpp_emit_switches(args, when_size=options.merge_when_size)))
+                **switches))
     if args.roundtrip_verify:
         def verify_roundtrip():
             with wolvrix.Session() as session:
@@ -396,7 +428,8 @@ def main() -> int:
 
         with stage_journal_scope("verification"):
             timed("verify-roundtrip", verify_roundtrip)
-        log("ordinary GRH round trip and CommitSchedule rebuild verified")
+        log("single-clock GRH round trip verified" if single_clock else
+            "ordinary GRH round trip and CommitSchedule rebuild verified")
     log(f"total done {round((time.perf_counter() - started) * 1000)}ms")
     return 0
 

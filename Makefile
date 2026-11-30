@@ -115,7 +115,7 @@ XS_LOG_END ?= $(if $(filter 1,$(XS_WAVEFORM_FULL)),-1,0)
 XS_RAM_TRACE ?= 0
 XS_NUM_CORES ?= 1
 XS_EMU_THREADS ?= 2
-XS_VM_BUILD_JOBS ?= $(shell nproc)
+XS_VM_BUILD_JOBS ?= $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),2,$(shell nproc))
 XS_SIM_TOP ?= SimTop
 XS_RTL_SUFFIX ?= sv
 # GSIM/GrhSIM RTL preserves aggregates. The Verilator reference uses its own
@@ -169,6 +169,7 @@ XS_GRHSIM_HIER_JSON_ROUNDTRIP ?= 1
 XS_GRHSIM_HIER_JSON_SKIP_SAFE_PASSES ?= 0
 XS_GRHSIM_ROUNDTRIP_VERIFY ?= 1
 XS_GRHSIM_STORE_GRH_CHECKPOINTS ?= 1
+XS_GRHSIM_INSPECTION_ARTIFACTS ?= 1
 XS_GRHSIM_FLAT_GRH_JSON ?= $(XS_GRHSIM_BUILD)/xiangshan_flat_grh.json
 XS_GRHSIM_JSON ?= $(XS_GRHSIM_BUILD)/xiangshan_grhsim.json
 XS_GRHSIM_ROUNDTRIP_JSON ?= $(XS_GRHSIM_BUILD)/xiangshan_grhsim_roundtrip.json
@@ -218,6 +219,10 @@ XS_GSIM_BIN ?= $(REF_GSIM_BIN)
 # Native FIRRTL route: separate generator and model directories, no generated SV.
 XS_FIRRTL_RTL_BUILD ?= $(XS_WORK_BASE)/firrtl-rtl
 XS_FIRRTL_BUILD ?= $(XS_WORK_BASE)/firrtl-grhsim
+XS_FIRRTL_SIMULATION_MODEL ?= event
+XS_FIRRTL_CLOCK_PORT ?= clock
+XS_FIRRTL_RESET_PORT ?= reset
+XS_FIRRTL_SINGLE_CLOCK_MODELS := $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),--single-clock-models,)
 # Keep generic SV/API emitter budgets unchanged. Snapshot legacy shared
 # environment overrides before the FIRRTL target shadows the shared variables;
 # an immediate value avoids a shared-to-specific recursive reference cycle.
@@ -237,8 +242,10 @@ XS_FIRRTL_GENERATION_TIMEOUT ?= 14m
 XS_FIRRTL_COMPILE_TIMEOUT ?=
 # Run full-chip work in a separate cgroup so a memory limit cannot kill the
 # invoking agent or its recorder. The inner targets retain their time budgets.
-XS_FIRRTL_MEMORY_MAX_BYTES ?= 137438953472
+XS_FIRRTL_MEMORY_MAX_BYTES ?= $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),103079215104,137438953472)
 XS_FIRRTL_MANAGED_OOM_PREFERENCE ?= none
+XS_FIRRTL_MEMORY_PRESSURE_PERCENT ?= $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),15,)
+XS_FIRRTL_MEMORY_PRESSURE_SECONDS ?= 3
 # Optional service-wide hard deadline; empty preserves the inner-target budgets.
 XS_FIRRTL_RUNTIME_MAX_SECONDS ?=
 XS_FIRRTL_CAPPED_TARGET ?= xs-firrtl-grhsim
@@ -260,6 +267,7 @@ XS_FIRRTL_RESOURCE_ROOTS ?= $(XS_VSRC_DIR_ABS)
 XS_FIRRTL_ANNOTATION_FILES ?=
 XS_FIRRTL_NODE_ANNOTATIONS ?= on
 XS_FIRRTL_LOWER_THREADS ?= 1
+XS_FIRRTL_FLATTEN_THREADS ?=
 XS_FIRRTL_INIT_POLICY ?= unknown
 XS_FIRRTL_INVALID_POLICY ?= unknown
 XS_FIRRTL_ENABLED_LAYERS ?= Verification.Assert Verification.Assume Verification.Cover
@@ -2671,6 +2679,16 @@ test_grhsim_event_lowering: test_grh_to_grhsim test_grhsim_virtual_partitions
 .PHONY: test_grhsim_cpu_phases
 test_grhsim_cpu_phases: test_grhsim_commit_schedule test_grhsim_cpu_st_cpp
 
+F42_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F42
+F42_TEST_TARGETS := grh-to-grhsim-tests grhsim-virtual-partition-tests grhsim-cpu-st-cpp-tests firrtl-state firrtl-memory
+F42_TEST_REGEX := ^(grh-to-grhsim-tests|grhsim-virtual-partition-tests|grhsim-cpu-st-cpp-tests|firrtl-state|firrtl-memory)$$
+.PHONY: test_f42_native
+test_f42_native:
+	@mkdir -p "$(F42_WORK)/tmp" "$(F42_WORK)/ccache"
+	@set -o pipefail; TMPDIR="$(F42_WORK)/tmp" CCACHE_DIR="$(F42_WORK)/ccache" $(CMAKE) -S "$(WOLVRIX_DIR)" -B "$(WOLVRIX_BUILD_DIR)" 2>&1 | tee "$(F42_WORK)/configure.log"
+	@set -o pipefail; ulimit -v 12582912; TMPDIR="$(F42_WORK)/tmp" CCACHE_DIR="$(F42_WORK)/ccache" $(CMAKE) --build "$(WOLVRIX_BUILD_DIR)" --target $(F42_TEST_TARGETS) -j 2 2>&1 | tee "$(F42_WORK)/native-build.log"
+	@set -o pipefail; TMPDIR="$(F42_WORK)/tmp" ctest --test-dir "$(WOLVRIX_BUILD_DIR)" -R '$(F42_TEST_REGEX)' --output-on-failure 2>&1 | tee "$(F42_WORK)/native-test.log"
+
 .PHONY: test_grhsim_cpu_stores
 test_grhsim_cpu_stores: test_grhsim_commit_schedule test_grhsim_cpu_st_cpp
 
@@ -2724,6 +2742,7 @@ reemit_grhsim: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 		$(if $(filter 1,$(GRHSIM_REEMIT_EXECUTION_COUNTERS)),--execution-counters,) \
 		$(if $(filter 1,$(GRHSIM_REEMIT_OVERWRITE)),--overwrite,) \
 		$(if $(strip $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES)),--max-supernode-nodes $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES),) \
+		$(if $(filter 1,$(GRHSIM_REEMIT_ISOLATE_RISING_CALLS)),--isolate-rising-calls,) \
 		$(if $(strip $(GRHSIM_REEMIT_MERGE_WHEN_SIZE)),--merge-when-size $(GRHSIM_REEMIT_MERGE_WHEN_SIZE),) \
 		$(if $(strip $(GRHSIM_REEMIT_MERGE_TRACE)),--merge-trace "$(abspath $(GRHSIM_REEMIT_MERGE_TRACE))",)
 
@@ -3638,11 +3657,13 @@ xs_firrtl_inputs: $(abspath $(XS_FIRRTL_SOURCES_MANIFEST))
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_inputs.py \
 		--sources-manifest "$(abspath $(XS_FIRRTL_SOURCES_MANIFEST))" \
 		$(if $(filter 1,$(XS_FIRRTL_INPUT_EXPLICIT)),--firrtl "$(abspath $(XS_FIRRTL_INPUT))",) \
+		$(XS_FIRRTL_SINGLE_CLOCK_MODELS) \
 		--top "$(XS_SIM_TOP)" --output "$(abspath $(XS_FIRRTL_MANIFEST))"
 else
 xs_firrtl_inputs: $(abspath $(XS_FIRRTL_INPUT))
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_inputs.py \
 		--firrtl "$(abspath $(XS_FIRRTL_INPUT))" --top "$(XS_SIM_TOP)" --output "$(abspath $(XS_FIRRTL_MANIFEST))" \
+		$(XS_FIRRTL_SINGLE_CLOCK_MODELS) \
 		$(foreach s,$(XS_FIRRTL_SV_SOURCES),--sv-source "$(s)") \
 		$(foreach d,$(XS_FIRRTL_INCLUDE_DIRS),--include-dir "$(d)") \
 		$(foreach d,$(XS_SIM_DEFINES),--define "$(d)") \
@@ -3665,12 +3686,20 @@ xs_firrtl_pipeline_manifest: xs_firrtl_inputs
 		echo '  "top": "$(XS_SIM_TOP)",'; \
 		echo '  "generation_timeout": "$(XS_FIRRTL_GENERATION_TIMEOUT)",'; \
 		echo '  "stages": ['; \
-		echo '    "ingest-firrtl", "xmr-resolve", "hier-flatten", "comb-loop-elim",'; \
+		echo '    "ingest-firrtl", "xmr-resolve", "hier-flatten",'; \
+		if [[ "$(XS_FIRRTL_SIMULATION_MODEL)" == single-clock ]]; then \
+			echo '    "event-exemption",'; \
+		fi; \
+		echo '    "remove-singleton-state-axis", "comb-loop-elim",'; \
 		echo '    "split-static-array", "dead-code-elim", "expr-opt", "used-bits",'; \
 		echo '    "split-nodes", "dead-code-elim", "constant-analysis", "dead-code-elim",'; \
 		echo '    "alias-analysis", "pattern-detect", "common-expr", "dead-code-elim",'; \
-		echo '    "grh-to-grhsim", "split-event-output",'; \
-		echo '    "activity-partition", "split-compute-commit",'; \
+		echo '    "grh-to-grhsim",'; \
+		if [[ "$(XS_FIRRTL_SIMULATION_MODEL)" == single-clock ]]; then \
+			echo '    "event-free-activity-partition",'; \
+		else \
+			echo '    "split-event-output", "activity-partition", "split-compute-commit",'; \
+		fi; \
 		echo '    "emit-grhsim-cpp"'; \
 		echo '  ]'; \
 	echo '}'; \
@@ -3680,6 +3709,7 @@ xs_firrtl_harness_inputs: $(if $(strip $(XS_FIRRTL_SOURCES_MANIFEST)),xs_firrtl_
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_harness.py \
 		--firrtl $(if $(strip $(XS_FIRRTL_SOURCES_MANIFEST)),"$$(jq -er '.sources[] | select(.language == "firrtl") | .path' "$(abspath $(XS_FIRRTL_MANIFEST))")","$(abspath $(XS_FIRRTL_INPUT))") --generated-dir "$(abspath $(XS_FIRRTL_HARNESS_SOURCE))" \
 		--xs-root "$(XS_ROOT_ABS)" --output-dir "$(abspath $(XS_FIRRTL_HARNESS_INPUTS))" \
+		$(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),--extra-source "$(CURDIR)/testcase/xs-components/src/f42/sim_jtag_model.cpp" --extra-source "$(CURDIR)/testcase/xs-components/src/f42/sd_card_model.cpp" --extra-source "$(XS_ROOT_ABS)/difftest/src/test/csrc/gsim/unimpl-blackbox.cpp",) \
 		--configuration "NUM_CORES=$(XS_NUM_CORES)" --configuration "WITH_CHISELDB=$(XS_WITH_CHISELDB)" \
 		--configuration "WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN)" --configuration "GRHSIM=1" \
 		--configuration "SIM_TOP=$(XS_SIM_TOP)" --configuration "CC=$(CC)" --configuration "CXX=$(CXX)" \
@@ -3788,6 +3818,7 @@ XS_GRHSIM_FLAGS = \
 	$(if $(filter 1,$(XS_GRHSIM_RESUME_FROM_FLAT_GRH_JSON)),--resume-from-flat-grh,) \
 	$(if $(filter 1,$(XS_GRHSIM_ROUNDTRIP_VERIFY)),,--no-roundtrip-verify) \
 	$(if $(filter 0,$(XS_GRHSIM_STORE_GRH_CHECKPOINTS)),--no-store-grh-checkpoints,) \
+	$(if $(filter 0,$(XS_GRHSIM_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
 	--max-supernode-nodes $(XS_GRHSIM_MAX_SUPERNODE_NODES) \
 	--merge-when-size $(XS_GRHSIM_MERGE_WHEN_SIZE) \
 	$(if $(strip $(XS_GRHSIM_MERGE_TRACE)),--merge-trace "$(abspath $(XS_GRHSIM_MERGE_TRACE))",) \
@@ -3844,6 +3875,9 @@ xs_firrtl_grhsim: xs_firrtl_inputs xs_firrtl_pipeline_manifest $(XS_GRHSIM_DEPS)
 		"$(abspath $(XS_FIRRTL_BUILD))/xiangshan_grhsim_roundtrip.json" \
 		"$(abspath $(XS_FIRRTL_MANIFEST))" "$(WOLF_LOG)" \
 		--sources-manifest "$(abspath $(XS_FIRRTL_MANIFEST))" \
+		--simulation-model "$(XS_FIRRTL_SIMULATION_MODEL)" \
+		--clock-port "$(XS_FIRRTL_CLOCK_PORT)" --reset-port "$(XS_FIRRTL_RESET_PORT)" \
+		$(if $(strip $(XS_FIRRTL_FLATTEN_THREADS)),--flatten-threads "$(XS_FIRRTL_FLATTEN_THREADS)",) \
 		$(XS_GRHSIM_FLAGS) \
 		2>&1 | tee "$(XS_LOG_DIR_ABS)/xs_firrtl_grhsim_$(RUN_ID).log"; \
 	pipeline_status=("$$?" "$${PIPESTATUS[@]}"); \
@@ -3866,9 +3900,11 @@ xs-firrtl-grhsim: xs_firrtl_grhsim
 
 .PHONY: xs_firrtl_resource_capped test_resource_capped test_resource_capped_systemd
 xs_firrtl_resource_capped:
-	+$(PYTHON) scripts/run_resource_capped.py \
+	+$(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),CMAKE_BUILD_PARALLEL_LEVEL="$(XS_VM_BUILD_JOBS)",) \
+		$(PYTHON) scripts/run_resource_capped.py \
 		--memory-max-bytes "$(XS_FIRRTL_MEMORY_MAX_BYTES)" \
 		--managed-oom-preference "$(XS_FIRRTL_MANAGED_OOM_PREFERENCE)" \
+		$(if $(strip $(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)),--pressure-percent "$(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)" --pressure-seconds "$(XS_FIRRTL_MEMORY_PRESSURE_SECONDS)",) \
 		$(if $(strip $(XS_FIRRTL_RUNTIME_MAX_SECONDS)),--runtime-max-seconds "$(XS_FIRRTL_RUNTIME_MAX_SECONDS)",) \
 		--output "$(abspath $(XS_FIRRTL_RESOURCE_REPORT))" \
 		-- $(MAKE) --no-print-directory -j1 $(XS_FIRRTL_CAPPED_TARGET)
@@ -3882,6 +3918,7 @@ test_resource_capped_systemd:
 	+PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/run_resource_capped.py \
 		--memory-max-bytes 67108864 --runtime-max-seconds 10 \
 		--managed-oom-preference omit \
+		$(if $(strip $(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)),--pressure-percent "$(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)" --pressure-seconds "$(XS_FIRRTL_MEMORY_PRESSURE_SECONDS)",) \
 		--output "$(abspath $(RESOURCE_CAPPED_SMOKE_DIR))/resources.json" -- /usr/bin/true
 
 xs_firrtl_grhsim_emu: check_xs_firrtl_compile_budget xs_firrtl_harness_inputs

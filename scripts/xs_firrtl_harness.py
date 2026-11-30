@@ -155,7 +155,8 @@ def validate_snapshot(identity, output_dir, firrtl_identity):
         raise ValueError("harness snapshot files differ from their identity; restore them or use --refresh")
 
 
-def prepare_harness(*, firrtl, generated_dir, xs_root, output_dir, configuration=None, refresh=False):
+def prepare_harness(*, firrtl, generated_dir, xs_root, output_dir, configuration=None, refresh=False,
+                    extra_sources=()):
     firrtl = Path(firrtl).resolve()
     generated_dir = Path(generated_dir).absolute()
     xs_root = Path(xs_root).resolve()
@@ -167,6 +168,10 @@ def prepare_harness(*, firrtl, generated_dir, xs_root, output_dir, configuration
     common = common_harness_identity(xs_root)
     identity_path = output_dir / "snapshot-identity.json"
     snapshot_dir = output_dir / "generated-src"
+    extra_sources = [Path(path).resolve() for path in extra_sources]
+    extras = {path.name: {"path": str(path), **file_identity(path)} for path in extra_sources}
+    if len(extras) != len(extra_sources):
+        raise ValueError("external harness source filenames must be unique")
     if output_dir.is_symlink() or snapshot_dir.is_symlink():
         raise ValueError("harness output directories must not be symlinks")
     if identity_path.exists():
@@ -175,6 +180,8 @@ def prepare_harness(*, firrtl, generated_dir, xs_root, output_dir, configuration
             raise ValueError("invalid harness snapshot identity")
         if not refresh:
             validate_snapshot(identity, output_dir, firrtl_identity)
+            if identity.get("external_sources", {}) != extras:
+                raise ValueError("external harness sources changed; select a new flow or use --refresh")
     elif snapshot_dir.exists():
         raise ValueError(f"refusing to replace an unrecorded harness directory: {snapshot_dir}")
     else:
@@ -190,6 +197,13 @@ def prepare_harness(*, firrtl, generated_dir, xs_root, output_dir, configuration
         shutil.copytree(generated_dir, pending)
         if tree_identity(pending) != files or tree_identity(generated_dir) != files:
             raise ValueError(f"generated harness files changed while being copied; partial snapshot: {pending}")
+        for path in extra_sources:
+            if path.name in files:
+                raise ValueError(f"external harness source conflicts with generated file: {path.name}")
+            shutil.copy2(path, pending / path.name)
+            files[path.name] = file_identity(pending / path.name)
+            if files[path.name] != {key: extras[path.name][key] for key in ("bytes", "sha256")}:
+                raise ValueError(f"external harness source changed while being copied: {path}")
         if file_identity(firrtl) != firrtl_identity:
             raise ValueError(f"FIRRTL changed while harness files were being copied; partial snapshot: {pending}")
         if identity_path.exists():
@@ -206,6 +220,8 @@ def prepare_harness(*, firrtl, generated_dir, xs_root, output_dir, configuration
                                   "sha256": digest(files)},
                     "common_harness_at_capture": common,
                     "association": "captured together; elaboration equivalence is not inferred"}
+        if extras:
+            identity["external_sources"] = extras
         identity["sha256"] = digest(identity)
         write_json(identity_path, identity)
 
@@ -235,12 +251,14 @@ def main():
     parser.add_argument("--xs-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--configuration", action="append", default=[])
+    parser.add_argument("--extra-source", type=Path, action="append", default=[])
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
     try:
         build = prepare_harness(firrtl=args.firrtl, generated_dir=args.generated_dir,
             xs_root=args.xs_root, output_dir=args.output_dir,
-            configuration=parse_configuration(args.configuration), refresh=args.refresh)
+            configuration=parse_configuration(args.configuration), refresh=args.refresh,
+            extra_sources=args.extra_source)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"FIRRTL harness: {error}\n")
     print(f"FIRRTL harness: {build['generated_directory']} (build {build['sha256']})")

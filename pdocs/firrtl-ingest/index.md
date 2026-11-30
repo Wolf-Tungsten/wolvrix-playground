@@ -223,6 +223,8 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 | [F39](F39-compute-partition-alignment-plan.md) | Compute 超图结构对齐 | 第七轮将跨三个 replay lane 的 115 成员组改为 40、37、37 三组。同一改写拆开 LoadQueueRAR 的三个 `matchMask` 组。候选归档，工作树恢复第六轮。第七轮候选的香山 CoreMark 50k 可读版关闭计数和 PGO 测得 62.691 秒，GSIM 非 PGO 版为 20.759 秒。每轮逐步记录，满 1 小时检查并加速，满 2 小时硬截止。 |
 | [F40](F40-generated-cpp-performance-review.md) | 生成 C++ 的性能差距复盘与影子分区 Commit | 影子分区及 4.3 到 4.6 的发射改动已接入。全开版香山 CoreMark 50k 通过 NEMU difftest，耗时 128.856 秒，F39 同机复跑为 68.154 秒。单项对照中关闭 SuperNode 内联为 81.010 秒。全开的 writer body 次数较 F39 下降 78.0%。[实现与复测记录](F40-generated-cpp-performance-review.md#712-实现与-coremark-50k-复测) |
 | [F41](F41-branch-optimization-plan.md) | 仿真运行时性能 | 按用户要求在第 16 轮收尾，保留完整 Commit 脏位提示作为性能对照。两侧关闭 PGO 的香山 CoreMark 50k 同批复测中，GRHSIM 容量 64 平均 34.36 秒，GSIM 容量 15 平均 21.31 秒，退休分支为 8.409G 对 4.470G。 |
+| [F42](F42-single-clock-simulation-plan.md) | GRHSIM 单时钟简化仿真模型 | 最终版通过香山 CoreMark 50k NEMU 复验，提交和 UART 与 GSIM 一致，结束 TrapEvent 快照差一拍和一条指令。三轮无 PGO 平均 43.78 秒，F41 为 34.16 秒，GSIM 为 20.92 秒。从原始 FIRRTL 生成尚未达到默认预算。 |
+| [F43](F43-single-clock-performance.md) | 单周期模型运行性能 | 第 5 轮在 Compute 判定 NEXT 变化，Commit 复制并批量交接活动位。无 PGO 配对墙钟较第 3 轮下降 11.66%，与 GSIM 同批为 32.23 秒对 20.69 秒。Commit 用户态周期采样占比从 25.95% 降至 5.37%。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按

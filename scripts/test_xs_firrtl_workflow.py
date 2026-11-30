@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from xs_firrtl_inputs import create_manifest
+from xs_firrtl_inputs import bind_xiangshan_single_clock_models, create_manifest
 from wolvrix_xs_grhsim import (GRH_PIPELINE, firrtl_canonical_pipeline, firrtl_grh_pipeline,
                                grh_pipeline, read_source_manifest, resolve_flat_prefix,
                                timed, write_flat_prefix_identity)
@@ -180,6 +180,147 @@ class XsFirrtlWorkflowTests(unittest.TestCase):
         self.assertNotIn("drop_disabled_firrtl_assertions", dce[0])
         self.assertNotIn("drop_disabled_firrtl_assertions", dce[1])
         self.assertTrue(dce[2]["drop_disabled_firrtl_assertions"])
+
+    def test_single_clock_cli_and_checkpoint_roundtrip(self):
+        self.firrtl.write_text("""FIRRTL version 6.0.0
+circuit SimTop :
+  public module SimTop :
+    input clock : Clock
+    input reset : AsyncReset
+    input data : UInt<8>
+    output y : UInt<8>
+    regreset q : UInt<8>, clock, reset, UInt<8>(3)
+    connect q, data
+    connect y, q
+""")
+        manifest = self.work / "sources.json"
+        manifest.write_text(json.dumps(create_manifest(self.firrtl, top="SimTop")))
+        final = self.work / "final.json"
+        roundtrip = self.work / "roundtrip.json"
+        journal = self.work / "journal.jsonl"
+        model = self.work / "model"
+        result = subprocess.run([
+            sys.executable, str(ROOT / "scripts/wolvrix_xs_grhsim.py"),
+            str(manifest), "SimTop", str(self.work / "flat.json"), str(final),
+            str(roundtrip), str(manifest), "off", "--sources-manifest", str(manifest),
+            "--simulation-model", "single-clock", "--flatten-threads", "2",
+            "--emit-cpp-dir", str(model), "--no-inspection-artifacts",
+        ], cwd=ROOT, env={**os.environ, "XS_FIRRTL_STAGE_LOG": str(journal)},
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(final.read_bytes(), roundtrip.read_bytes())
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual([row["stage"] for row in events
+                          if row["scope"] == "pipeline" and row["event"] == "done"], [
+            "ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline(single_clock=True)],
+            "grh-to-grhsim", "event-free-activity-partition", "emit-grhsim-cpp",
+        ])
+        identity = json.loads((model / "generation-identity.json").read_text())
+        self.assertEqual(identity["emit"]["model"], "single-clock")
+        self.assertFalse(identity["emit"]["options"]["inspection_artifacts"])
+        self.assertFalse((model / "code-map.json").exists())
+        self.assertFalse((model / "grhsim.txt").exists())
+        model_manifest = json.loads((model / "manifest.json").read_text())
+        self.assertEqual(model_manifest["emitter"], "grhsim-single-clock-cpu-st-cpp")
+
+    def test_single_clock_binds_sd_card_with_gsim_cycle_model(self):
+        self.firrtl.write_text("""FIRRTL version 6.0.0
+circuit SimTop :
+  extmodule SDCardHelper_alt :
+    input clock : Clock
+    output io : { flip setAddr : UInt<1>, flip addr : UInt<32>, flip ren : UInt<1>, data : UInt<32>}
+    defname = SDCardHelper
+
+  public module SimTop :
+    input clock : Clock
+    input reset : UInt<1>
+    input readEnable : UInt<1>
+    input setAddress : UInt<1>
+    input address : UInt<32>
+    output data : UInt<32>
+    inst helper of SDCardHelper_alt
+    connect helper.clock, clock
+    connect helper.io.setAddr, setAddress
+    connect helper.io.addr, address
+    connect helper.io.ren, readEnable
+    connect data, helper.io.data
+""")
+        sources = create_manifest(self.firrtl, top="SimTop")
+        bind_xiangshan_single_clock_models(sources)
+        self.assertEqual(sources["external_bindings"], [{
+            "module": "SDCardHelper_alt",
+            "implementation": {"name": "SDCardHelperModel", "parameters": {}},
+        }])
+        manifest = self.work / "sources.json"
+        manifest.write_text(json.dumps(sources))
+        model = self.work / "model"
+        result = subprocess.run([
+            sys.executable, str(ROOT / "scripts/wolvrix_xs_grhsim.py"),
+            str(manifest), "SimTop", str(self.work / "flat.json"), str(self.work / "final.json"),
+            str(self.work / "roundtrip.json"), str(manifest), "off", "--sources-manifest", str(manifest),
+            "--simulation-model", "single-clock", "--emit-cpp-dir", str(model),
+        ], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(any("::f42_sd_card_step(" in source.read_text() for source in model.glob("*.cpp")))
+        (self.work / "driver.cpp").write_text(r'''
+#include "grhsim_SimTop.hpp"
+
+#include <cassert>
+#include <vector>
+
+static std::uint32_t currentAddress = 3;
+static std::vector<char> calls;
+
+extern "C" void sd_read(std::uint32_t* data) {
+    calls.push_back('r');
+    if (currentAddress != 0xffff)
+        *data = currentAddress;
+}
+
+extern "C" void sd_setaddr(std::uint32_t address) {
+    calls.push_back('s');
+    currentAddress = address;
+}
+
+int main() {
+    GrhSIM_SimTop dut;
+    dut.init();
+    dut.readEnable = 1;
+    dut.setAddress = 1;
+    dut.address = 7;
+    dut.step();
+    assert(dut.data == 3);
+    dut.address = 0xffff;
+    dut.step();
+    assert(dut.data == 7);
+    dut.setAddress = 0;
+    dut.step();
+    assert(dut.data == 7);
+    dut.readEnable = 0;
+    dut.step();
+    assert(dut.data == 7);
+    dut.setAddress = 1;
+    dut.address = 11;
+    dut.step();
+    assert(dut.data == 7);
+    dut.readEnable = 1;
+    dut.setAddress = 0;
+    dut.step();
+    assert(dut.data == 11);
+    assert((calls == std::vector<char>{'r', 's', 'r', 's', 'r', 's', 'r'}));
+}
+''')
+        wrapper = ROOT / "testcase/xs-components/src/f42/sd_card_model.cpp"
+        (self.work / "Makefile").write_text(
+            "CXX := clang++\nCXXFLAGS := -std=c++20 -O1 -fno-strict-aliasing\n"
+            ".PHONY: check\ncheck: driver\n\t./driver\n\n"
+            f"driver: driver.cpp {wrapper} model/libgrhsim_SimTop.a\n"
+            "\t$(CXX) $(CXXFLAGS) -Imodel $^ -lz -o $@\n"
+            "model/libgrhsim_SimTop.a:\n\t$(MAKE) -C model CXX=$(CXX) CXXFLAGS='$(CXXFLAGS)'\n")
+        result = subprocess.run(["make", "--no-print-directory", "check"], cwd=self.work,
+            env={**os.environ, "TMPDIR": str(self.work)}, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_timed_diagnostic_failure_records_failed(self):
         journal = self.work / "timed-failure.jsonl"
