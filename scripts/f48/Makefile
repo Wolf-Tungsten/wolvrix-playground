@@ -17,7 +17,12 @@ F48_F47 := "$(MAKE_COMMAND)" --no-print-directory -f "$(SCRIPTS)/Makefile" \
     "RTL_BUILD=$(RTL_BUILD)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"
 
 RUNS ?= 5
-.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events
+.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events isomorphism
+
+ISOMORPHISM_JOBS ?= 12
+
+isomorphism:
+	@PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" "$(F48_SCRIPTS)/isomorphism.py" "$(ROUND)" --jobs "$(ISOMORPHISM_JOBS)" $(ISOMORPHISM_ARGS)
 
 check:
 	@$(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" check-scripts WORK="$(F48_WORK)" PYTHON="$(PYTHON)"
