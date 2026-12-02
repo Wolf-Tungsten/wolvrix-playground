@@ -2597,7 +2597,7 @@ test_grhsim_virtual_partitions test_grhsim_commit_schedule:
 .PHONY: test_ingest_expression_width
 GRHSIM_CPU_ST_CPP_JOBS ?= 4
 GRHSIM_CPU_ST_CPP_CASES ?= run
-.PHONY: generate_grhsim_cpu_st_cpp test_grhsim_cpu_st_cpp run_grhsim_cpu_st_cpp
+.PHONY: generate_grhsim_cpu_st_cpp test_grhsim_cpu_st_cpp test_grhsim_cpu_st_cpp_single_clock run_grhsim_cpu_st_cpp
 .PHONY: test_grhsim_readable_store
 test_grhsim_readable_store:
 	mkdir -p $(CURDIR)/ptmp/grhsim-readable/build-tmp $(CURDIR)/ptmp/grhsim-readable/ccache
@@ -2639,6 +2639,12 @@ generate_grhsim_cpu_st_cpp:
 	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^grhsim-cpu-st-cpp-tests$$' --output-on-failure
 test_grhsim_cpu_st_cpp: generate_grhsim_cpu_st_cpp
 	$(MAKE) --no-print-directory run_grhsim_cpu_st_cpp
+test_grhsim_cpu_st_cpp_single_clock: generate_grhsim_cpu_st_cpp
+	$(MAKE) --no-print-directory run_grhsim_cpu_st_cpp GRHSIM_CPU_ST_CPP_CASES="single-clock-next single-clock-next-no-inline single-clock-next-grouped \
+		single-clock-grouped-next-fanout single-clock-change-driven-tasks single-clock-next-after-dpi-exception \
+		single-clock-compact-next-arrays single-clock-grouped-next-after-dpi-exception single-clock-bitmap-next-after-dpi-exception \
+		single-clock-array-group-after-dpi-exception single-clock-reset-divider single-clock-mixed-writer \
+		single-clock-compact-compute-dispatch single-clock-array-write-activation single-clock-small-array-commit"
 run_grhsim_cpu_st_cpp:
 	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/grhsim-cpu-st-cpp -j $(GRHSIM_CPU_ST_CPP_JOBS) $(GRHSIM_CPU_ST_CPP_CASES)
 

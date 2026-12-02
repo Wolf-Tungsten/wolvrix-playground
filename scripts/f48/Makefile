@@ -17,13 +17,13 @@ F48_F47 := "$(MAKE_COMMAND)" --no-print-directory -f "$(SCRIPTS)/Makefile" \
     "RTL_BUILD=$(RTL_BUILD)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"
 
 RUNS ?= 5
-.PHONY: check baseline attribute dispatch gap round extend promote discard gc
+.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise
 
 check:
 	@$(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" check-scripts WORK="$(F48_WORK)" PYTHON="$(PYTHON)"
 	@PYTHONPYCACHEPREFIX="$(F48_WORK)/pycache" "$(PYTHON)" -m py_compile \
 	    "$(F48_SCRIPTS)/gate.py" "$(F48_SCRIPTS)/attribution.py" \
-	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py"
+	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py" "$(F48_SCRIPTS)/noise.py"
 	@$(F48_GATE) check
 
 baseline:
@@ -51,6 +51,14 @@ extend:
 
 promote discard:
 	@$(F48_GATE) $@ "$(ROUND)"
+
+layout-after: # Preserve layout evidence before discarding R01.
+	@test "$(ROUND)" = R01 && test "$$(cat "$(F48_WORK)/candidate/round-id")" = R01
+	@$(F48_PYTHON) "$(F48_ROUND)/measure-layout.py" \
+	    "$(F48_WORK)/candidate/model" "$(F48_ROUND)/layout-after.json"
+
+noise:
+	@$(F48_PYTHON) "$(F48_SCRIPTS)/noise.py" "$(ROUND)" $(F48_SAMPLING) $(if $(filter 1,$(RESUME)),--resume)
 
 gc:
 	@$(F48_GATE) gc
