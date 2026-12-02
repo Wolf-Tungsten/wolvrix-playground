@@ -29,7 +29,8 @@ TRACE_ARGS := XS_RTL_BUILD="$(RTL_BUILD)" XS_LOG_DIR="$(OUTPUT)/correctness" \
 
 check-scripts:
 	@PYTHONPYCACHEPREFIX="$(WORK)/pycache" "$(PYTHON)" -m py_compile \
-	    "$(SCRIPTS)/coremark_trace.py" "$(SCRIPTS)/validate.py" "$(SCRIPTS)/run_perf.py"
+	    "$(SCRIPTS)/coremark_trace.py" "$(SCRIPTS)/validate.py" "$(SCRIPTS)/run_perf.py" \
+	    "$(SCRIPTS)/tuning.py" "$(SCRIPTS)/node_activity.py" "$(SCRIPTS)/runtime_attribution.py"
 
 check-output:
 	@test ! -e "$(OUTPUT)/runs/registration.json" || { \
@@ -56,3 +57,50 @@ perf: check-output verify
 
 summarize: check-scripts
 	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/run_perf.py" $(RUN_ARGS) --summarize-only
+
+ACTIVITY := $(WORK)/node-activity
+ACTIVITY_MAPPING ?= $(ACTIVITY)/mapping/archived-node-pairs.tsv.gz
+ACTIVITY_GSIM_GROUPS ?= $(ACTIVITY)/mapping/gsim-archived-groups.tsv
+ACTIVITY_OUTPUT ?= $(ACTIVITY)/comparison
+
+.PHONY: node-activity
+node-activity:
+	@"$(PYTHON)" "$(SCRIPTS)/node_activity.py" \
+	    --mapping "$(ACTIVITY_MAPPING)" --output "$(ACTIVITY_OUTPUT)" \
+	    --grh-groups "$(ACTIVITY)/mapping/grh-groups.tsv" --gsim-groups "$(ACTIVITY_GSIM_GROUPS)" \
+	    --grh-fires "$(ACTIVITY)/grh/run/supernode.tsv" \
+	    --grh-startup-fires "$(ACTIVITY)/grh/run-reset/supernode.tsv" \
+	    --grh-log "$(ACTIVITY)/grh/run/xs_grhsim_grh-r13-profile.log" \
+	    --grh-startup-log "$(ACTIVITY)/grh/run-reset/launch.log" \
+	    --gsim-windows "$(ACTIVITY)/gsim/activity-windows.tsv" \
+	    --gsim-log "$(ACTIVITY)/gsim/logs/xs_gsim_f47-node-activity-gsim-trace.log" \
+	    --correctness "$(WORK)/results/correctness/comparison.json"
+
+include $(SCRIPTS)/tuning.mk
+
+ATTRIBUTION ?= $(TUNING)/tiered-work
+GSIM_LINE_PROFILE ?= $(ROOT)/ptmp/firrtl-ingest/F43/commit-share/line-build-profile/gsim
+.PHONY: tuning-gsim-lines tuning-grh-activity-summary tuning-grh-array-cost
+tuning-gsim-lines:
+	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" gsim \
+	    --output "$(ATTRIBUTION)/gsim-lines" --profile "$(GSIM_LINE_PROFILE)" \
+	    --binary "$(GSIM_BUILD)/gsim-compile/emu" --grh-model "$(TUNING)/followup-array/model" \
+	    --mapping "$(ACTIVITY_MAPPING)" --gsim-fires "$(ACTIVITY)/gsim/activity-windows.tsv"
+
+tuning-grh-activity-summary:
+	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" grh \
+	    --output "$(TUNING_ACTIVITY_OUTPUT)" --activity "$(TUNING_ACTIVITY_OUTPUT)" \
+	    --reference "$(ACTIVITY)/grh/run/supernode.tsv" --grh-model "$(TUNING)/followup-array/model"
+
+tuning-grh-array-cost:
+	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" grh-cost \
+	    --output "$(ATTRIBUTION)/array-cost" --grh-model "$(TUNING)/followup-array/model" \
+	    --reference-profile "$(TUNING)/stage5-no-mux-fusion/paired/profile" \
+	    --reference-activity "$(ATTRIBUTION)/activity-four/activity" \
+	    --candidate-profile "$(TUNING)/followup-array/paired/profile" \
+	    --candidate-activity "$(ATTRIBUTION)/activity-baseline/aligned"
+
+.PHONY: tuning-grh-writer-cost
+tuning-grh-writer-cost:
+	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" grh-writer-cost \
+	    --tier-root "$(ATTRIBUTION)" --output "$(ATTRIBUTION)/writer-cost"

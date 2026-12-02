@@ -37,16 +37,17 @@ def environment():
     return env
 
 
-def command_for(args, run, design, group):
+def command_for(args, run, design, group, prefix=None):
     build = args.gsim.parent if design == "gsim" else args.grh.parents[2]
     target = "run_xs_gsim_emu" if design == "gsim" else "run_xs_firrtl_grhsim_emu"
     build_variable = "XS_GSIM_BUILD" if design == "gsim" else "XS_FIRRTL_BUILD"
-    events = EVENT_GROUPS[group]
-    prefix = [
-        "timeout", "--signal=KILL", "300s", "/usr/bin/time", "-f", "wall=%e,exit=%x,rss_kib=%M",
-        "-o", str(run / "emu.time"), "taskset", "-c", str(args.cpu), "perf", "stat", "-x,",
-        "-e", ",".join(events), "-o", str(run / "perf.csv"), "--", "stdbuf", "-oL", "-eL",
-    ]
+    if prefix is None:
+        events = EVENT_GROUPS[group]
+        prefix = [
+            "timeout", "--signal=KILL", "300s", "/usr/bin/time", "-f", "wall=%e,exit=%x,rss_kib=%M",
+            "-o", str(run / "emu.time"), "taskset", "-c", str(args.cpu), "perf", "stat", "-x,",
+            "-e", ",".join(events), "-o", str(run / "perf.csv"), "--", "stdbuf", "-oL", "-eL",
+        ]
     return [
         "make", "--no-print-directory", target, f"{build_variable}={build}",
         f"XS_RTL_BUILD={args.rtl}", f"XS_LOG_DIR={run / 'logs'}", f"RUN_ID={run.name}",
@@ -78,13 +79,14 @@ def running_percent(perf_text, events):
     return values
 
 
-def run_one(args, ordinal, design, group):
-    run = args.output / f"{group}/{ordinal}-{design}"
+def run_one(args, ordinal, design, group, label=None):
+    run_name = f"{ordinal}-{label or design}"
+    run = args.output / group / run_name
     run.mkdir(parents=True)
     command = command_for(args, run, design, group)
     (run / "command.txt").write_text(shlex.join(command) + "\n")
     log = run / "make.log"
-    print(f"START {group}/{ordinal}-{design}", flush=True)
+    print(f"START {group}/{run_name}", flush=True)
     with log.open("w") as output:
         subprocess.run(command, cwd=args.root, env=environment(), stdout=output,
                        stderr=subprocess.STDOUT, check=True)
@@ -111,7 +113,7 @@ def run_one(args, ordinal, design, group):
         "running_percent": running,
     }
     save(run / "result.json", result)
-    print(f"DONE {group}/{ordinal}-{design} wall={result['wall_s']:.3f}s", flush=True)
+    print(f"DONE {group}/{run_name} wall={result['wall_s']:.3f}s", flush=True)
     return result
 
 

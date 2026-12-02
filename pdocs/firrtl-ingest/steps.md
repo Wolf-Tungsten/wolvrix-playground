@@ -1294,3 +1294,21 @@ F43 GSIM 归档为起点，通过 `make --no-print-directory -f ptmp/firrtl-inge
 复验完整提交轨迹与 UART，再对基础计数、前端及 I-cache 分别做两次配对采样。
 三批用户态周期比均约为 1.68×，归一化指标及热点评估见报告。
 [F47 报告](F47-perf-counter-analysis.md) · [采样证据](../../ptmp/firrtl-ingest/F47/results/runs/summary.json)
+
+随后在同一 CoreMark 50k 上逐超节点记录运行次数，按唯一层级名配对
+2,585,367 个 Node。GRH 超节点执行总次数比 GSIM 少 24.27%，同名 Node
+继承所在组的次数后，投影总数少 18.38%。逐 Node 数据保留完整计数和
+扣除启动对照的计数，经 `make --no-print-directory -f scripts/f47/Makefile node-activity` 复算。
+[运行时汇总](../../ptmp/firrtl-ingest/F47/node-activity/comparison/summary.json)
+
+随后按报告顺序累积实施五项发射优化。冻结分图上的最终版本以 26.15 秒完成
+CoreMark 50k，相比同批 R13 的 34.485 秒减少 24.17%，主机周期减少 24.94%。
+五轮完整提交轨迹和 UART 观测均复现已接受记录。 [逐轮结果](F47-perf-counter-analysis.md#累积实施与整机实测)
+
+撤回同条件 Mux 合并，保留第 1、3、4、5 项。四项版 CoreMark 50k 的墙钟均值为
+27.080 秒，同批五项版为 26.665 秒，R13 为 34.535 秒。四项版较五项版多退休
+4.20% 的指令，分支预测失败少 1.74%，完整提交记录与 UART 校验通过。 [复测结果](F47-perf-counter-analysis.md#撤回同条件-mux-合并后的复测)
+
+完成数组写入即激活及同条件 Mux 的成组准入修正。两版均通过 CoreMark 50k 提交轨迹和 UART 校验。数组修正版墙钟较原四项版增加 6.67%，加上修正的 Mux 合并后退休指令减少 1.76%，墙钟变化 −0.11%。 [实现与验证](F47-perf-counter-analysis.md#两项修正的实现与验证)
+
+完成数组提交分档、同下标写口优先链、按表项切块及 64 位置位分派。关闭同条件 Mux 合并的 512 字节分档版复测为 26.785 秒，比同批数组修正版快 6.48%，接近原四项版的 26.695 秒。优先链、按表项切块和 64 位分派在逐项配对中均增加整机周期。七个整机版本均通过提交轨迹和 UART 校验。 [实施与配对结果](F47-perf-counter-analysis.md#巨型超节点数组提交分档与分派实测)

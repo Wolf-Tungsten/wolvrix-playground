@@ -897,10 +897,14 @@ GRHSIM_CPP_DISABLE ?=
 GRHSIM_CPP_ENABLE ?=
 GRHSIM_CPP_SPARSE_COMMIT_WORDS ?=
 GRHSIM_CPP_SPARSE_COMPUTE_BYTES ?=
+GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES ?=
+GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES ?=
 grhsim_cpp_switches = $(foreach feature,$(GRHSIM_CPP_DISABLE),--no-$(feature)) \
 	$(foreach feature,$(GRHSIM_CPP_ENABLE),--$(feature)) \
 	$(if $(strip $(GRHSIM_CPP_SPARSE_COMMIT_WORDS)),--sparse-commit-words "$(GRHSIM_CPP_SPARSE_COMMIT_WORDS)",) \
-	$(if $(strip $(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)),--sparse-compute-bytes "$(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)",)
+	$(if $(strip $(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)),--sparse-compute-bytes "$(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)",) \
+	$(if $(strip $(GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES)),--small-next-array-bytes "$(GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES)",) \
+	$(if $(strip $(GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES)),--compute-inline-max-lines "$(GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES)",)
 .PHONY: f38_gsim_build f38_python f38_trace_gsim f38_trace_wolvrix compare_f38_partition_traces f38_replay_gsim_trace
 .PHONY: test_f38_partition_traces
 f38_gsim_build:
