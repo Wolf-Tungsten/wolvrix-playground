@@ -237,7 +237,7 @@ F46 从单时钟分图差集逐轮选取一个 Node，回溯各 pass 至 ingest�
 | [F45](F45-semantic-node-cycles.md) | 从 ingest 开始对齐 SemanticNode 依赖边，末次 DCE 验收目标 99% | Ingest 基线为 96.30518%，有 471,418 条 GRH 单侧边。第 3 轮末次 DCE 复测为 92.18607%。 |
 | [F46](F46-single-clock-partition-alignment-plan.md) | 同容量下缩小最终超节点总数和跨超节点数据边总数与 GSIM 的差距 | 第 13 轮作为默认配置，修复了代表 ROB 槽位的条件分组并以 CoreMark 50k 配对测得比第 12 轮快 3.02%。第 12 轮保留为较接近 GSIM 分图总量的对照。 |
 | [F47](F47-perf-counter-analysis.md) | 从硬件计数器定位双端仿真速度差距 | 首轮对照完成。CoreMark 50k 的 GRH/GSIM 用户态周期比为 1.68×，退休指令比与 CPI 比均约为 1.30×。 |
-| [F48](F48-single-clock-performance-iteration-plan.md) | 单周期 GRH 仿真性能迭代，目标是 CoreMark 50k 同批达到 GSIM 的 1.2 倍速度 | **计划已审定（2026-12-02），第 0 轮进行中**。每轮不超过一小时，只保留性能前沿。 |
+| [F48](F48-single-clock-performance-iteration-plan.md) | 单周期 GRH 仿真性能迭代，目标是 CoreMark 50k 同批达到 GSIM 的 1.2 倍速度 | **进行中（2026-12-03，阶段 C）**。R15 之后前沿为 101.85 G 周期，同批 GRH/GSIM 周期比 0.965（起点 1.260），首次快于 GSIM；目标 0.833。已接受 R07、R09、R13a、R15 四轮。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按
