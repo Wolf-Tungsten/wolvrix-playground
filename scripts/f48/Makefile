@@ -17,7 +17,7 @@ F48_F47 := "$(MAKE_COMMAND)" --no-print-directory -f "$(SCRIPTS)/Makefile" \
     "RTL_BUILD=$(RTL_BUILD)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"
 
 RUNS ?= 5
-.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events isomorphism
+.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events isomorphism line-table-build mispredict-constructs
 
 ISOMORPHISM_JOBS ?= 12
 
@@ -29,8 +29,26 @@ check:
 	@PYTHONPYCACHEPREFIX="$(F48_WORK)/pycache" "$(PYTHON)" -m py_compile \
 	    "$(F48_SCRIPTS)/gate.py" "$(F48_SCRIPTS)/attribution.py" \
 	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py" "$(F48_SCRIPTS)/noise.py" \
-	    "$(F48_SCRIPTS)/measure_pmu.py"
+	    "$(F48_SCRIPTS)/measure_pmu.py" "$(F48_SCRIPTS)/branch_record.py" \
+	    "$(F48_SCRIPTS)/branch_classify.py" "$(F48_SCRIPTS)/mispredict_constructs.py"
 	@$(F48_GATE) check
+
+F48_LINE_TABLE_FLAGS ?= -gline-tables-only
+F48_LINE_TABLE_BUILD = $(F48_ROUND)/tmp/line-table-build
+F48_BRANCH_ATTRIBUTION := PYTHONDONTWRITEBYTECODE=1 $(F48_PYTHON) "$(F48_SCRIPTS)/mispredict_constructs.py"
+
+line-table-build:
+	@$(F48_BRANCH_ATTRIBUTION) "$(ROUND)" prepare
+	+@env MAKEFILES="$(F48_SCRIPTS)/line-tables.mk" F48_LINE_TABLE_FLAGS="$(F48_LINE_TABLE_FLAGS)" \
+	    $(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" tuning-compile \
+	    "CANDIDATE=$(F48_LINE_TABLE_BUILD)" "BUILD_CPUS=$(BUILD_CPUS)" "JOBS=$(JOBS)" \
+	    "PYTHON=$(PYTHON)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"
+	@readelf -SW "$(F48_LINE_TABLE_BUILD)/emu/grhsim-compile/emu" | rg -q ' \.debug_line '
+	@mv "$(F48_LINE_TABLE_BUILD)/compile-resources.log" "$(F48_ROUND)/line-table-compile-resources.log"
+	@mv "$(F48_LINE_TABLE_BUILD)/compile.log" "$(F48_ROUND)/line-table-compile.log"
+
+mispredict-constructs:
+	@$(F48_BRANCH_ATTRIBUTION) "$(ROUND)" measure --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)"
 
 baseline:
 	@$(F48_GATE) baseline "$(ROUND)" $(F48_SAMPLING) --runs "$(RUNS)"
