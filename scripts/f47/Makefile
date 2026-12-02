@@ -80,21 +80,23 @@ include $(SCRIPTS)/tuning.mk
 
 ATTRIBUTION ?= $(TUNING)/tiered-work
 GSIM_LINE_PROFILE ?= $(ROOT)/ptmp/firrtl-ingest/F43/commit-share/line-build-profile/gsim
+FOLLOWUP_ARRAY := $(TUNING)/followup-array
+FOLLOWUP_ARRAY_MODEL ?= $(if $(wildcard $(FOLLOWUP_ARRAY)/model/manifest.json),$(FOLLOWUP_ARRAY)/model,$(FOLLOWUP_ARRAY)/model-evidence)
 .PHONY: tuning-gsim-lines tuning-grh-activity-summary tuning-grh-array-cost
 tuning-gsim-lines:
 	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" gsim \
 	    --output "$(ATTRIBUTION)/gsim-lines" --profile "$(GSIM_LINE_PROFILE)" \
-	    --binary "$(GSIM_BUILD)/gsim-compile/emu" --grh-model "$(TUNING)/followup-array/model" \
+	    --binary "$(GSIM_BUILD)/gsim-compile/emu" --grh-model "$(FOLLOWUP_ARRAY_MODEL)" \
 	    --mapping "$(ACTIVITY_MAPPING)" --gsim-fires "$(ACTIVITY)/gsim/activity-windows.tsv"
 
 tuning-grh-activity-summary:
 	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" grh \
 	    --output "$(TUNING_ACTIVITY_OUTPUT)" --activity "$(TUNING_ACTIVITY_OUTPUT)" \
-	    --reference "$(ACTIVITY)/grh/run/supernode.tsv" --grh-model "$(TUNING)/followup-array/model"
+	    --reference "$(ACTIVITY)/grh/run/supernode.tsv" --grh-model "$(FOLLOWUP_ARRAY_MODEL)"
 
 tuning-grh-array-cost:
 	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/runtime_attribution.py" grh-cost \
-	    --output "$(ATTRIBUTION)/array-cost" --grh-model "$(TUNING)/followup-array/model" \
+	    --output "$(ATTRIBUTION)/array-cost" --grh-model "$(FOLLOWUP_ARRAY_MODEL)" \
 	    --reference-profile "$(TUNING)/stage5-no-mux-fusion/paired/profile" \
 	    --reference-activity "$(ATTRIBUTION)/activity-four/activity" \
 	    --candidate-profile "$(TUNING)/followup-array/paired/profile" \

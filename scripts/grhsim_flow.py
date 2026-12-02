@@ -31,16 +31,13 @@ _CPP_EMIT_SWITCHES = {
 
 _EXPERIMENTAL_CPP_EMIT_SWITCHES = {
     "bitmap_next_array_rows": "mark constant array rows directly in the Commit bitmap",
-    "prioritize_array_writers": "evaluate same-row writes in priority order",
-    "align_array_writer_chunks": "keep each array write priority tree in one chunk",
-    "sparse_compute_words": "dispatch single-clock Compute by set bits in activity words",
 }
 
 
 def add_cpp_emit_switches(parser: argparse.ArgumentParser) -> None:
     for name, help_text in _CPP_EMIT_SWITCHES.items():
         parser.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction,
-                            default=True, help=help_text)
+                            default=None, help=help_text)
     parser.add_argument("--split-sibling-marking", action=argparse.BooleanOptionalAction,
                         default=False, help="hoist the current shadow exclusion out of sibling marking loops")
     parser.add_argument("--sparse-commit-words", default="",
@@ -74,27 +71,27 @@ def add_cpp_emit_switches(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--sparse-next-commit", action=argparse.BooleanOptionalAction,
                         default=False, help="dispatch only set state bits in single-clock Commit")
     parser.add_argument("--compact-supernode-expressions", action=argparse.BooleanOptionalAction,
-                        default=False, help="fold private scalar expressions and budget SuperNodes by executable statements")
+                        default=None, help="fold private scalar expressions and budget SuperNodes by executable statements")
     parser.add_argument("--compact-next-arrays", action=argparse.BooleanOptionalAction,
-                        default=False, help="activate on array writes, use safe in-place updates or dirty-row commit, and emit small array muxes directly")
+                        default=None, help="activate on array writes, use safe in-place updates or dirty-row commit, and emit small array muxes directly")
     parser.add_argument("--compact-compute-dispatch", action=argparse.BooleanOptionalAction,
-                        default=False, help="guard single-clock Compute batches and colocate their out-of-line nodes")
+                        default=None, help="guard single-clock Compute batches and colocate their out-of-line nodes")
     parser.add_argument("--group-scalar-next", action=argparse.BooleanOptionalAction,
-                        default=False, help="commit dirty groups of scalar NEXT states in the single-clock model")
-    parser.add_argument("--fuse-private-mux-regions", action=argparse.BooleanOptionalAction,
-                        default=False, help="merge adjacent profitable private muxes with the same condition")
+                        default=None, help="commit dirty groups of scalar NEXT states in the single-clock model")
     for name, help_text in _EXPERIMENTAL_CPP_EMIT_SWITCHES.items():
         parser.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction,
-                            default=False, help=help_text)
-    parser.add_argument("--small-next-array-bytes", type=int, default=0,
+                            default=None, help=help_text)
+    parser.add_argument("--small-next-array-bytes", type=int, default=None,
                         help="maximum byte size for grouped array Commit")
     parser.add_argument("--compute-inline-max-lines", type=int,
                         help="maximum lines for inlining short Compute SuperNodes")
 
 
 def cpp_emit_switches(args: argparse.Namespace, *, when_size: int) -> dict:
-    options = {**{name: getattr(args, name) for name in _CPP_EMIT_SWITCHES},
+    options = {**{name: getattr(args, name) for name in _CPP_EMIT_SWITCHES if getattr(args, name) is not None},
                "private_mux_threshold": when_size}
+    options.update({name: getattr(args, name) for name in _EXPERIMENTAL_CPP_EMIT_SWITCHES
+                    if getattr(args, name) is not None})
     if args.split_sibling_marking:
         options["split_sibling_marking"] = True
     if args.sparse_commit_words:
@@ -127,21 +124,15 @@ def cpp_emit_switches(args: argparse.Namespace, *, when_size: int) -> dict:
         options["dense_next_arrays"] = True
     if args.sparse_next_commit:
         options["sparse_next_commit"] = True
-    if args.compact_supernode_expressions:
-        options["compact_supernode_expressions"] = True
-    if args.compact_next_arrays:
-        options["compact_next_arrays"] = True
-    if args.compact_compute_dispatch:
-        options["compact_compute_dispatch"] = True
-    if args.group_scalar_next:
-        options["group_scalar_next"] = True
-    if args.fuse_private_mux_regions:
-        options["fuse_private_mux_regions"] = True
-    options.update({name: True for name in _EXPERIMENTAL_CPP_EMIT_SWITCHES if getattr(args, name)})
-    if not 0 <= args.small_next_array_bytes < 2**64:
-        raise ValueError("small-next-array-bytes must be a uint64")
-    if args.small_next_array_bytes:
-        options["small_next_array_bytes"] = args.small_next_array_bytes
+    for name in ("compact_supernode_expressions", "compact_next_arrays", "compact_compute_dispatch",
+                 "group_scalar_next"):
+        if getattr(args, name) is not None:
+            options[name] = getattr(args, name)
+    if args.small_next_array_bytes is not None:
+        if not 0 <= args.small_next_array_bytes < 2**64:
+            raise ValueError("small-next-array-bytes must be a uint64")
+        if args.small_next_array_bytes:
+            options["small_next_array_bytes"] = args.small_next_array_bytes
     if args.compute_inline_max_lines is not None:
         if not 0 <= args.compute_inline_max_lines < 2**31:
             raise ValueError("compute-inline-max-lines must be a nonnegative int32")
