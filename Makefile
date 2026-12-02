@@ -177,7 +177,7 @@ XS_GRHSIM_RESUME_FROM_FLAT_GRH_JSON ?= 0
 XS_GRHSIM_EMIT_CPP_DIR ?= $(XS_GRHSIM_BUILD)/model
 XS_GRHSIM_OVERWRITE_CPP ?= 1
 # Function and translation-unit budgets apply only inside the emitter.
-XS_GRHSIM_MAX_FUNCTION_LINES ?= 1024
+XS_GRHSIM_MAX_FUNCTION_LINES ?=
 XS_GRHSIM_MAX_TU_BYTES ?= 1048576
 XS_GRHSIM_MAX_OUTPUT_FILE_BYTES ?= 4294967296
 XS_GRHSIM_MAX_SUPERNODE_NODES ?= 35
@@ -2851,14 +2851,15 @@ profile_grhsim_ir:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/profile_grhsim_ir.py --flow "$(GRHSIM_IR_PROFILE_FLOW)" --output "$(GRHSIM_IR_PROFILE_OUTPUT)" --baseline-seconds "$(GRHSIM_IR_PROFILE_BASELINE_SECONDS)" --expected-endpoint "$(GRHSIM_BENCH_EXPECTED_ENDPOINT)"
 
 .PHONY: reemit_grhsim
-GRHSIM_REEMIT_MAX_FUNCTION_LINES ?= 1024
+GRHSIM_REEMIT_MAX_FUNCTION_LINES ?=
 GRHSIM_REEMIT_MAX_TU_BYTES ?= 1048576
 GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES ?= 4294967296
 GRHSIM_REEMIT_INSPECTION_ARTIFACTS ?= 1
 reemit_grhsim: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/reemit_grhsim.py \
 		--model "$(GRHSIM_REEMIT_MODEL)" --flow "$(GRHSIM_REEMIT_FLOW)" \
-		--max-function-lines "$(GRHSIM_REEMIT_MAX_FUNCTION_LINES)" --max-tu-bytes "$(GRHSIM_REEMIT_MAX_TU_BYTES)" \
+		$(if $(strip $(GRHSIM_REEMIT_MAX_FUNCTION_LINES)),--max-function-lines "$(GRHSIM_REEMIT_MAX_FUNCTION_LINES)",) \
+		--max-tu-bytes "$(GRHSIM_REEMIT_MAX_TU_BYTES)" \
 		--max-output-file-bytes "$(GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES)" \
 		$(grhsim_cpp_switches) \
 		$(if $(filter 0,$(GRHSIM_REEMIT_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
@@ -3948,7 +3949,8 @@ XS_GRHSIM_FLAGS = \
 	--max-supernode-nodes $(XS_GRHSIM_MAX_SUPERNODE_NODES) \
 	--merge-when-size $(XS_GRHSIM_MERGE_WHEN_SIZE) \
 	$(if $(strip $(XS_GRHSIM_MERGE_TRACE)),--merge-trace "$(abspath $(XS_GRHSIM_MERGE_TRACE))",) \
-	--max-function-lines $(XS_GRHSIM_MAX_FUNCTION_LINES) --max-tu-bytes $(XS_GRHSIM_MAX_TU_BYTES) \
+	$(if $(strip $(XS_GRHSIM_MAX_FUNCTION_LINES)),--max-function-lines "$(XS_GRHSIM_MAX_FUNCTION_LINES)",) \
+	--max-tu-bytes $(XS_GRHSIM_MAX_TU_BYTES) \
 	$(grhsim_cpp_switches) \
 	$(if $(filter-out 4294967296,$(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES)),--max-output-file-bytes $(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES),) \
 	$(if $(strip $(XS_GRHSIM_MODEL_OUTPUT)),--emit-cpp-dir "$(abspath $(XS_GRHSIM_MODEL_OUTPUT))",) \
@@ -4120,7 +4122,8 @@ xs_grhsim_reemit: check_xs_aggregate_rtl
 	@$(PYTHON) scripts/reemit_grhsim.py \
 		--model "$(XS_GRHSIM_JSON_ABS)" --flow "$(XS_GRHSIM_BUILD_ABS)" \
 		--overwrite \
-		--max-function-lines "$(XS_GRHSIM_MAX_FUNCTION_LINES)" --max-tu-bytes "$(XS_GRHSIM_MAX_TU_BYTES)" \
+		$(if $(strip $(XS_GRHSIM_MAX_FUNCTION_LINES)),--max-function-lines "$(XS_GRHSIM_MAX_FUNCTION_LINES)",) \
+		--max-tu-bytes "$(XS_GRHSIM_MAX_TU_BYTES)" \
 		$(grhsim_cpp_switches) \
 		$(if $(filter 1,$(WOLVRIX_GRHSIM_WAVEFORM)),--emit-waveform,)
 

@@ -190,8 +190,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--no-inspection-artifacts", action="store_true",
                         help="omit the readable GRHSIM graph and C++ code map")
     add_cpp_emit_switches(parser)
-    parser.add_argument("--max-function-lines", type=int, default=1024,
-                        help="actual line limit for every emitted function, including dispatchers")
+    parser.add_argument("--max-function-lines", type=int, help="override the emitter's model-specific line budget")
     parser.add_argument("--max-tu-bytes", type=int, default=1024 * 1024)
     parser.add_argument("--max-output-file-bytes", type=int, default=4 * 1024**3,
                         help="maximum bytes in one generated file (positive uint64)")

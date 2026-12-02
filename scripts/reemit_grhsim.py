@@ -29,7 +29,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--no-inspection-artifacts", action="store_true")
     add_cpp_emit_switches(parser)
     parser.add_argument("--execution-counters", action="store_true", help="diagnostic native operation/site counts; changes generated ABI")
-    parser.add_argument("--max-function-lines", type=int, default=1024)
+    parser.add_argument("--max-function-lines", type=int, help="override the emitter's model-specific line budget")
     parser.add_argument("--max-tu-bytes", type=int, default=1024 * 1024)
     parser.add_argument("--max-output-file-bytes", type=int, default=4 * 1024**3,
                         help="per-artifact limit, including readable graph and code map")
@@ -46,7 +46,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     flow = args.flow.resolve()
     if not any(flow.is_relative_to(base) and flow != base for base in (root / "ptmp", root / "build")):
         parser.error("flow must be a subdirectory of repository ptmp or build")
-    if args.max_function_lines < 8 or args.max_tu_bytes < 1 or args.max_round < 1:
+    if (args.max_function_lines is not None and args.max_function_lines < 8) or args.max_tu_bytes < 1 or args.max_round < 1:
         parser.error("max-function-lines must be >=8; max-tu-bytes/max-round must be positive")
     if not 0 < args.max_output_file_bytes < 2**64:
         parser.error("max-output-file-bytes must be a positive uint64")

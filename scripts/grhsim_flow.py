@@ -376,6 +376,8 @@ def emit_cpp(session, *, design: str, top: str, output: Path, overwrite: bool = 
         single_clock = metadata.get("grhsim.model") == "single-clock"
         emitter = (session.emit_grhsim_single_clock_cpu_st_cpp if single_clock
                    else session.emit_grhsim_cpu_st_cpp)
+        if options.get("max_function_lines") is None:
+            options.pop("max_function_lines", None)
         checked(emitter(design=design, top=[top], output=str(candidate), **options), emitter.__name__)
         write_identity(candidate / "generation-identity.json", {
             **identity, "emit": {"top": top, "options": options, "model": metadata.get("grhsim.model", "event")},
