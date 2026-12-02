@@ -11,8 +11,9 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-from gate import ROOT, WORK, hashes, inside, lock_fd, log_excerpt, paths_for, publish, quiet, step
-from run_perf import EVENT_GROUPS, run_one
+from gate import (ROOT, WORK, hashes, inside, launch_metadata, lock_fd, log_excerpt, paths_for,
+                  publish, quiet, run_one, step)
+from run_perf import EVENT_GROUPS
 from tuning import COMMIT_EVENTS, profile, read, verify_correctness
 
 
@@ -75,7 +76,7 @@ def record_profile(run_args, output, name, events):
     quiet()
     try:
         profile(run_args, destination, events, sample_fields="period,event,ip,sym,symoff,dso",
-                record_options=("--no-buildid-cache",))
+                record_options=("--no-buildid-cache",), launch=launch_metadata())
     except (OSError, ValueError, subprocess.CalledProcessError):
         log_excerpt(destination / "make.log", sys.stdout)
         raise
@@ -104,12 +105,11 @@ def collect(args, output, paths, baseline, frontier_runs, steps):
         cache_runs = []
         if any(event not in baseline["summary"]["frontier"] for event in CACHE_EVENTS):
             with step(output, "attribute-cache-stat", steps):
-                EVENT_GROUPS["cache"] = CACHE_EVENTS
                 for ordinal in range(1, frontier_runs + 1):
                     quiet()
                     run = inside(raw / "cache" / f"{ordinal}-frontier")
                     try:
-                        result = run_one(run_args, ordinal, "grh", "cache", "frontier")
+                        result = run_one(run_args, ordinal, "grh", "cache", "frontier", events=CACHE_EVENTS)
                     except (OSError, ValueError, subprocess.CalledProcessError):
                         log_excerpt(run / "make.log", sys.stdout)
                         raise
@@ -132,6 +132,9 @@ def attribute(args, output):
             for row in batch["runs"] if row["side"] == "frontier"]
     if baseline["cpu"] != args.cpu or not runs:
         raise ValueError("Attribution requires a completed baseline on the same CPU")
+    launch = launch_metadata()
+    if baseline.get("launch") != launch:
+        raise ValueError("Attribution requires a baseline measured under the current F48 launch policy")
     steps = []
     paths = paths_for(args)
     cache_runs, base_profile, cache_profile = collect(args, output, paths, baseline, len(runs), steps)
@@ -169,6 +172,7 @@ def attribute(args, output):
         "binary": str(paths["frontier"]),
         "sha256": baseline["sha256"]["frontier"],
         "cpu": args.cpu,
+        "launch": launch,
         "guest_cycle_limit": 50000,
         "events": EVENTS,
         "event_notes": {

@@ -110,12 +110,12 @@ COMMIT_EVENTS = (
 
 
 def profile(run_args, output, events=EVENT_GROUPS["base"], *,
-            sample_fields="period,event,ip,sym", record_options=()):
+            sample_fields="period,event,ip,sym", record_options=(), launch=None):
     output.mkdir(parents=True)
     perf_data = output / "perf.data"
     prefix = ["timeout", "--signal=KILL", "300s", "taskset", "-c", str(run_args.cpu),
               "perf", "record", *record_options, "-e", ",".join(events), "-F", "997", "-o", str(perf_data),
-              "--", "stdbuf", "-oL", "-eL"]
+              "--", *(launch["prefix"] if launch else ()), "stdbuf", "-oL", "-eL"]
     command = command_for(run_args, output, "grh", "base", prefix)
     (output / "command.txt").write_text(shlex.join(command) + "\n")
     log = output / "make.log"
@@ -129,10 +129,10 @@ def profile(run_args, output, events=EVENT_GROUPS["base"], *,
     with samples.open("w") as stream:
         subprocess.run(["perf", "script", "-i", str(perf_data), "-F", sample_fields],
                        env=environment(), stdout=stream, check=True)
-    return summarize_profile(samples, events)
+    return summarize_profile(samples, events, launch=launch)
 
 
-def summarize_profile(samples, events=EVENT_GROUPS["base"], output=None):
+def summarize_profile(samples, events=EVENT_GROUPS["base"], output=None, *, launch=None):
     output = samples.parent if output is None else output
     output.mkdir(parents=True, exist_ok=True)
     totals = defaultdict(int)
@@ -156,7 +156,9 @@ def summarize_profile(samples, events=EVENT_GROUPS["base"], output=None):
     if set(totals) != set(events) or min(totals.values()) <= 0:
         raise ValueError(f"{samples}: missing sampled events")
     result = {"sample_weight": totals, "by_category": buckets, "by_hotspot": hotspots}
-    save(output / "supernodes.json", supernodes)
+    if launch is not None:
+        result["launch"] = launch
+    save(output / "supernodes.json", {"launch": launch, "supernodes": supernodes} if launch else supernodes)
     save(output / "summary.json", result)
     return result
 

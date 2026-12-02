@@ -37,16 +37,18 @@ def environment():
     return env
 
 
-def command_for(args, run, design, group, prefix=None):
+def command_for(args, run, design, group, prefix=None, *, launch_prefix=(), events=None):
     build = args.gsim.parent if design == "gsim" else args.grh.parents[2]
     target = "run_xs_gsim_emu" if design == "gsim" else "run_xs_firrtl_grhsim_emu"
     build_variable = "XS_GSIM_BUILD" if design == "gsim" else "XS_FIRRTL_BUILD"
     if prefix is None:
-        events = EVENT_GROUPS[group]
+        if events is None:
+            events = EVENT_GROUPS[group]
         prefix = [
             "timeout", "--signal=KILL", "300s", "/usr/bin/time", "-f", "wall=%e,exit=%x,rss_kib=%M",
             "-o", str(run / "emu.time"), "taskset", "-c", str(args.cpu), "perf", "stat", "-x,",
-            "-e", ",".join(events), "-o", str(run / "perf.csv"), "--", "stdbuf", "-oL", "-eL",
+            "-e", ",".join(events), "-o", str(run / "perf.csv"), "--", *launch_prefix,
+            "stdbuf", "-oL", "-eL",
         ]
     return [
         "make", "--no-print-directory", target, f"{build_variable}={build}",
@@ -79,11 +81,24 @@ def running_percent(perf_text, events):
     return values
 
 
-def run_one(args, ordinal, design, group, label=None):
+def read_run_counts(path, events):
+    csv_text = path.read_text()
+    counts = parse_perf_stat(csv_text, events)
+    running = running_percent(csv_text, events)
+    if any(percent != 100.0 for percent in running.values()):
+        raise ValueError(f"{path}: multiplexed or incomplete counter run {running}")
+    if any(value < 0 for value in counts.values()):
+        raise ValueError(f"{path}: negative perf count")
+    return counts, running
+
+
+def run_one(args, ordinal, design, group, label=None, *, launch_prefix=(), events=None, launch=None):
     run_name = f"{ordinal}-{label or design}"
     run = args.output / group / run_name
     run.mkdir(parents=True)
-    command = command_for(args, run, design, group)
+    if events is None:
+        events = EVENT_GROUPS[group]
+    command = command_for(args, run, design, group, launch_prefix=launch_prefix, events=events)
     (run / "command.txt").write_text(shlex.join(command) + "\n")
     log = run / "make.log"
     print(f"START {group}/{run_name}", flush=True)
@@ -93,15 +108,10 @@ def run_one(args, ordinal, design, group, label=None):
     *endpoint, host_s = read_run_endpoint(log)
     if tuple(endpoint) != EXPECTED[design]:
         raise ValueError(f"{log}: endpoint {endpoint} differs from accepted {EXPECTED[design]}")
-    events = EVENT_GROUPS[group]
-    csv_text = (run / "perf.csv").read_text()
-    counts = parse_perf_stat(csv_text, events)
-    running = running_percent(csv_text, events)
-    if any(percent != 100.0 for percent in running.values()):
-        raise ValueError(f"{run / 'perf.csv'}: multiplexed or incomplete counter run {running}")
+    counts, running = read_run_counts(run / "perf.csv", events)
     timing = re.fullmatch(r"wall=([\d.]+),exit=0,rss_kib=(\d+)\n", (run / "emu.time").read_text())
-    if timing is None or any(value <= 0 for value in counts.values()):
-        raise ValueError(f"{run}: malformed runtime or nonpositive perf count")
+    if timing is None:
+        raise ValueError(f"{run}: malformed runtime")
     result = {
         "design": design,
         "group": group,
@@ -112,6 +122,8 @@ def run_one(args, ordinal, design, group, label=None):
         "counts": counts,
         "running_percent": running,
     }
+    if launch is not None:
+        result["launch"] = launch
     save(run / "result.json", result)
     print(f"DONE {group}/{run_name} wall={result['wall_s']:.3f}s", flush=True)
     return result

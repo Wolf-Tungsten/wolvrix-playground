@@ -1,31 +1,26 @@
-"""Compare frontier launch conditions without changing the F48 gate."""
+"""Measure frontier run-to-run variation under the F48 launch policy."""
 
 import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
-import shlex
 import statistics
 import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import gate
-import run_perf
 
 
-# Interleave the conditions so elapsed time and predecessor are not fixed by condition.
-ORDER = ("aslr", "fixed", "stack16", "fixed", "aslr", "stack16",
-         "aslr", "fixed", "stack16", "aslr", "fixed", "stack16")
+CONDITION = "fixed"
+ORDER = (CONDITION,) * 12
 THP = Path("/sys/kernel/mm/transparent_hugepage")
 FILLS = "ls_dmnd_fills_from_sys.all:u"
-HARDWARE_EVENTS = (*gate.EVENTS, FILLS)
 SOFTWARE_EVENTS = ("minor-faults", "major-faults", "context-switches", "cpu-migrations")
-EVENTS = (*HARDWARE_EVENTS, *SOFTWARE_EVENTS)
+EVENTS = (*gate.EVENTS, FILLS, *SOFTWARE_EVENTS)
 
 
 def text(path):
@@ -110,50 +105,22 @@ def measurement_locks(lock):
 
 
 def measure(args, output, report, binary, gsimbin, siblings):
-    command_for = run_perf.command_for
-    run_perf.EVENT_GROUPS["noise"] = HARDWARE_EVENTS
     run_args = SimpleNamespace(root=gate.ROOT, output=output / "noise-raw", cpu=args.cpu,
                                rtl=args.rtl, gsim=gsimbin, grh=binary)
     completed = len(report["runs"])
     previous = ORDER[completed - 1] if completed else None
     for ordinal, condition in enumerate(ORDER[completed:], completed + 1):
         gate.quiet()
-        wrapper = ["prlimit", "--stack=" + str((16 if condition == "stack16" else 8) * 1024 ** 2) + ":",
-                   "setarch", os.uname().machine]
-        if condition != "aslr":
-            wrapper.append("-R")
-
-        def command_with_condition(run_args, run, design, group):
-            command = command_for(run_args, run, design, group)
-            index = next(i for i, arg in enumerate(command) if arg.startswith("XS_EMU_PREFIX="))
-            prefix = shlex.split(command[index].split("=", 1)[1])
-            prefix[prefix.index("-e") + 1] = ",".join(EVENTS)
-            after_perf = prefix.index("--") + 1
-            prefix[after_perf:after_perf] = wrapper
-            command[index] = "XS_EMU_PREFIX=" + shlex.join(prefix)
-            return command
-
         samples = []
         stop = threading.Event()
         observer = threading.Thread(target=observe, args=(stop, samples, args, binary, siblings))
         row = {"position": ordinal, "condition": condition, "predecessor": previous,
-               "wrapper": wrapper, "before": hardware(args.cpu, siblings), "samples": samples,
+               "before": hardware(args.cpu, siblings), "samples": samples,
                "raw": f"noise-raw/noise/{ordinal}-{condition}"}
         report["runs"].append(row)
         observer.start()
         try:
-            with patch.object(run_perf, "command_for", command_with_condition):
-                row.update(gate.run_one(run_args, ordinal, "grh", "noise", condition))
-            # A process can finish with no migrations or major faults.
-            csv = (output / row["raw"] / "perf.csv").read_text()
-            row["counts"].update(run_perf.parse_perf_stat(csv, SOFTWARE_EVENTS))
-            running = run_perf.running_percent(csv, SOFTWARE_EVENTS)
-            if any(percent != 100.0 for percent in running.values()):
-                raise ValueError(f"{row['raw']}: incomplete software counter run {running}")
-            row["running_percent"].update(running)
-            run_perf.save(output / row["raw"] / "result.json",
-                          {key: row[key] for key in ("design", "group", "endpoint", "host_s", "wall_s",
-                                                    "rss_kib", "counts", "running_percent")})
+            row.update(gate.run_one(run_args, ordinal, "grh", "noise", condition, events=EVENTS))
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             row["error"] = str(error)
             gate.log_excerpt(output / row["raw"] / "make.log", sys.stdout)
@@ -180,7 +147,8 @@ def main():
     cpu_dir = Path(f"/sys/devices/system/cpu/cpu{args.cpu}")
     siblings = {"cpu" + cpu for cpu in (cpu_dir / "topology/thread_siblings_list").read_text().strip().split(",")}
     report = {
-        "cpu": args.cpu, "order": ORDER, "events": EVENTS, "runs": [], "historical": historical(),
+        "cpu": args.cpu, "launch": gate.launch_metadata(), "order": ORDER, "events": EVENTS,
+        "runs": [], "historical": historical(),
         "host": {"aslr": text(Path("/proc/sys/kernel/randomize_va_space")),
                  "thp": {name: text(THP / name) for name in ("enabled", "defrag", "shmem_enabled")},
                  "cpu_policy": {name: text(cpu_dir / "cpufreq" / name) for name in
@@ -197,6 +165,7 @@ def main():
         if args.resume:
             saved = gate.read(gate.inside(output / "noise.json"))
             if (saved.get("complete") or saved["sha256"] != report["sha256"] or saved["cpu"] != args.cpu
+                    or saved.get("launch") != report["launch"]
                     or tuple(saved["order"]) != ORDER or tuple(saved["events"]) != EVENTS
                     or any(row.get("error") or set(row.get("counts", {})) != set(EVENTS)
                            for row in saved["runs"])):

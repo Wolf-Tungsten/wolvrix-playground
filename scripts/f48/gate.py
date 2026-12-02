@@ -10,10 +10,12 @@ import shutil
 import statistics
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 
-from run_perf import EVENT_GROUPS, digest, environment, run_one, save
+import run_perf
+from run_perf import EVENT_GROUPS, digest, environment, save
 from tuning import binary, code_size, percent_change, read, verify_correctness
 
 
@@ -31,6 +33,7 @@ MIN_FREE_BYTES = 30_000_000_000
 INITIAL_PID_NAMESPACE = "pid:[4026531836]"
 EVENTS = EVENT_GROUPS["base"]
 CYCLES = "cycles:u"
+STACK_LIMIT_BYTES = 8 * 1024 ** 2
 SIM_OR_BUILD = re.compile(
     r"^(?:emu(?:[-_.].*)?|(?:xs_)?(?:grhsim|gsim)[-_.].*|verilator(?:_bin)?|"
     r"(?:.*-)?(?:clang(?:\+\+)?(?:-\d+)?|gcc(?:-\d+)?|g\+\+(?:-\d+)?|cc|c\+\+)|"
@@ -141,6 +144,22 @@ def hashes(paths):
     return result
 
 
+def launch_prefix():
+    return ["prlimit", f"--stack={STACK_LIMIT_BYTES}:", "setarch", os.uname().machine, "-R",
+            "sh", str(Path(__file__).with_name("launch.sh").resolve())]
+
+
+def launch_metadata():
+    return {"prefix": launch_prefix(), "personality": "ADDR_NO_RANDOMIZE",
+            "stack_limit_bytes": STACK_LIMIT_BYTES}
+
+
+def run_one(args, ordinal, design, group, label=None, *, events=None):
+    launch = launch_metadata()
+    return run_perf.run_one(args, ordinal, design, group, label, events=events,
+                            launch_prefix=launch["prefix"], launch=launch)
+
+
 def run_order(sides, runs):
     return (sides + sides[::-1]) * (runs // 2) + sides * (runs % 2)
 
@@ -157,7 +176,7 @@ def measure(args, output, paths, sides, runs, expected_hashes, batches):
     root.mkdir(exist_ok=True)
     raw_batch = root / f"batch-{len(list(root.iterdir())) + 1}"
     order = run_order(sides, runs)
-    batch = {"order": order, "runs": [], "complete": False}
+    batch = {"order": order, "runs": [], "complete": False, "launch": launch_metadata()}
     batches.append(batch)
     if not args.lock.is_file():
         raise ValueError(f"Missing F47 CPU lock: {args.lock}")
@@ -194,8 +213,9 @@ def summarize(batches, sides):
         summary[side] = {}
         for key, numbers in values.items():
             mean, low, high = statistics.mean(numbers), min(numbers), max(numbers)
-            summary[side][key] = {"mean": mean, "min": low, "max": high,
-                                  "spread_pct": 100 * (high - low) / mean}
+            summary[side][key] = {"mean": mean, "median": statistics.median(numbers),
+                                  "min": low, "max": high,
+                                  "spread_pct": 100 * (high - low) / mean if mean else 0.0}
     return summary
 
 
@@ -225,7 +245,8 @@ def baseline(args, output):
         sides = ("frontier", "gsim")
         measure(args, output, paths, sides, args.runs, checksums, batches)
         summary = summarize(batches, sides)
-    publish(report, {"cpu": args.cpu, "sha256": checksums, "batches": batches, "summary": summary,
+    publish(report, {"cpu": args.cpu, "launch": launch_metadata(), "sha256": checksums,
+                     "batches": batches, "summary": summary,
                      "grh_over_gsim": {key: ratio(summary, "frontier", "gsim", key)
                                        for key in (CYCLES, "wall_s")}, "steps": steps})
     print(report)
@@ -276,10 +297,13 @@ def run_round(args, output):
             raise ValueError("Extend requires a completed, verified measurement batch")
         if report["cpu"] != args.cpu:
             raise ValueError("Extend requires the original measurement CPU")
+        if report.get("launch") != launch_metadata():
+            raise ValueError("Extend requires measurements under the current launch policy")
     else:
         if verdict_path.exists():
             raise ValueError(f"Round already exists: {verdict_path}")
-        report = {"stage": args.stage, "cpu": args.cpu, "steps": [], "batches": [],
+        report = {"stage": args.stage, "cpu": args.cpu, "launch": launch_metadata(),
+                  "steps": [], "batches": [],
                   "partition_ok": False, "correctness_ok": False,
                   "thresholds": {"mean_improvement_pct": STAGE_IMPROVEMENT_PCT[args.stage],
                                  "strict_non_overlap": True,
@@ -446,7 +470,31 @@ def check():
     )]
     if active != [False, True, True, False]:
         raise ValueError(f"Unexpected busy process results: {active}")
-    print(f"PASS: {len(tests)} verdict, two interleaving and four process cases")
+    launch = launch_metadata()
+    expected_prefix = ["prlimit", "--stack=8388608:", "setarch", os.uname().machine, "-R",
+                       "sh", str(ROOT / "scripts/f48/launch.sh")]
+    if launch != {"prefix": expected_prefix, "personality": "ADDR_NO_RANDOMIZE",
+                  "stack_limit_bytes": 8388608}:
+        raise ValueError(f"Unexpected launch policy: {launch}")
+    probe = subprocess.run([*launch["prefix"], "true"], capture_output=True, text=True, check=True)
+    if not re.fullmatch(r"\[F48 launch\] pid=\d+ personality=[0-9a-f]{8} stack_soft_kib=8192\n",
+                        probe.stderr):
+        raise ValueError(f"Missing launch evidence: {probe.stderr}")
+    with TemporaryDirectory(dir=WORK) as directory:
+        csv = Path(directory) / "perf.csv"
+        csv.write_text("0,,major-faults,123,100.00,\n0,,cpu-migrations,123,100.00,\n")
+        events = ("major-faults", "cpu-migrations")
+        counts, running = run_perf.read_run_counts(csv, events)
+        if counts != dict.fromkeys(events, 0) or running != dict.fromkeys(events, 100.0):
+            raise ValueError(f"Expected valid zero perf counts, got {counts}, {running}")
+    rows = [{"side": "frontier", "wall_s": wall, "counts": dict.fromkeys(EVENTS, 0)}
+            for wall in (1, 2, 6)]
+    summary = summarize([{"complete": True, "runs": rows}], ("frontier",))["frontier"]
+    if summary["wall_s"]["median"] != 2 or summary["wall_s"]["mean"] != 3:
+        raise ValueError(f"Unexpected wall summary: {summary['wall_s']}")
+    if summary[CYCLES]["spread_pct"] != 0.0:
+        raise ValueError(f"Unexpected zero counter summary: {summary[CYCLES]}")
+    print(f"PASS: {len(tests)} verdict, two interleaving, four process, launch, zero-count and median cases")
 
 
 def main():
