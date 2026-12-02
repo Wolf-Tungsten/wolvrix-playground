@@ -109,11 +109,12 @@ COMMIT_EVENTS = (
 )
 
 
-def profile(run_args, output, events=EVENT_GROUPS["base"]):
+def profile(run_args, output, events=EVENT_GROUPS["base"], *,
+            sample_fields="period,event,ip,sym", record_options=()):
     output.mkdir(parents=True)
     perf_data = output / "perf.data"
     prefix = ["timeout", "--signal=KILL", "300s", "taskset", "-c", str(run_args.cpu),
-              "perf", "record", "-e", ",".join(events), "-F", "997", "-o", str(perf_data),
+              "perf", "record", *record_options, "-e", ",".join(events), "-F", "997", "-o", str(perf_data),
               "--", "stdbuf", "-oL", "-eL"]
     command = command_for(run_args, output, "grh", "base", prefix)
     (output / "command.txt").write_text(shlex.join(command) + "\n")
@@ -126,7 +127,7 @@ def profile(run_args, output, events=EVENT_GROUPS["base"]):
         raise ValueError(f"{log}: profile endpoint differs from R13")
     samples = output / "samples.txt"
     with samples.open("w") as stream:
-        subprocess.run(["perf", "script", "-i", str(perf_data), "-F", "period,event,ip,sym"],
+        subprocess.run(["perf", "script", "-i", str(perf_data), "-F", sample_fields],
                        env=environment(), stdout=stream, check=True)
     return summarize_profile(samples, events)
 

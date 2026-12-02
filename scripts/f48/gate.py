@@ -1,0 +1,506 @@
+"""Judge single-clock GRH changes using the F47 XiangShan workflow."""
+
+import argparse
+from contextlib import contextmanager, redirect_stdout
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+from run_perf import EVENT_GROUPS, digest, environment, run_one, save
+from tuning import binary, code_size, percent_change, read, verify_correctness
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / "ptmp/firrtl-ingest/F48"
+FRONTIER = WORK / "frontier"
+CANDIDATE = WORK / "candidate"
+INITIAL_FRONTIER = WORK.parent / "F47/tuning/tiered-work/array-512"
+GSIM_SHA256 = "9af3d4e086ea46c2a337689a8e60e3d02a45b772983dd381693aced9c399927d"
+STAGE_RUNS = {"A": 2, "B": 3, "C": 5}
+STAGE_IMPROVEMENT_PCT = {"A": 1.5, "B": 1.0, "C": 0.5}
+MIN_FREE_BYTES = 30_000_000_000
+# Linux's initial PID namespace has a fixed nsfs inode. A nested ps can succeed
+# while showing only sandbox children, which cannot establish host idleness.
+INITIAL_PID_NAMESPACE = "pid:[4026531836]"
+EVENTS = EVENT_GROUPS["base"]
+CYCLES = "cycles:u"
+SIM_OR_BUILD = re.compile(
+    r"^(?:emu(?:[-_.].*)?|(?:xs_)?(?:grhsim|gsim)[-_.].*|verilator(?:_bin)?|"
+    r"(?:.*-)?(?:clang(?:\+\+)?(?:-\d+)?|gcc(?:-\d+)?|g\+\+(?:-\d+)?|cc|c\+\+)|"
+    r"cc1(?:plus)?|ccache|as|ld(?:\.lld)?|lld|collect2|cmake|ninja|wolvrix)$"
+)
+BUILD_JOB = re.compile(
+    r"(?:^|[ /])(?:reemit_grhsim\.py|wolvrix_xs_grhsim\.py|firrtl-opt|"
+    r"tuning-(?:compiler|emit|compile)|reemit_grhsim|py_install|"
+    r"(?:run_)?xs_\w*emu|_xs_\w*build_emu)(?: |$)"
+)
+
+
+def inside(path):
+    if not path.is_relative_to(WORK) or path.resolve() != path:
+        raise ValueError(f"Unsafe F48 path: {path}")
+    return path
+
+
+def lock_fd(fd):
+    command = ["flock", "--nonblock", str(fd)]
+    result = subprocess.run(command, pass_fds=(fd,), capture_output=True, text=True)
+    if result.returncode:
+        error = result.stderr.strip() or f"lock busy (exit {result.returncode})"
+        raise ValueError(f"{shlex.join(command)}: {error}")
+
+
+def active_work(line, own_pid):
+    pid, state, name, *args = line.split(maxsplit=3)
+    if int(pid) == own_pid or state.startswith("Z"):
+        return False
+    return bool(SIM_OR_BUILD.fullmatch(name) or (
+        args and name.startswith(("python", "make", "gmake")) and BUILD_JOB.search(args[0])
+    ))
+
+
+def quiet():
+    command = ["ps", "-ww", "-eo", "pid=,stat=,comm=,args="]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    namespace = os.readlink("/proc/self/ns/pid")
+    if namespace != INITIAL_PID_NAMESPACE:
+        pid_one = next((line.split()[2] for line in result.stdout.splitlines()
+                        if line.split()[0] == "1"), "unavailable")
+        raise ValueError(f"{shlex.join(command)}: host processes are not visible "
+                         f"(PID namespace {namespace}, PID 1 is {pid_one})")
+    own_pid = os.getpid()
+    busy = [line.strip() for line in result.stdout.splitlines() if active_work(line, own_pid)]
+    if busy:
+        raise ValueError("Machine is busy:\n" + "\n".join(busy))
+    print("No other simulator, compiler or emitter processes are running")
+
+
+def frontier_build():
+    if not FRONTIER.is_symlink():
+        if FRONTIER.exists():
+            raise ValueError(f"Expected a frontier symlink: {FRONTIER}")
+        FRONTIER.symlink_to(INITIAL_FRONTIER)
+    build = FRONTIER.resolve(strict=True)
+    if build != INITIAL_FRONTIER and build.parent != inside(WORK / "builds"):
+        raise ValueError(f"Unexpected frontier build: {build}")
+    return build
+
+
+def publish(path, value):
+    pending = inside(path.with_suffix(".pending"))
+    save(pending, value)
+    pending.replace(inside(path))
+
+
+@contextmanager
+def step(output, name, steps):
+    start = time.monotonic()
+    log = output / f"{name}.log"
+    entry = {"step": name, "log": log.name}
+    steps.append(entry)
+    print(f"{output.name}: {name}", flush=True)
+    try:
+        with inside(log).open("a", buffering=1) as stream, redirect_stdout(stream):
+            yield stream
+    except Exception as error:
+        entry["error"] = str(error)
+        if log.resolve() == log:
+            with log.open("a") as stream:
+                print(error, file=stream)
+        raise
+    finally:
+        entry["elapsed_s"] = round(time.monotonic() - start, 3)
+
+
+def paths_for(args, candidate=False):
+    paths = {"frontier": binary(frontier_build()), "gsim": args.gsim.resolve(strict=True)}
+    if candidate:
+        paths["candidate"] = inside(binary(CANDIDATE))
+    for name, executable in paths.items():
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"{name} emulator is missing or non-executable: {executable}")
+        if name != "gsim" and (executable.parents[1] / "emu").resolve(strict=True) != executable:
+            raise ValueError(f"{name} harness points to a different emulator: {executable}")
+    # The F47 root targets can generate RTL when this prerequisite is absent.
+    if not (args.rtl / "rtl/SimTop.sv").is_file():
+        raise ValueError(f"Missing prebuilt XiangShan RTL: {args.rtl / 'rtl/SimTop.sv'}")
+    return paths
+
+
+def hashes(paths):
+    result = {name: digest(path) for name, path in paths.items()}
+    if result["gsim"] != GSIM_SHA256:
+        raise ValueError(f"{paths['gsim']}: differs from the archived GSIM SHA-256")
+    return result
+
+
+def run_order(sides, runs):
+    return (sides + sides[::-1]) * (runs // 2) + sides * (runs % 2)
+
+
+def log_excerpt(path, stream, limit=32_768):
+    if path.is_file():
+        with path.open("rb") as source:
+            source.seek(max(path.stat().st_size - limit, 0))
+            print(f"\n--- {path} ---\n{source.read().decode(errors='replace')}", file=stream)
+
+
+def measure(args, output, paths, sides, runs, expected_hashes, batches):
+    root = inside(output / "perf")
+    root.mkdir(exist_ok=True)
+    raw_batch = root / f"batch-{len(list(root.iterdir())) + 1}"
+    order = run_order(sides, runs)
+    batch = {"order": order, "runs": [], "complete": False}
+    batches.append(batch)
+    if not args.lock.is_file():
+        raise ValueError(f"Missing F47 CPU lock: {args.lock}")
+    with args.lock.open("rb") as lock:
+        lock_fd(lock.fileno())
+        quiet()
+        if hashes(paths) != expected_hashes:
+            raise ValueError("Simulator binaries differ from the registered measurement inputs")
+        raw_batch.mkdir()
+        for ordinal, side in enumerate(order, 1):
+            quiet()
+            design = "gsim" if side == "gsim" else "grh"
+            run_args = SimpleNamespace(root=ROOT, output=raw_batch, cpu=args.cpu, rtl=args.rtl,
+                                       gsim=paths["gsim"], grh=paths.get(side))
+            raw = raw_batch / "base" / f"{ordinal}-{side}"
+            try:
+                row = run_one(run_args, ordinal, design, "base", side)
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                log_excerpt(raw / "make.log", sys.stdout)
+                raise ValueError(f"{error}\nRaw log: {raw / 'make.log'}") from error
+            batch["runs"].append({"side": side, "raw": str(raw.relative_to(output)), **row})
+        if hashes(paths) != expected_hashes or binary(frontier_build()) != paths["frontier"]:
+            raise ValueError("Simulator inputs changed during measurement")
+    batch["complete"] = True
+
+
+def summarize(batches, sides):
+    summary = {}
+    for side in sides:
+        rows = [row for batch in batches if batch["complete"]
+                for row in batch["runs"] if row["side"] == side]
+        values = {event: [row["counts"][event] for row in rows] for event in EVENTS}
+        values["wall_s"] = [row["wall_s"] for row in rows]
+        summary[side] = {}
+        for key, numbers in values.items():
+            mean, low, high = statistics.mean(numbers), min(numbers), max(numbers)
+            summary[side][key] = {"mean": mean, "min": low, "max": high,
+                                  "spread_pct": 100 * (high - low) / mean}
+    return summary
+
+
+def ratio(summary, lhs, rhs, metric):
+    return summary[lhs][metric]["mean"] / summary[rhs][metric]["mean"]
+
+
+def judge(frontier, candidate, stage, partition_ok, correctness_ok):
+    if not (partition_ok and correctness_ok) or candidate["mean"] >= frontier["mean"]:
+        return "reject"
+    threshold = STAGE_IMPROVEMENT_PCT[stage]
+    if (candidate["mean"] * 100 <= frontier["mean"] * (100 - threshold)
+            and candidate["max"] < frontier["min"]):
+        return "accept"
+    return "ambiguous"
+
+
+def baseline(args, output):
+    steps, batches = [], []
+    report = inside(output / "baseline.json")
+    if report.exists():
+        raise ValueError(f"Baseline already exists: {report}")
+    with step(output, "baseline", steps):
+        paths = paths_for(args)
+        quiet()
+        checksums = hashes(paths)
+        sides = ("frontier", "gsim")
+        measure(args, output, paths, sides, args.runs, checksums, batches)
+        summary = summarize(batches, sides)
+    publish(report, {"cpu": args.cpu, "sha256": checksums, "batches": batches, "summary": summary,
+                     "grh_over_gsim": {key: ratio(summary, "frontier", "gsim", key)
+                                       for key in (CYCLES, "wall_s")}, "steps": steps})
+    print(report)
+
+
+def run_f47(args, output, report):
+    compiler = CANDIDATE / "tmp/compiler"
+    logs = {
+        "tuning-compiler": (compiler / "install.log",),
+        "tuning-emit": (CANDIDATE / "generate.log", CANDIDATE / "generation-resources.log"),
+        "tuning-compile": (CANDIDATE / "compile.log", CANDIDATE / "compile-resources.log"),
+        "tuning-verify": (CANDIDATE / "correctness/grh.make.log",),
+    }
+    for target in args.steps:
+        with step(output, target, report["steps"]) as stream:
+            command = [*args.f47, target]
+            print(shlex.join(command), file=stream, flush=True)
+            env = environment()
+            # F47 points ccache at a shared cache outside the round directory.
+            env.update(CCACHE_READONLY="true", CCACHE_NOSTATS="true",
+                       CCACHE_TEMPDIR=str(compiler / "install/tmp"))
+            try:
+                subprocess.run(command, cwd=ROOT, env=env, stdout=stream,
+                               stderr=subprocess.STDOUT, check=True)
+            finally:
+                for log in logs[target]:
+                    log_excerpt(log, stream)
+            if target == "tuning-emit":
+                partition = read(CANDIDATE / "partition.json")
+                report["partition_ok"] = partition["same_ordered_compute_members"] is True
+                if not report["partition_ok"]:
+                    raise ValueError("Frozen partition membership differs")
+                publish(output / "partition.json", partition)
+            if target == "tuning-verify":
+                evidence = CANDIDATE / "correctness/comparison.json"
+                verify_correctness(evidence)
+                publish(output / "comparison.json", read(evidence))
+                report["correctness_ok"] = True
+
+
+def run_round(args, output):
+    verdict_path = inside(output / "verdict.json")
+    extending = args.action == "extend"
+    if extending:
+        report = read(verdict_path)
+        if not (any(batch["complete"] for batch in report["batches"])
+                and report["partition_ok"] and report["correctness_ok"]):
+            raise ValueError("Extend requires a completed, verified measurement batch")
+        if report["cpu"] != args.cpu:
+            raise ValueError("Extend requires the original measurement CPU")
+    else:
+        if verdict_path.exists():
+            raise ValueError(f"Round already exists: {verdict_path}")
+        report = {"stage": args.stage, "cpu": args.cpu, "steps": [], "batches": [],
+                  "partition_ok": False, "correctness_ok": False,
+                  "thresholds": {"mean_improvement_pct": STAGE_IMPROVEMENT_PCT[args.stage],
+                                 "strict_non_overlap": True,
+                                 "runs_per_side": STAGE_RUNS[args.stage]}}
+    report.pop("failed_step", None)
+    steps = report["steps"]
+    try:
+        with step(output, "extend-preflight" if extending else "preflight", steps):
+            quiet()
+            candidate = inside(CANDIDATE)
+            if extending:
+                check_candidate_owner(candidate, output)
+                verify_correctness(CANDIDATE / "correctness/comparison.json")
+                if read(CANDIDATE / "partition.json") != read(output / "partition.json"):
+                    raise ValueError("Candidate partition evidence changed")
+            else:
+                if min(shutil.disk_usage(path).free for path in (Path("/"), WORK)) < MIN_FREE_BYTES:
+                    raise ValueError("At least 30 GB of free disk space is required")
+                if candidate.exists():
+                    raise ValueError(f"Candidate directory already exists: {candidate}")
+                hashes(paths_for(args))
+                candidate.mkdir()
+                (candidate / "round-id").write_text(output.name + "\n")
+        if not extending:
+            run_f47(args, output, report)
+        with step(output, "perf", steps):
+            paths = paths_for(args, candidate=True)
+            checksums = hashes(paths)
+            binaries = {name: str(path) for name, path in paths.items()}
+            if extending and (checksums != report["sha256"] or binaries != report["binaries"]):
+                raise ValueError("Extend requires the original frontier, candidate and GSIM binaries")
+            report.update(sha256=checksums, binaries=binaries)
+            report["text_bytes"] = {side: code_size(paths[side].parents[2])["text_bytes"]
+                                    for side in ("frontier", "candidate")}
+            sides = ("frontier", "candidate", "gsim")
+            measure(args, output, paths, sides, STAGE_RUNS[report["stage"]], checksums, report["batches"])
+        with step(output, "verdict", steps):
+            summary = summarize(report["batches"], sides)
+            report["summary"] = summary
+            frontier, candidate = ({key: value["mean"] for key, value in summary[side].items()}
+                                   for side in ("frontier", "candidate"))
+            report["candidate_minus_frontier"] = {key: candidate[key] - frontier[key] for key in frontier}
+            report["candidate_vs_frontier_pct"] = percent_change(candidate, frontier)
+            report["grh_over_gsim_cycles"] = {side: ratio(summary, side, "gsim", CYCLES) for side in sides[:2]}
+            report["verdict"] = judge(summary["frontier"][CYCLES], summary["candidate"][CYCLES],
+                                      report["stage"], report["partition_ok"], report["correctness_ok"])
+    except Exception:
+        report.update(verdict="reject", failed_step=steps[-1]["step"])
+        publish(verdict_path, report)
+        raise
+    publish(verdict_path, report)
+    print(f"{report['verdict']} {verdict_path}")
+
+
+def remove_scratch(path):
+    inside(path.parent)
+    if path.is_symlink():
+        path.unlink()
+    elif inside(path).is_dir():
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise ValueError("Symlink-safe directory removal is unavailable")
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def replace_link(link, target):
+    inside(link.parent)
+    if link.exists() and not link.is_symlink():
+        raise ValueError(f"Expected a symlink: {link}")
+    pending = link.with_name(f".{link.name}.pending")
+    if pending.is_symlink():
+        pending.unlink()
+    pending.symlink_to(target)
+    pending.replace(link)
+
+
+def check_candidate_owner(build, output):
+    if inside(build / "round-id").read_text().strip() != output.name:
+        raise ValueError(f"{build} belongs to another round")
+
+
+def promote(output):
+    report = read(inside(output / "verdict.json"))
+    if report["verdict"] != "accept":
+        raise ValueError(f"Round {output.name} has verdict {report['verdict']}")
+    build = inside(WORK / "builds" / output.name)
+    candidate = inside(CANDIDATE)
+    if candidate.exists() and build.exists():
+        raise ValueError(f"Both candidate and destination exist: {candidate}, {build}")
+    source = candidate if candidate.exists() else build
+    check_candidate_owner(source, output)
+    if digest(inside(binary(source))) != report["sha256"]["candidate"]:
+        raise ValueError(f"{source}: candidate binary differs from the accepted run")
+    current = frontier_build()
+    previous = Path(report["binaries"]["frontier"]).parents[2]
+    if current != build:
+        if current != previous or digest(binary(current)) != report["sha256"]["frontier"]:
+            raise ValueError(f"{current}: frontier binary differs from the accepted run")
+        if source == candidate:
+            # The harness creates this alias with an absolute target.
+            replace_link(source / "emu/emu", Path("grhsim-compile/emu"))
+            build.parent.mkdir(exist_ok=True)
+            candidate.rename(build)
+        replace_link(FRONTIER, build)
+    if previous != build and previous.parent == inside(WORK / "builds"):
+        for name in ("model", "emu", "tmp"):
+            remove_scratch(previous / name)
+    print(f"Promoted {build}")
+
+
+def discard(output):
+    candidate = inside(CANDIDATE)
+    check_candidate_owner(candidate, output)
+    if FRONTIER.resolve() == candidate:
+        raise ValueError(f"Candidate is the active frontier: {candidate}")
+    model = inside(candidate / "model")
+    evidence = [candidate / "partition.json", model / "generation-identity.json",
+                candidate / "correctness/comparison.json", *sorted(model.glob("*-stats.json"))]
+    for path in evidence:
+        source = inside(path)
+        if source.is_file():
+            shutil.copyfile(source, inside(output / source.name))
+    remove_scratch(candidate)
+    print(f"Discarded {candidate}")
+
+
+def gc():
+    scratch = {"tmp", "pycache", "__pycache__", "perf.data"}
+    for directory, subdirectories, files in os.walk(WORK, followlinks=False):
+        for name in sorted(scratch.intersection(subdirectories + files)):
+            remove_scratch(Path(directory) / name)
+            if name in subdirectories:
+                subdirectories.remove(name)
+    subprocess.run(["df", "-h", "/"], check=True)
+
+
+def check():
+    frontier = {"mean": 1000, "min": 990}
+    tests = (
+        ("accept", "A", 985, 989, True, True),
+        ("reject", "A", 1000, 1001, True, True),
+        ("reject", "A", 900, 910, False, True),
+        ("reject", "A", 900, 910, True, False),
+        ("ambiguous", "A", 986, 989, True, True),
+        ("ambiguous", "A", 985, 990, True, True),
+        ("accept", "B", 1980, 1981, True, True),
+        ("accept", "C", 1990, 1991, True, True),
+    )
+    for expected, stage, mean, high, partition_ok, correctness_ok in tests:
+        reference = frontier if stage == "A" else {"mean": 2000, "min": 1992}
+        actual = judge(reference, {"mean": mean, "max": high}, stage, partition_ok, correctness_ok)
+        if actual != expected:
+            raise ValueError(f"Stage {stage}: expected {expected}, got {actual}")
+    if run_order(("F", "C", "G"), 3) != tuple("FCGGCFFCG"):
+        raise ValueError("Unexpected three-way order")
+    if run_order(("F", "G"), 5) != tuple("FGGFFGGFFG"):
+        raise ValueError("Unexpected baseline order")
+    active = [active_work(line, own_pid=100) for line in (
+        "100 S python python gate.py round --steps tuning-compiler tuning-emit",
+        "101 S make make -f scripts/f47/Makefile tuning-compiler",
+        "102 R emu ./emu -C 50000",
+        "103 Z emu [emu] <defunct>",
+    )]
+    if active != [False, True, True, False]:
+        raise ValueError(f"Unexpected busy process results: {active}")
+    print(f"PASS: {len(tests)} verdict, two interleaving and four process cases")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in ("check", "baseline", "round", "extend", "promote", "discard", "gc"):
+        command = commands.add_parser(action)
+        if action not in ("check", "gc"):
+            command.add_argument("id")
+        if action in ("baseline", "round", "extend"):
+            command.add_argument("--cpu", required=True, type=int, choices=(2,))
+            for name in ("lock", "rtl", "gsim"):
+                command.add_argument(f"--{name}", required=True, type=Path)
+        if action == "baseline":
+            command.add_argument("--runs", required=True, type=int)
+        if action == "round":
+            command.add_argument("--stage", required=True, choices=STAGE_RUNS)
+            command.add_argument("--steps", required=True, nargs=4)
+            command.add_argument("--f47", required=True, nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.action == "check":
+        check()
+        return
+    if args.action != "gc" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.id):
+        parser.error("ROUND must be a single directory name")
+    if args.action == "baseline" and args.runs < 1:
+        parser.error("RUNS must be positive")
+    inside(WORK).mkdir(parents=True, exist_ok=True)
+    fd = os.open(WORK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lock_fd(fd)
+        if args.action == "gc":
+            gc()
+            return
+        output = inside(WORK / "rounds" / args.id)
+        output.mkdir(parents=True, exist_ok=True)
+        if args.action == "baseline":
+            baseline(args, output)
+        elif args.action in ("round", "extend"):
+            run_round(args, output)
+        elif args.action == "promote":
+            promote(output)
+        else:
+            discard(output)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        print(f"{shlex.join(error.cmd)}: {error.stderr or error}", file=sys.stderr)
+        sys.exit(1)
+    except (KeyError, OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

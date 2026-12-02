@@ -1,0 +1,215 @@
+"""Scale F47-style frontier samples to F48 CoreMark counter totals."""
+
+import argparse
+from collections import Counter
+import csv
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+from types import SimpleNamespace
+
+from gate import ROOT, WORK, hashes, inside, lock_fd, log_excerpt, paths_for, publish, quiet, step
+from run_perf import EVENT_GROUPS, run_one
+from tuning import COMMIT_EVENTS, profile, read, verify_correctness
+
+
+BASE_EVENTS = EVENT_GROUPS["base"]
+CACHE_EVENTS = tuple(event for event in COMMIT_EVENTS if event not in BASE_EVENTS)
+EVENTS = BASE_EVENTS + CACHE_EVENTS
+CLASSES = ("supernode", "supernode_chunk", "compute_dispatch", "commit", "libc_mem", "other")
+CLASSES_DESCRIPTION = {
+    "supernode": "Unchunked sn_* symbols and any entry wrappers around chunked supernodes",
+    "supernode_chunk": "sn_*_chunk* symbols",
+    "compute_dispatch": "compute_active_batch_* and p_compute* symbols, including inlined short supernodes",
+    "commit": "p_commit* and copy_next_* symbols",
+    "libc_mem": "mem* routines and their optimized variants in libc",
+    "other": "Remaining and unresolved symbols",
+}
+SAMPLE = re.compile(r"\s*(\d+)\s+(\S+):\s+([0-9a-f]+)\s+(.+?)\s+\(([^()]*)\)\s*$")
+FUNCTIONS = (
+    (re.compile(r"\bsn_\w*_chunk\w*"), "supernode_chunk"),
+    (re.compile(r"\bsn_\w+"), "supernode"),
+    (re.compile(r"\b(?:compute_active_batch_|p_compute)\w*"), "compute_dispatch"),
+    (re.compile(r"\b(?:p_commit|copy_next_)\w*"), "commit"),
+)
+LIBC = re.compile(r"libc(?:[.-]|$)")
+MEMORY_FUNCTION = re.compile(r"(?:^|_)mem\w*")
+
+
+def symbol_class(symbol, dso):
+    for pattern, category in FUNCTIONS:
+        if pattern.search(symbol):
+            return category
+    if LIBC.match(Path(dso).name) and MEMORY_FUNCTION.search(symbol):
+        return "libc_mem"
+    return "other"
+
+
+def classify_samples(path, events):
+    counts = {category: Counter() for category in CLASSES}
+    totals = Counter()
+    samples = Counter()
+    with path.open() as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            match = SAMPLE.fullmatch(line)
+            if match is None:
+                raise ValueError(f"{path}:{line_number}: unreadable perf sample: {line.rstrip()}")
+            period, event, _, symbol, dso = match.groups()
+            if event in events:
+                weight = int(period)
+                counts[symbol_class(symbol, dso)][event] += weight
+                totals[event] += weight
+                samples[event] += 1
+    if any(totals[event] <= 0 for event in events):
+        raise ValueError(f"{path}: missing events from {events}; weighted totals were {dict(totals)}")
+    return counts, totals, samples
+
+
+def record_profile(run_args, output, name, events):
+    destination = inside(output / "tmp" / name)
+    quiet()
+    try:
+        profile(run_args, destination, events, sample_fields="period,event,ip,sym,symoff,dso",
+                record_options=("--no-buildid-cache",))
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        log_excerpt(destination / "make.log", sys.stdout)
+        raise
+    return {
+        "events": events,
+        "command": (destination / "command.txt").read_text().strip(),
+        "make_log": (destination / "make.log").read_text(errors="replace"),
+        "samples": str((destination / "samples.txt").relative_to(output)),
+    }
+
+
+def collect(args, output, paths, baseline, frontier_runs, steps):
+    raw = inside(output / "cache-stat")
+    scratch = inside(output / "tmp")
+    scratch.mkdir(exist_ok=True)
+    run_args = SimpleNamespace(root=ROOT, cpu=args.cpu, rtl=args.rtl, grh=paths["frontier"], output=raw)
+    if not args.lock.is_file():
+        raise ValueError(f"Missing F47 CPU lock: {args.lock}")
+    os.environ["TMPDIR"] = str(scratch)
+    with args.lock.open("rb") as lock:
+        lock_fd(lock.fileno())
+        quiet()
+        if hashes(paths) != baseline["sha256"]:
+            raise ValueError("Simulator binaries differ from the baseline")
+        verify_correctness(paths["frontier"].parents[2] / "correctness/comparison.json")
+        cache_runs = []
+        if any(event not in baseline["summary"]["frontier"] for event in CACHE_EVENTS):
+            with step(output, "attribute-cache-stat", steps):
+                EVENT_GROUPS["cache"] = CACHE_EVENTS
+                for ordinal in range(1, frontier_runs + 1):
+                    quiet()
+                    run = inside(raw / "cache" / f"{ordinal}-frontier")
+                    try:
+                        result = run_one(run_args, ordinal, "grh", "cache", "frontier")
+                    except (OSError, ValueError, subprocess.CalledProcessError):
+                        log_excerpt(run / "make.log", sys.stdout)
+                        raise
+                    cache_runs.append({"raw_csv": str((run / "perf.csv").relative_to(output)), **result})
+        with step(output, "attribute-base-record", steps):
+            base_profile = record_profile(run_args, output, "profile-base", BASE_EVENTS)
+        with step(output, "attribute-cache-record", steps):
+            cache_profile = record_profile(run_args, output, "profile-cache", COMMIT_EVENTS)
+        if hashes(paths_for(args)) != baseline["sha256"]:
+            raise ValueError("Simulator binaries changed during sampling")
+    return cache_runs, base_profile, cache_profile
+
+
+def attribute(args, output):
+    baseline = read(inside(output / "baseline.json"))
+    report_path = inside(output / "attribution.json")
+    if report_path.exists():
+        raise ValueError(f"Attribution already exists: {report_path}")
+    runs = [row for batch in baseline["batches"] if batch["complete"]
+            for row in batch["runs"] if row["side"] == "frontier"]
+    if baseline["cpu"] != args.cpu or not runs:
+        raise ValueError("Attribution requires a completed baseline on the same CPU")
+    steps = []
+    paths = paths_for(args)
+    cache_runs, base_profile, cache_profile = collect(args, output, paths, baseline, len(runs), steps)
+
+    with step(output, "attribute-scale", steps):
+        base_counts, totals, sample_counts = classify_samples(output / base_profile["samples"], BASE_EVENTS)
+        cache_counts, cache_totals, cache_samples = classify_samples(output / cache_profile["samples"], CACHE_EVENTS)
+        totals.update(cache_totals)
+        sample_counts.update(cache_samples)
+        means = {event: baseline["summary"]["frontier"][event]["mean"] for event in BASE_EVENTS}
+        total_sources = dict.fromkeys(BASE_EVENTS, "baseline.json")
+        for event in CACHE_EVENTS:
+            means[event] = (statistics.mean(run["counts"][event] for run in cache_runs) if cache_runs
+                            else baseline["summary"]["frontier"][event]["mean"])
+            total_sources[event] = "supplemental_cache_stat" if cache_runs else "baseline.json"
+        classes = {}
+        for category in CLASSES:
+            weights = base_counts[category] + cache_counts[category]
+            shares = {event: weights[event] / totals[event] for event in EVENTS}
+            classes[category] = {
+                "sample_period": {event: weights[event] for event in EVENTS},
+                "share": shares,
+                "estimate": {event: shares[event] * means[event] for event in EVENTS},
+            }
+        tsv = inside(output / "attribution.tsv")
+        pending_tsv = inside(output / "attribution.tsv.pending")
+        with pending_tsv.open("w", newline="") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            writer.writerow(("class", *EVENTS))
+            for category, values in classes.items():
+                writer.writerow((category, *(f"{values['estimate'][event]:.3f}" for event in EVENTS)))
+        pending_tsv.replace(tsv)
+
+    publish(report_path, {
+        "binary": str(paths["frontier"]),
+        "sha256": baseline["sha256"]["frontier"],
+        "cpu": args.cpu,
+        "guest_cycle_limit": 50000,
+        "events": EVENTS,
+        "event_notes": {
+            "ls_dmnd_fills_from_sys.all:u": "AMD demand data fills from all sources, an L1D-miss proxy",
+            "ls_dmnd_fills_from_sys.local_l2:u": "AMD demand data fills sourced from local L2",
+        },
+        "method": "For each event, multiply each symbol class's share of total sample periods by the perf-stat mean. "
+                  "The two fills events use the cache record. Core counter shares use the base record.",
+        "baseline_mean": means,
+        "perf_stat_total_sources": total_sources,
+        "supplemental_cache_stat": cache_runs,
+        "profile": {"base": base_profile, "cache": cache_profile},
+        "sample_count": sample_counts,
+        "sample_period_total": totals,
+        "class_notes": CLASSES_DESCRIPTION,
+        "classes": classes,
+        "steps": steps,
+    })
+    print(report_path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("id")
+    parser.add_argument("--cpu", type=int, choices=(2,), required=True)
+    for name in ("lock", "rtl", "gsim"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.id):
+        parser.error("ROUND must be a single directory name")
+    fd = os.open(inside(WORK), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lock_fd(fd)
+        attribute(args, inside(WORK / "rounds" / args.id))
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
