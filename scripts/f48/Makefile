@@ -17,13 +17,14 @@ F48_F47 := "$(MAKE_COMMAND)" --no-print-directory -f "$(SCRIPTS)/Makefile" \
     "RTL_BUILD=$(RTL_BUILD)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"
 
 RUNS ?= 5
-.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise
+.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events
 
 check:
 	@$(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" check-scripts WORK="$(F48_WORK)" PYTHON="$(PYTHON)"
 	@PYTHONPYCACHEPREFIX="$(F48_WORK)/pycache" "$(PYTHON)" -m py_compile \
 	    "$(F48_SCRIPTS)/gate.py" "$(F48_SCRIPTS)/attribution.py" \
-	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py" "$(F48_SCRIPTS)/noise.py"
+	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py" "$(F48_SCRIPTS)/noise.py" \
+	    "$(F48_SCRIPTS)/measure_pmu.py"
 	@$(F48_GATE) check
 
 baseline:
@@ -31,6 +32,12 @@ baseline:
 
 attribute:
 	@$(F48_PYTHON) "$(F48_SCRIPTS)/attribution.py" "$(ROUND)" $(F48_SAMPLING)
+
+measure-pmu:
+	@PYTHONDONTWRITEBYTECODE=1 $(F48_PYTHON) "$(F48_SCRIPTS)/measure_pmu.py" "$(ROUND)" $(F48_SAMPLING)
+
+class-events:
+	@PYTHONDONTWRITEBYTECODE=1 $(F48_PYTHON) "$(F48_SCRIPTS)/attribution.py" "$(ROUND)" $(F48_SAMPLING) --class-events
 
 dispatch:
 	@$(F48_PYTHON) "$(F48_SCRIPTS)/dispatch.py" \

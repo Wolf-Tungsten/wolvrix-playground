@@ -20,6 +20,13 @@ from tuning import COMMIT_EVENTS, profile, read, verify_correctness
 BASE_EVENTS = EVENT_GROUPS["base"]
 CACHE_EVENTS = tuple(event for event in COMMIT_EVENTS if event not in BASE_EVENTS)
 EVENTS = BASE_EVENTS + CACHE_EVENTS
+CLASS_EVENTS = {
+    "ex_ret_brn_misp:u": "Retired branch mispredictions",
+    "bp_l1_tlb_miss_l2_tlb_miss.all:u": "L2 iTLB misses that request a page walk",
+    "ic_tag_hit_miss.instruction_cache_miss:u": "Instruction cache misses",
+    "ls_l1_d_tlb_miss.all:u": "L1 dTLB misses at all page sizes",
+    "ls_l1_d_tlb_miss.all_l2_miss:u": "L2 dTLB misses that request a page walk",
+}
 CLASSES = ("supernode", "supernode_chunk", "compute_dispatch", "commit", "libc_mem", "other")
 CLASSES_DESCRIPTION = {
     "supernode": "Unchunked sn_* symbols and any entry wrappers around chunked supernodes",
@@ -88,6 +95,19 @@ def record_profile(run_args, output, name, events):
     }
 
 
+def scale_classes(counts, totals, means):
+    classes = {}
+    for category in CLASSES:
+        weights = {event: counts[category][event] for event in means}
+        shares = {event: weights[event] / totals[event] for event in means}
+        classes[category] = {
+            "sample_period": weights,
+            "share": shares,
+            "estimate": {event: shares[event] * means[event] for event in means},
+        }
+    return classes
+
+
 def collect(args, output, paths, baseline, frontier_runs, steps):
     raw = inside(output / "cache-stat")
     scratch = inside(output / "tmp")
@@ -150,15 +170,8 @@ def attribute(args, output):
             means[event] = (statistics.mean(run["counts"][event] for run in cache_runs) if cache_runs
                             else baseline["summary"]["frontier"][event]["mean"])
             total_sources[event] = "supplemental_cache_stat" if cache_runs else "baseline.json"
-        classes = {}
-        for category in CLASSES:
-            weights = base_counts[category] + cache_counts[category]
-            shares = {event: weights[event] / totals[event] for event in EVENTS}
-            classes[category] = {
-                "sample_period": {event: weights[event] for event in EVENTS},
-                "share": shares,
-                "estimate": {event: shares[event] * means[event] for event in EVENTS},
-            }
+        counts = {category: base_counts[category] + cache_counts[category] for category in CLASSES}
+        classes = scale_classes(counts, totals, means)
         tsv = inside(output / "attribution.tsv")
         pending_tsv = inside(output / "attribution.tsv.pending")
         with pending_tsv.open("w", newline="") as stream:
@@ -194,19 +207,77 @@ def attribute(args, output):
     print(report_path)
 
 
+def attribute_class_events(args, output):
+    report_path = inside(output / "class-events.json")
+    if report_path.exists():
+        raise ValueError(f"Class events already exist: {report_path}")
+    miss_path = inside(output / "misses.json")
+    misses = read(miss_path)
+    launch = launch_metadata()
+    if misses["cpu"] != args.cpu or misses["launch"] != launch:
+        raise ValueError(f"{miss_path}: class events require the same CPU and launch policy")
+    events = tuple(CLASS_EVENTS)
+    means = {event: misses["events"][event]["grh"]["count"] for event in events}
+    paths = paths_for(args)
+    scratch = inside(output / "tmp")
+    scratch.mkdir(exist_ok=True)
+    os.environ["TMPDIR"] = str(scratch)
+    run_args = SimpleNamespace(root=ROOT, cpu=args.cpu, rtl=args.rtl, grh=paths["frontier"])
+    steps = []
+    with step(output, "class-events-record", steps):
+        with args.lock.open("rb") as lock:
+            lock_fd(lock.fileno())
+            quiet()
+            if hashes(paths) != misses["sha256"]:
+                raise ValueError(f"{miss_path}: simulator binaries differ from the miss inventory")
+            verify_correctness(paths["frontier"].parents[2] / "correctness/comparison.json")
+            recording = record_profile(run_args, output, "profile-class-events", events)
+            if hashes(paths_for(args)) != misses["sha256"]:
+                raise ValueError("Simulator binaries changed during event sampling")
+    with step(output, "class-events-scale", steps):
+        counts, totals, sample_counts = classify_samples(output / recording["samples"], events)
+        classes = scale_classes(counts, totals, means)
+    publish(report_path, {
+        "binary": str(paths["frontier"]),
+        "sha256": misses["sha256"]["frontier"],
+        "cpu": args.cpu,
+        "launch": launch,
+        "guest_cycle_limit": 50000,
+        "events": events,
+        "event_notes": CLASS_EVENTS,
+        "method": "Multiply each class's share of observed sample periods by the mean of two perf-stat "
+                  "runs for that event. Samples use non-precise PMU interrupts and can skid across symbols.",
+        "perf_stat_source": miss_path.name,
+        "perf_stat_mean": means,
+        "profile": recording,
+        "sample_count": sample_counts,
+        "sample_period_total": totals,
+        "class_notes": CLASSES_DESCRIPTION,
+        "classes": classes,
+        "steps": steps,
+    })
+    print(report_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("id")
     parser.add_argument("--cpu", type=int, choices=(2,), required=True)
     for name in ("lock", "rtl", "gsim"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--class-events", action="store_true",
+                        help="sample the GRH miss inventory events and publish class-events.json")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.id):
         parser.error("ROUND must be a single directory name")
     fd = os.open(inside(WORK), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         lock_fd(fd)
-        attribute(args, inside(WORK / "rounds" / args.id))
+        output = inside(WORK / "rounds" / args.id)
+        if args.class_events:
+            attribute_class_events(args, output)
+        else:
+            attribute(args, output)
     finally:
         os.close(fd)
 
