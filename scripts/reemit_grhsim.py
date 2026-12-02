@@ -23,6 +23,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--store-checkpoint", action="store_true",
                         help="write the resumed checkpoint even when the input is already commit-partitioned")
+    parser.add_argument("--checkpoint-only", action="store_true",
+                        help="write the resumed checkpoint without emitting C++")
     parser.add_argument("--emit-waveform", action="store_true")
     parser.add_argument("--no-inspection-artifacts", action="store_true")
     add_cpp_emit_switches(parser)
@@ -36,6 +38,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--merge-when-size", type=int)
     parser.add_argument("--merge-trace")
     parser.add_argument("--isolate-rising-calls", action="store_true", default=None)
+    parser.add_argument("--group-next-state", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--change-driven-system-tasks", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--stop-after", choices=(*STAGES, SINGLE_CLOCK_STAGES[-1]))
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
@@ -82,8 +86,10 @@ def main() -> int:
             from wolvrix_xs_grhsim import resolve_flat_prefix
 
             preprocessed, _ = resolve_flat_prefix(args.model, top=top)
-        if options.isolate_rising_calls and final_stage != SINGLE_CLOCK_STAGES[-1]:
-            parser.error("--isolate-rising-calls requires a single-clock checkpoint")
+        if final_stage != SINGLE_CLOCK_STAGES[-1]:
+            for name in ("isolate_rising_calls", "group_next_state", "change_driven_system_tasks"):
+                if getattr(options, name) is not None:
+                    parser.error(f"--{name.replace('_', '-')} requires a single-clock checkpoint")
         finish_simulation_graph(session, design="design.main", top=top, options=options,
                                 stop_after=args.stop_after, preprocessed=preprocessed)
         progress("schedule ready")
@@ -93,9 +99,9 @@ def main() -> int:
         # can dominate a checkpoint re-emit.  Keep the old artifact-producing
         # behavior for earlier stages, and allow callers to request the
         # redundant write explicitly when they need a fresh checkpoint file.
-        if stage != final_stage or args.store_checkpoint:
+        if stage != final_stage or args.store_checkpoint or args.checkpoint_only:
             store_checkpoint(session, flow / "xiangshan_grhsim.json", design="design.main", top=top)
-        if args.stop_after in (None, final_stage):
+        if not args.checkpoint_only and args.stop_after in (None, final_stage):
             progress("emit model")
             switches = cpp_emit_switches(args, when_size=options.merge_when_size)
             if args.no_inspection_artifacts:

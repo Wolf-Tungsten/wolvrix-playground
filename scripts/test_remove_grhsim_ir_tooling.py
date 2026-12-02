@@ -56,7 +56,8 @@ class ToolingTest(unittest.TestCase):
             ["make", "--no-print-directory", "-n", "reemit_grhsim", "SKIP_PY_INSTALL=1",
              "GRHSIM_REEMIT_OVERWRITE=1", "GRHSIM_REEMIT_MERGE_TRACE=ptmp/merge.tsv",
              "GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES=34359738368",
-             "GRHSIM_REEMIT_MERGE_WHEN_SIZE=6"],
+             "GRHSIM_REEMIT_MERGE_WHEN_SIZE=6", "GRHSIM_REEMIT_CHECKPOINT_ONLY=1",
+             "GRHSIM_REEMIT_GROUP_NEXT_STATE=0", "GRHSIM_REEMIT_CHANGE_DRIVEN_SYSTEM_TASKS=1"],
             cwd=ROOT, env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -64,6 +65,9 @@ class ToolingTest(unittest.TestCase):
         self.assertIn(f'--merge-trace "{ROOT / "ptmp/merge.tsv"}"', result.stdout)
         self.assertIn('--max-output-file-bytes "34359738368"', result.stdout)
         self.assertIn("--overwrite", result.stdout)
+        self.assertIn("--checkpoint-only", result.stdout)
+        self.assertIn("--no-group-next-state", result.stdout)
+        self.assertIn("--change-driven-system-tasks", result.stdout)
 
     def test_retained_controls(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -124,21 +128,20 @@ class ToolingTest(unittest.TestCase):
         work.mkdir(parents=True, exist_ok=True)
         metadata = {"grhsim.commitPartitioned": True}
         with tempfile.TemporaryDirectory(prefix="tooling-", dir=work) as directory:
-            for store in (False, True):
-                argv = ["reemit", "--model", "unused.json", "--flow", directory]
-                if store:
-                    argv.append("--store-checkpoint")
+            for flags in ([], ["--store-checkpoint"], ["--checkpoint-only"]):
+                argv = ["reemit", "--model", "unused.json", "--flow", directory, *flags]
                 with mock.patch.dict(os.environ, {}, clear=True), mock.patch("sys.argv", argv), \
                      mock.patch.object(reemit_grhsim.wolvrix, "Session") as factory, \
                      mock.patch.object(reemit_grhsim, "finish_simulation_graph"), \
                      mock.patch.object(reemit_grhsim, "store_checkpoint") as checkpoint, \
                      mock.patch.object(reemit_grhsim, "capture_generation", return_value={}), \
-                     mock.patch.object(reemit_grhsim, "emit_cpp"), contextlib.redirect_stdout(io.StringIO()):
+                     mock.patch.object(reemit_grhsim, "emit_cpp") as emit, contextlib.redirect_stdout(io.StringIO()):
                     session = factory.return_value.__enter__.return_value
                     session.read_json_file.return_value = []
                     session.graph_metadata.return_value = {"symbol": "top", "metadata": metadata}
                     self.assertEqual(reemit_grhsim.main(), 0)
-                    self.assertEqual(checkpoint.called, store)
+                    self.assertEqual(checkpoint.called, bool(flags))
+                    self.assertEqual(emit.called, "--checkpoint-only" not in flags)
 
 
 if __name__ == "__main__":

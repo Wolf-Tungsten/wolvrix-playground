@@ -90,6 +90,10 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 
 [F41](F41-branch-optimization-plan.md) 以香山 CoreMark 50k 的配对耗时和 CPU 周期衡量运行时收益，用退休分支与预测失败归因，并以热点生成代码回放和模块基准筛选候选。
 
+[F44](F44-single-clock-graph-structure-plan.md) 正向对照单时钟模型在 GRH 和 GSIM 两端处理的图：先比分图前的 SemanticNode 库存、内容规模和依赖，再比分图后的成员划分与分区形状，交付按每拍工作量排序的结构差异清单。
+
+F46 从单时钟分图差集逐轮选取一个 Node，回溯各 pass 至 ingest，定位根因后修复并复验。后续目标是在相同超节点容量下，让 GRH 最终的超节点总数和跨超节点数据边总数贴近 GSIM。合并对和整组对齐率用于诊断分图差异。 [F46 分图修复计划](F46-single-clock-partition-alignment-plan.md#后续迭代目标)
+
 目标是在 Wolvrix 内实现不依赖 CIRCT 的 FIRRTL 前端，与现有 SV 前端共同
 构建设计。FIRRTL `node` 与 ops 的关联以 attribute 保存；普通 GRH 优化与
 仿真转换不受来源标注限制，允许跨 node CSE、内联、重关联和 DCE。分图
@@ -148,6 +152,9 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 | [F39-compute-partition-alignment-plan.md](F39-compute-partition-alignment-plan.md) | Compute 分图的香山基线、结构指标、差异样本与迭代记录 |
 | [F40-generated-cpp-performance-review.md](F40-generated-cpp-performance-review.md) | 生成 C++ 的阶段耗时分解、与 GSIM 的代码形态差异和待验证问题清单 |
 | [F41-branch-optimization-plan.md](F41-branch-optimization-plan.md) | 动态分支优化计划、热点小模块回放和整机 A/B 流程 |
+| [F44-single-clock-graph-structure-plan.md](F44-single-clock-graph-structure-plan.md) | 单时钟模型分图前后的双端图结构对照计划：观察点、指标、工具缺口和差异清单格式 |
+| [F45-semantic-node-cycles.md](F45-semantic-node-cycles.md) | 单周期 GRH 与 GSIM 从 ingest 开始的 SemanticNode 依赖边对齐及环样本 |
+| [F46-single-clock-partition-alignment-plan.md](F46-single-clock-partition-alignment-plan.md) | 单时钟分图差异的逐节点回溯、修复和整机复验计划 |
 | [pass-optimization-20261101.md](pass-optimization-20261101.md) | 保留完整优化的 flatten/simplify 实现加速、严格 A/B 与 20 分钟整机复测 |
 | [F10-components.md](F10-components.md) | 真实代表模块的双路线比较、激励、记分板及当前证据 |
 | [F10-replacer.md](F10-replacer.md) | AheadBtbReplacer 独立 PLRU 记分板、四路线执行与 reference 断言缩减 |
@@ -224,7 +231,10 @@ GRH 第三次 DCE 删除 1,009,108 个 Node，比局部规则对齐前多删除 
 | [F40](F40-generated-cpp-performance-review.md) | 生成 C++ 的性能差距复盘与影子分区 Commit | 影子分区及 4.3 到 4.6 的发射改动已接入。全开版香山 CoreMark 50k 通过 NEMU difftest，耗时 128.856 秒，F39 同机复跑为 68.154 秒。单项对照中关闭 SuperNode 内联为 81.010 秒。全开的 writer body 次数较 F39 下降 78.0%。[实现与复测记录](F40-generated-cpp-performance-review.md#712-实现与-coremark-50k-复测) |
 | [F41](F41-branch-optimization-plan.md) | 仿真运行时性能 | 按用户要求在第 16 轮收尾，保留完整 Commit 脏位提示作为性能对照。两侧关闭 PGO 的香山 CoreMark 50k 同批复测中，GRHSIM 容量 64 平均 34.36 秒，GSIM 容量 15 平均 21.31 秒，退休分支为 8.409G 对 4.470G。 |
 | [F42](F42-single-clock-simulation-plan.md) | GRHSIM 单时钟简化仿真模型 | 最终版通过香山 CoreMark 50k NEMU 复验，提交和 UART 与 GSIM 一致，结束 TrapEvent 快照差一拍和一条指令。三轮无 PGO 平均 43.78 秒，F41 为 34.16 秒，GSIM 为 20.92 秒。从原始 FIRRTL 生成尚未达到默认预算。 |
-| [F43](F43-single-clock-performance.md) | 单周期模型运行性能 | 第 5 轮在 Compute 判定 NEXT 变化，Commit 复制并批量交接活动位。无 PGO 配对墙钟较第 3 轮下降 11.66%，与 GSIM 同批为 32.23 秒对 20.69 秒。Commit 用户态周期采样占比从 25.95% 降至 5.37%。 |
+| [F43](F43-single-clock-performance.md) | 单周期模型运行性能 | 第 6 轮将可合并的写口和局部计算保留在同一个 `$NEXT` Compute Node，系统任务随超节点活动执行。容量 15 的组合构建较第 5 轮快 3.40%，与 GSIM 直接配对为 32.550 秒对 20.715 秒。 |
+| [F44](F44-single-clock-graph-structure-plan.md) | 单时钟模型分图前后的双端图结构对照 | P0 全路径同名命中 99.3897%。容量 21 的入口较 P0 净增 59,340 个 Compute Node，状态写节点是最大增量来源。F43 第 6 轮容量 15 的 Compute 超节点从 102,768 降至 89,913。双端 P1 配对待完成。 |
+| [F45](F45-semantic-node-cycles.md) | 从 ingest 开始对齐 SemanticNode 依赖边，末次 DCE 验收目标 99% | Ingest 基线为 96.30518%，有 471,418 条 GRH 单侧边。第 3 轮末次 DCE 复测为 92.18607%。 |
+| [F46](F46-single-clock-partition-alignment-plan.md) | 同容量下缩小最终超节点总数和跨超节点数据边总数与 GSIM 的差距 | 第 13 轮作为默认配置，修复了代表 ROB 槽位的条件分组并以 CoreMark 50k 配对测得比第 12 轮快 3.02%。第 12 轮保留为较接近 GSIM 分图总量的对照。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按

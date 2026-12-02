@@ -957,6 +957,119 @@ f39_compute_membership:
 		$(if $(strip $(F39_MEMBERSHIP_CANDIDATE)),--candidate "$(F39_MEMBERSHIP_CANDIDATE)",) \
 		--samples "$(F39_MEMBERSHIP_SAMPLES)" --output "$(F39_MEMBERSHIP_OUTPUT)"
 
+F46_MEMBERSHIP_INPUT ?= $(F39_MEMBERSHIP_OUTPUT)
+F46_MERGE_PAIRS_OUTPUT ?= $(dir $(F46_MEMBERSHIP_INPUT))merge-pairs.json
+.PHONY: f46_merge_pairs
+f46_merge_pairs:
+	@mkdir -p "$(dir $(F46_MERGE_PAIRS_OUTPUT))"
+	@set -eu; output=$$(mktemp "$(F46_MERGE_PAIRS_OUTPUT).XXXXXX"); \
+		trap 'rm -f "$$output"' EXIT; \
+		jq -e -f scripts/report_f46_merge_pairs.jq "$(F46_MEMBERSHIP_INPUT)" > "$$output"; \
+		mv "$$output" "$(F46_MERGE_PAIRS_OUTPUT)"
+
+F46_SUPERNODE_ALIGNMENT_OUTPUT ?= ptmp/firrtl-ingest/F46/supernode-alignment.json
+.PHONY: f46_supernode_alignment
+f46_supernode_alignment:
+	@mkdir -p "$(dir $(F46_SUPERNODE_ALIGNMENT_OUTPUT))"
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/compare_f46_supernode_members.py \
+		--baseline "$(F39_MEMBERSHIP_BASELINE)" --gsim "$(F39_MEMBERSHIP_GSIM)" \
+		$(if $(strip $(F39_MEMBERSHIP_CANDIDATE)),--candidate "$(F39_MEMBERSHIP_CANDIDATE)",) \
+		--output "$(F46_SUPERNODE_ALIGNMENT_OUTPUT)"
+
+F44_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F44
+F44_PREPARTITION_OUTPUT ?= $(F44_WORK)/single-clock-prepartition-nodes
+F44_PREPARTITION_FLAT_GRH ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint/xiangshan_flat_grh.json
+F44_PREPARTITION_GRH_IDENTITY ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint/model/generation-identity.json
+F44_PREPARTITION_FLAT_IDENTITY ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint/xiangshan_flat_grh.prefix-identity.json
+F44_PREPARTITION_FIRRTL ?= $(REPO_ROOT)/build/xs/rtl/rtl/SimTop.fir
+F44_GSIM_BUILD ?= $(F44_WORK)/gsim-build
+F44_GSIM_BINARY ?= $(F44_GSIM_BUILD)/gsim/gsim
+F44_GSIM_PERFORMANCE_BINARY ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/benchmark/gsim-matched/gsim-compile/emu
+F44_PREPARTITION_GSIM_REGISTRATION ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F43/r05-vs-gsim/registration.json
+.PHONY: f44_gsim_build f44_prepartition_gsim_snapshot f44_prepartition_nodes
+f44_gsim_build:
+	@$(MAKE) --no-print-directory f34_gsim_build F34_WORK="$(F44_WORK)" F34_GSIM_BUILD="$(F44_GSIM_BUILD)"
+f44_prepartition_gsim_snapshot: f44_gsim_build
+	@mkdir -p "$(abspath $(F44_PREPARTITION_OUTPUT))/gsim/model"
+	@set -o pipefail; "$(abspath $(F44_GSIM_BINARY))" \
+		--dir="$(abspath $(F44_PREPARTITION_OUTPUT))/gsim/model" \
+		--stop-after-stage=RemoveDeadNodes3 \
+		--semantic-node-exchange="$(abspath $(F44_PREPARTITION_OUTPUT))/gsim" \
+		--semantic-node-exchange-mode=snapshot --semantic-node-exchange-stage=RemoveDeadNodes3 \
+		--trace-input-sha256="$$(sha256sum "$(abspath $(F44_PREPARTITION_FIRRTL))" | cut -d' ' -f1)" \
+		"$(abspath $(F44_PREPARTITION_FIRRTL))" > "$(abspath $(F44_PREPARTITION_OUTPUT))/gsim/gsim.log" 2>&1
+
+f44_prepartition_nodes: f44_gsim_build
+	@mkdir -p "$(abspath $(F44_WORK))/tmp" "$(abspath $(F44_WORK))/launch"
+	@set -o pipefail; TMPDIR="$(abspath $(F44_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/capture_f44_prepartition_nodes.py \
+		--flat-grh "$(abspath $(F44_PREPARTITION_FLAT_GRH))" \
+		--grh-identity "$(abspath $(F44_PREPARTITION_GRH_IDENTITY))" \
+		--flat-prefix-identity "$(abspath $(F44_PREPARTITION_FLAT_IDENTITY))" \
+		--firrtl "$(abspath $(F44_PREPARTITION_FIRRTL))" \
+		--gsim-binary "$(abspath $(F44_GSIM_BINARY))" \
+		--gsim-performance-binary "$(abspath $(F44_GSIM_PERFORMANCE_BINARY))" \
+		--gsim-registration "$(abspath $(F44_PREPARTITION_GSIM_REGISTRATION))" \
+		--output "$(abspath $(F44_PREPARTITION_OUTPUT))" 2>&1 | tee "$(abspath $(F44_WORK))/launch/prepartition-nodes.log"
+
+F45_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F45
+F45_FIRRTL ?= $(F44_PREPARTITION_FIRRTL)
+F45_GRH_CHECKPOINT_DIR ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint
+F45_GRH_THREADS ?= 10
+F45_GRH_STAGES ?= ingest final-dce
+F45_GRH_REPLAY_FINAL_DCE ?= 0
+F45_GRH_AUDIT_VALUE_CYCLES ?= 0
+F45_GSIM_BUILD ?= $(F45_WORK)/gsim/gsim-build
+F45_GSIM_BINARY ?= $(F45_GSIM_BUILD)/gsim/gsim
+F45_COMPARE_GRH_INGEST ?= $(F45_WORK)/grh/ingest
+F45_COMPARE_GRH_DCE ?= $(F45_WORK)/grh/final-dce
+F45_COMPARE_GSIM_INGEST ?= $(F45_WORK)/gsim/ingest
+F45_COMPARE_GSIM_DCE ?= $(F45_WORK)/gsim/final-dce
+
+.PHONY: f45_capture_grh f45_gsim_build f45_capture_gsim f45_compare_node_edges f45_test_node_edges
+f45_capture_grh:
+	@mkdir -p "$(abspath $(F45_WORK))/grh/tmp"
+	@set -e; for stage in $(F45_GRH_STAGES); do \
+		replay=; if [ "$$stage" = final-dce ] && [ "$(F45_GRH_REPLAY_FINAL_DCE)" = 1 ]; then replay=--replay-final-dce; fi; \
+		audit=; if [ "$$stage" = final-dce ] && [ "$(F45_GRH_AUDIT_VALUE_CYCLES)" = 1 ]; then audit=--audit-value-cycles; fi; \
+		TMPDIR="$(abspath $(F45_WORK))/grh/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/capture_f45_grh.py \
+			$$replay $$audit \
+			--stage "$$stage" --output "$(abspath $(F45_WORK))/grh/$$stage" --firrtl "$(abspath $(F45_FIRRTL))" \
+			--sources-manifest "$(abspath $(F45_GRH_CHECKPOINT_DIR))/sources.json" \
+			--generation-identity "$(abspath $(F45_GRH_CHECKPOINT_DIR))/model/generation-identity.json" \
+			--final-checkpoint "$(abspath $(F45_GRH_CHECKPOINT_DIR))/xiangshan_flat_grh.json" --threads "$(F45_GRH_THREADS)" \
+			> "$(abspath $(F45_WORK))/grh/$$stage.log" 2>&1; \
+	done
+
+f45_gsim_build:
+	@$(MAKE) --no-print-directory f34_gsim_build F34_WORK="$(F45_WORK)/gsim" F34_GSIM_BUILD="$(F45_GSIM_BUILD)"
+
+f45_capture_gsim: f45_gsim_build
+	@mkdir -p "$(abspath $(F45_WORK))/gsim/tmp"
+	@set -e; sha=$$(sha256sum "$(abspath $(F45_FIRRTL))" | cut -d' ' -f1); \
+	for stage in ingest final-dce; do \
+		case "$$stage" in ingest) native_stage=Init;; final-dce) native_stage=RemoveDeadNodes3;; esac; \
+		output="$(abspath $(F45_WORK))/gsim/$$stage"; \
+		mkdir -p "$$output/model"; \
+		TMPDIR="$(abspath $(F45_WORK))/gsim/tmp" "$(abspath $(F45_GSIM_BINARY))" --dir="$$output/model" \
+			--stop-after-stage="$$native_stage" --semantic-node-exchange="$$output" \
+			--semantic-node-exchange-mode=snapshot --semantic-node-exchange-stage="$$native_stage" \
+			--trace-input-sha256="$$sha" "$(abspath $(F45_FIRRTL))" \
+			> "$(abspath $(F45_WORK))/gsim/$$stage.log" 2>&1; \
+	done
+
+f45_compare_node_edges:
+	@mkdir -p "$(abspath $(F45_WORK))/comparison/tmp"
+	@set -o pipefail; TMPDIR="$(abspath $(F45_WORK))/comparison/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/compare_f45_node_edges.py \
+		--input-sha256 "$$(sha256sum "$(abspath $(F45_FIRRTL))" | cut -d' ' -f1)" \
+		--grh-ingest "$(abspath $(F45_COMPARE_GRH_INGEST))" --grh-dce "$(abspath $(F45_COMPARE_GRH_DCE))" \
+		--gsim-ingest "$(abspath $(F45_COMPARE_GSIM_INGEST))" --gsim-dce "$(abspath $(F45_COMPARE_GSIM_DCE))" \
+		--output "$(abspath $(F45_WORK))/comparison" 2>&1 | tee "$(abspath $(F45_WORK))/comparison/run.log"
+
+f45_test_node_edges:
+	@mkdir -p "$(abspath $(F45_WORK))/tests"
+	@set -o pipefail; TMPDIR="$(abspath $(F45_WORK))/tests" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) \
+		-m unittest discover -s scripts -p 'test_compare_f45_node_edges.py' -v 2>&1 | tee "$(abspath $(F45_WORK))/tests/run.log"
+
 f35_work:
 	@mkdir -p "$(F35_WORK)/tmp" "$(F35_WORK)/launch"
 f35_gsim_reference f35_grh_capture f35_capture_both f35_module_repro compare_f35_alignment trace_f35_samples test_f35_tools: | f35_work
@@ -2741,8 +2854,11 @@ reemit_grhsim: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 		$(if $(filter 0,$(GRHSIM_REEMIT_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
 		$(if $(filter 1,$(GRHSIM_REEMIT_EXECUTION_COUNTERS)),--execution-counters,) \
 		$(if $(filter 1,$(GRHSIM_REEMIT_OVERWRITE)),--overwrite,) \
+		$(if $(filter 1,$(GRHSIM_REEMIT_CHECKPOINT_ONLY)),--checkpoint-only,) \
 		$(if $(strip $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES)),--max-supernode-nodes $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES),) \
 		$(if $(filter 1,$(GRHSIM_REEMIT_ISOLATE_RISING_CALLS)),--isolate-rising-calls,) \
+		$(if $(filter 1,$(GRHSIM_REEMIT_GROUP_NEXT_STATE)),--group-next-state,$(if $(filter 0,$(GRHSIM_REEMIT_GROUP_NEXT_STATE)),--no-group-next-state,)) \
+		$(if $(filter 1,$(GRHSIM_REEMIT_CHANGE_DRIVEN_SYSTEM_TASKS)),--change-driven-system-tasks,$(if $(filter 0,$(GRHSIM_REEMIT_CHANGE_DRIVEN_SYSTEM_TASKS)),--no-change-driven-system-tasks,)) \
 		$(if $(strip $(GRHSIM_REEMIT_MERGE_WHEN_SIZE)),--merge-when-size $(GRHSIM_REEMIT_MERGE_WHEN_SIZE),) \
 		$(if $(strip $(GRHSIM_REEMIT_MERGE_TRACE)),--merge-trace "$(abspath $(GRHSIM_REEMIT_MERGE_TRACE))",)
 

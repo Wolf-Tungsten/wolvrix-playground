@@ -189,3 +189,45 @@ CPU 2 上串行交错配对，双方关闭 PGO。第 3 轮的墙钟均值为 37.
 独立计数构建中，两轮均执行 50,101 次单周期步进、774,748,778 次 Compute 分区、846,767,934 次有效写口操作和 192,999,650 次标量状态更新。复制辅助函数内部的周期采样权重中，标量占 5.16 G，数组占 0.18 G。全进程的 libc 比较函数另占约 0.24 G，数组判等也可能内联在 Compute 中，完整的数组判等开销尚未单独归因。 [第 3 轮计数](../../ptmp/firrtl-ingest/F43/r03-count/activity.json) · [第 5 轮计数](../../ptmp/firrtl-ingest/F43/r05-count/activity.json) · [复制归因](../../ptmp/firrtl-ingest/F43/r05-profile/copy-helper-cost.json) · [采样明细](../../ptmp/firrtl-ingest/F43/r05-profile/f42/samples.txt)
 
 ELF `.text` 从 79.20 MB 增至 89.12 MB。Compute 在发现状态变化时登记该状态的复制函数，Commit 按登记顺序间接调用，最后一次性复制 5,146 字节的活动位图。 [生成的 Commit](../../ptmp/firrtl-ingest/F43/r05-next-activity/model/grhsim_SimTop_tu288.cpp#L226143) · [Commit 反汇编](../../ptmp/firrtl-ingest/F43/r05-profile/commit-disassembly.txt)
+
+### 第 6 轮方案 · 写口分组与系统任务调度
+
+#### 写口保留在 `$NEXT` Compute Node
+
+单时钟分图前，`NodeBuilder` 在所有写口有同一个明确的 `$NEXT` 归属、且分组后仍可拓扑调度时，将同一状态的普通写口、复位写口和 `$NEXT` 中能归入该节点的局部计算放到一个 Compute Node，分区容量按一个成员计。共享 op 按 `NodeBuilder` 的执行归属规则选定节点。写口分组无法采用原有 `$NEXT` 边界时，用单独的 Compute Node 容纳该状态的全部写口。节点内依照数据依赖调度计算，并按 `writerOrder` 执行写口。 [FIRRTL 写口归属](../../wolvrix/lib/ingest/firrtl/lower.cpp#L620) · [分图构图](../../wolvrix/lib/transform/grhsim/activity-partition.cpp#L336)
+
+F44 在容量 21 的入口查到 62,798 个独立写节点同时有按状态名配对的 `$NEXT` 计算节点，其中 7,896 个在分图后仍至少有一个计算片段落在不同超节点。第 5 轮将 `timer` 的写入与局部计算拆成两个 Compute Node。第 6 轮组合组的入口 trace 中，普通写、同步复位写和两条局部计算均由 Compute Node 2540866 承载，归属 `timer$NEXT`。分区通过拓扑及结构校验。 [F44 入口对账](F44-single-clock-graph-structure-plan.md#grh-从-semanticnode-到分区入口的计数) · [分图后配对统计](../../ptmp/firrtl-ingest/F44/node-builder-audit/writer-next-supernodes.txt) · [组合组入口 trace 摘录](../../ptmp/firrtl-ingest/F43/r06-combined/logs/partition-counts.txt)
+
+以第 5 轮为控制，从同一份 F42 post-opt flat 检查点以容量 15 重分图。对照入口 Compute Node 数、最终 Compute 超节点数和跨区数据边，量化写口分组的影响。用 CoreMark 50k 对账提交和 UART，再按 F43 的无 PGO 配对口径测墙钟和主机周期。容量 15 下与 GSIM 的超节点差距能缩小多少，以对照结果为准。
+
+#### 系统任务随超节点活动执行
+
+GRH 单周期模式取消对 `$fatal`、`$printf` 等系统任务的剥离和逐拍强制激活。任务与组合逻辑一起参与普通分图，可以同属一个 Compute 超节点。初始化后，超节点由输入值变化置位，任务随该超节点执行，再按自身的使能和条件决定是否产生副作用。同组其他成员的输入变化也可以唤醒该超节点。持续使能且输入稳定时，`$printf` 的输出次数取决于超节点实际进入的次数。 [F44 系统任务对照](F44-single-clock-graph-structure-plan.md#系统任务的分图与激活)
+
+用 DCache BloomFilter 的 `$fatal` 核对任务和组合逻辑的超节点归属及活动位守卫。定向检查条件从通过变为失败时能触发断言，以及持续使能的 `$printf` 随组活动输出。以第 5 轮为控制测超节点执行次数和 CoreMark 50k 性能，先单独测量任务调度改动，再测量与写口分组的组合效果。
+
+#### 容量 15 实测
+
+三组 GRH 使用同一份 F42 post-opt flat 检查点和分区容量 15。第 5 轮作为对照，任务组只改系统任务调度，组合组同时开启写口分组。生成模型以 10 个编译作业构建，正式跑分在 CPU 2 上串行交错，双方关闭 PGO。 [复验 Makefile](../../ptmp/firrtl-ingest/F43/r06-bench/Makefile) · [配置和指纹](../../ptmp/firrtl-ingest/F43/r06-combined-paired/registration.json)
+
+| GRH 构建 | 入口 Compute Node | Compute 超节点 | 跨超节点数据边 | 每步进入 Compute 超节点次数 |
+| --- | ---: | ---: | ---: | ---: |
+| 第 5 轮对照 | 2,618,778 | 102,768 | 827,398 | 22,428.03 |
+| 第 6 轮，仅系统任务 | 2,610,945 | 97,309 | 826,742 | 14,111.53 |
+| 第 6 轮，系统任务和写口 | 2,540,867 | 89,913 | 778,858 | 13,527.67 |
+
+仅改任务调度，入口少 7,833 个 Compute Node。加入写口分组后，入口再少 70,078 个 Compute Node。组合组相对第 5 轮少 12,855 个 Compute 超节点（12.51%）和 48,540 条跨超节点数据边（5.87%）。 [第 5 轮活动统计](../../ptmp/firrtl-ingest/F43/r06-control/model/activation-stats.json) · [任务组计数](../../ptmp/firrtl-ingest/F43/r06-tasks/logs/partition-counts.txt) · [组合组计数](../../ptmp/firrtl-ingest/F43/r06-combined/logs/partition-counts.txt)
+
+独立计数构建均运行 50,101 步，含 100 次复位步进。仅改任务调度使每步超节点进入次数下降 37.08%，组合组较第 5 轮下降 39.68%。三组均记录到 192,999,650 次标量状态更新。 [第 5 轮运行计数](../../ptmp/firrtl-ingest/F43/r06-control-count/activity.json) · [任务组运行计数](../../ptmp/firrtl-ingest/F43/r06-tasks-count/activity.json) · [组合组运行计数](../../ptmp/firrtl-ingest/F43/r06-combined-count/activity.json)
+
+组合组的 330,332 个写口覆盖 146,301 个状态。145,675 个状态保留原有写侧 SemanticID，其中 93,201 个状态在承载写口的 Compute Node 中也有计算 op。在这 145,675 个状态中，145,656 个保留了全部独占 Compute 成员，计入共享成员后有 10,228 个保留了全部成员。另有 17 个状态的写口缺少共同的唯一 SemanticID，609 个状态的入口写节点使用了其他归属或无归属。同一状态的写口始终在同一个 Compute Node。 [写口归属和成员统计](../../ptmp/firrtl-ingest/F43/r06-bench/plumbing/combined-next-state-members.tsv)
+
+| 同批配对 | 候选／对照墙钟（秒） | 候选／对照主机周期（十亿） | 墙钟变化 |
+| --- | ---: | ---: | ---: |
+| 第 6 轮仅系统任务／第 5 轮 | 32.830／33.155 | 169.478／170.898 | −0.98% |
+| 第 6 轮组合／第 5 轮 | 32.550／33.695 | 168.087／173.830 | −3.40% |
+| 第 6 轮组合／GSIM | 32.550／20.715 | 167.600／105.508 | 1.571 倍 |
+
+第 6 轮与第 5 轮的配对各含两次候选和两次对照运行。组合组相对第 5 轮的主机周期下降 3.30%。任务组与组合组各用自己的同批第 5 轮均值，写口分组的独立耗时未单测。 [任务组配对](../../ptmp/firrtl-ingest/F43/r06-tasks-paired/summary.json) · [组合组配对](../../ptmp/firrtl-ingest/F43/r06-combined-paired/summary.json) · [GSIM 配对](../../ptmp/firrtl-ingest/F43/r06-combined-vs-gsim/summary.json)
+
+三组均与 GSIM 对齐 72,349 条提交及拍号、35 个 UART 字节及观测位置，并停在模拟器周期 50,001。GRH 的 `TrapEvent` 结束快照仍比 GSIM 少一条退休指令和一个 cycle，PC 分别为 `0x8000131c` 和 `0x8000131e`。定向生成模型验证了稳定输入时抑制任务、值变化后重新激活、`$printf` 输出和 `$fatal` 触发。整机生成代码中，BloomFilter 的 `$fatal` 随所在的 Compute 超节点活动位执行。 [第 5 轮对账](../../ptmp/firrtl-ingest/F43/r06-control/logs/coremark50k/comparison.json) · [任务组对账](../../ptmp/firrtl-ingest/F43/r06-tasks/logs/coremark50k/comparison.json) · [组合组对账](../../ptmp/firrtl-ingest/F43/r06-combined/logs/coremark50k/comparison.json) · [定向运行测试](../../ptmp/firrtl-ingest/F43/r06-bench/native/generated-task.log) · [生成的 BloomFilter 调用](../../ptmp/firrtl-ingest/F43/r06-combined/model/grhsim_SimTop_tu247.cpp#L17943)

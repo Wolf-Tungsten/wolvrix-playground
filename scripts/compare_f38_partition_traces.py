@@ -54,6 +54,7 @@ class Trace:
         self.config = None
         self.revision = None
         self.nodes = 0
+        self.reset_groups = set()
         self.parents = array("i")
         self.owners = array("i")
         self.sizes = array("i")
@@ -73,6 +74,10 @@ class Trace:
                 self.revision = fields(line)[1].decode()
             elif line.startswith(b"node\t"):
                 self.nodes += 1
+            elif line.startswith(b"special\t"):
+                _, node, kind = fields(line)
+                if kind in (b"sync-reset", b"async-reset"):
+                    self.reset_groups.add(int(node))
             elif line.startswith(b"semantic\t"):
                 _, node, _, name = fields(line, 3)
                 if name:
@@ -116,7 +121,14 @@ class Trace:
 
     def snapshot(self, stage_index, matched_count):
         stage = STAGES[stage_index]
-        partition = self.partition if stage == b"graphInitPartition" else None
+        partition = None
+        if stage == b"graphInitPartition":
+            order = None
+            if self.next_line.startswith(b"partition-order\t"):
+                _, groups = fields(self.advance(), 1)
+                order = list(ids(groups))
+            partition = PartitionWindows(self.path, int(self.config[2]), self.partition, order)
+            self.partition = None
         if stage_index:
             while self.next_line:
                 components = self.next_line.split(b"\t", 2)
@@ -132,7 +144,6 @@ class Trace:
                     self.advance()
         if partition is not None:
             partition.finish(self.root)
-            self.partition = None
 
         result = Snapshot(matched_count)
         prefix = b"super\t" + stage + b"\t"
@@ -183,7 +194,7 @@ class Trace:
             self.entry_edges = result.edges
         self.validate_edges(result, stage_index)
         if stage == b"mergeSublings":
-            self.partition = PartitionWindows(self.path, int(self.config[2]), result)
+            self.partition = result
         return result
 
     def validate_edges(self, snapshot, stage_index):
@@ -231,17 +242,29 @@ def unpack_edge(edge):
 
 
 class PartitionWindows:
-    def __init__(self, path, limit, snapshot):
+    def __init__(self, path, limit, snapshot, order):
         self.path = path
         self.limit = limit
         self.entries = snapshot.partition_entries
+        ordinals = snapshot.ordinals
+        if order is not None:
+            if len(order) != len(self.entries) or len(set(order)) != len(order) or any(
+                get(ordinals, group) == ABSENT for group in order
+            ):
+                raise ValueError(f"{path}: initial partition order must contain each coarse group once")
+            self.entries = [self.entries[ordinals[group]] for group in order]
+            ordinals = array("i", [ABSENT]) * len(ordinals)
+            for position, group in enumerate(order):
+                ordinals[group] = position
         self.incoming = defaultdict(list)
         self.outdegree = array("I", [0]) * len(self.entries)
         for edge in snapshot.edges:
-            a, b, kind = unpack_edge(edge)
+            source, target, kind = unpack_edge(edge)
+            if order is not None and get(ordinals, source) >= get(ordinals, target):
+                raise ValueError(f"{path}: initial partition order contradicts a dependency")
             if kind:
                 continue
-            a, b = snapshot.ordinals[a], snapshot.ordinals[b]
+            a, b = ordinals[source], ordinals[target]
             self.incoming[b].append(a)
             self.outdegree[a] += 1
         self.cost = [0] + [float("inf")] * len(self.entries)

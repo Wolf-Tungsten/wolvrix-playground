@@ -2,10 +2,12 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
 
 from census_f39_compute_membership import membership_changes, pairing_changes, summarize
 from compare_f38_partition_traces import STAGES, Trace, match_nodes
+from compare_f46_supernode_members import compare as compare_supernode_members
 
 
 HEADER = "graph\ttop\tinput\t1\t5\t7000\t30\nrevision\ttest\n"
@@ -64,6 +66,30 @@ class PartitionTraceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected initial partition cut"):
             self.replay(replay_fixture(change_cut=True))
 
+    def test_replay_initial_partition_order(self):
+        rows = [HEADER, nodes("a", "b", "c")]
+        for stage in STAGES[:-1]:
+            rows.append(snapshot(stage.decode(), 3, 2, "order"))
+        rows.extend((
+            "partition-order\t1,0,2\n",
+            "window\t0\t1\t1\t0\t0\t1\n",
+            "window\t1\t2\t1\t0\t0\t1\n",
+            "window\t2\t3\t1\t0\t0\t1\n",
+            "cut\t0\t1\t1\n",
+            "cut\t1\t2\t0\n",
+            "cut\t2\t3\t2\n",
+            "super\tgraphInitPartition\t0\t1\t0\t1\n",
+            "super\tgraphInitPartition\t1\t0\t0\t0\n",
+            "edge\tgraphInitPartition\t0\t2\torder\n",
+            "super\tgraphInitPartition\t2\t2\t0\t2\n",
+        ))
+        content = "".join(rows)
+        self.assertEqual(self.replay(content), [3] * len(STAGES))
+        with self.assertRaisesRegex(ValueError, "must contain each coarse group once"):
+            self.replay(content.replace("1,0,2", "1,0,0"))
+        with self.assertRaisesRegex(ValueError, "order contradicts a dependency"):
+            self.replay(content.replace("1,0,2", "1,2,0"))
+
     def test_match_duplicate_name_by_entry_dependency(self):
         left = self.trace("wolvrix", HEADER + nodes("root", "branch", "branch") + snapshot("entry", 3, 2))
         right = self.trace("gsim", HEADER + nodes("root", "branch") + snapshot("entry", 2, 1))
@@ -111,3 +137,44 @@ class PartitionTraceTest(unittest.TestCase):
             "cohort_pairs_no_longer_combined_in_wolvrix": 1,
             "cohort_pairs_newly_combined_in_wolvrix": 1,
         })
+
+    def test_complete_supernode_alignment_uses_full_sorted_member_lists(self):
+        digest = "a" * 64
+        header = HEADER.replace("\tinput\t", f"\t{digest}\t")
+
+        def partition_trace(names, groups, special=""):
+            return header + nodes(*names) + special + "".join(
+                f"super\t{stage.decode()}\t{ordinal}\t{members[0]}\t0\t{','.join(map(str, members))}\n"
+                for stage in STAGES for ordinal, members in enumerate(groups)
+            )
+
+        gsim = self.directory / "gsim.tsv"
+        gsim.write_text(partition_trace(
+            ("a", "b", "c", "x", "x", "d", "d", "e", "w"),
+            ((0, 1), (2,), (3,), (4,), (5, 6), (7,), (8,)),
+        ))
+        grh = self.directory / "grh.tsv"
+        grh.write_text(partition_trace(
+            ("b", "a", "c", "", "x", "reset", "d", "e", "w", "new"),
+            ((0, 1), (2, 3), (4,), (5,), (6,), (7, 9), (8,)),
+            "special\t5\tasync-reset\nspecial\t8\texternal-module\n",
+        ))
+        grh.with_name("wolvrix-input.json").write_text(json.dumps({
+            "input_sha256": digest, "top": "top", "max_supernode_nodes": 1, "merge_when_size": 5,
+        }))
+
+        report = compare_supernode_members(gsim, {"baseline": grh})["baseline"]
+        self.assertEqual(report["dedicated_reset_groups"], 1)
+        for stage in STAGES:
+            self.assertEqual(report["stages"][stage.decode()], {
+                "gsim_supernodes": 7,
+                "grh_supernodes": 6,
+                "aligned_supernodes": 3,
+                "grh_alignment": 3 / 6,
+                "gsim_alignment": 3 / 7,
+                "gsim_multimember_supernodes": 2,
+                "grh_multimember_supernodes": 3,
+                "aligned_multimember_supernodes": 1,
+                "grh_multimember_alignment": 1 / 3,
+                "gsim_multimember_alignment": 1 / 2,
+            })

@@ -212,14 +212,21 @@ class FlowOptions:
     merge_when_size: int = 5
     merge_trace: str | None = None
     isolate_rising_calls: bool | None = None
+    group_next_state: bool | None = None
+    change_driven_system_tasks: bool | None = None
 
-    def compute_options(self) -> dict:
+    def compute_options(self, *, single_clock: bool = False) -> dict:
         options = {
             "max_supernode_nodes": self.max_supernode_nodes,
             "merge_when_size": self.merge_when_size,
         }
         if self.merge_trace is not None:
             options["merge_trace"] = self.merge_trace
+        if single_clock:
+            for name in ("isolate_rising_calls", "group_next_state", "change_driven_system_tasks"):
+                value = getattr(self, name)
+                if value is not None:
+                    options[name] = value
         return options
 
 
@@ -290,10 +297,7 @@ def finish_simulation_graph(session, *, design: str, top: str,
             saved()
             if stage == stop_after:
                 return
-            compute_options = options.compute_options()
-            if options.isolate_rising_calls:
-                compute_options["isolate_rising_calls"] = True
-            run("event-free-activity-partition", **compute_options)
+            run("event-free-activity-partition", **options.compute_options(single_clock=True))
         elif stage == sequence[-1]:
             run("event-free-activity-partition")
         else:
