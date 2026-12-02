@@ -142,7 +142,14 @@
 | 轮次 | 类型 | 假设 | 周期变化 | 同批 GRH/GSIM | 结论 | 证据 |
 | --- | --- | --- | ---: | ---: | --- | --- |
 | R00a-1 | 整理 | 删除 F47 落败版本的 `model`、`emu`、`tmp` 和 `perf.data` | — | — | 完成。根分区可用空间 41 GB → 111 GB（释放 74.95 GB），前沿 `array-512` 和冻结检查点核对仍在 | [清理日志](../../ptmp/firrtl-ingest/F48/rounds/R00a/cleanup.log) |
-| R00a-2 | 整理 | 提交 F47 成果、前沿设为默认、删除四条落败发射路径 | — | — | **阻塞**。Codex 沙箱内两仓的 git 元数据只读，无法提交；等待用户决定 Codex 的 git 写权限 | — |
+| R00a-2 | 整理 | 提交 F47 成果、前沿设为单周期默认、删除四条落败发射路径 | — | — | 完成。删除约 740 行，发射器测试通过。不带任何调参开关重新发射，257 个生成源码与 512 字节前沿逐字节一致，263 个文件中仅 `generation-identity.json` 不同。提交：`wolvrix` 26e1451 与本次清理提交，主仓 5d6c7f9、3e15cf1 与本次清理提交。本轮因 Codex 沙箱三次阻塞（git 只读、看不到宿主进程、拒绝 `rm -rf`）及 Leader 一次启动失误（Codex 等待标准输入空转 27 分钟），总耗时约 1 小时 35 分，超出预算 | [模型对照](../../ptmp/firrtl-ingest/F48/rounds/R00a/model-comparison.json) · [发射器测试](../../ptmp/firrtl-ingest/F48/rounds/R00a/emitter-test.log) |
+
+### 执行方式的调整（2026-12-02）
+
+- Codex 以 `gpt-6.2-sol`、推理强度 `ultra` 运行。插件不接受 `ultra`，改由 `codex exec -m gpt-6.2-sol -c model_reasoning_effort=ultra --sandbox workspace-write` 直接启动，标准输入必须关闭。
+- Codex 沙箱内 git 元数据只读。按用户决定，提交和恢复这两类 git 命令由 Leader 执行，其余操作仍由 Codex 执行。
+- Codex 删除目录使用带路径校验的脚本，不用 `rm -rf`。
+- 2026-12-02 19:34–19:39 之间，`ptmp/firrtl-ingest` 下 F40–F46 的早期归档被大幅清理（根分区由 1.6 TB 降到 248 GB 已用）。当天的 Codex 会话记录中没有涉及 F41、F44 的命令，清理不是 F48 任务所为。第 7 节列出的必须保留项均在。
 
 ## 12. 审定结论（2026-12-02）
 
