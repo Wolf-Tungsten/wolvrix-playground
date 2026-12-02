@@ -77,7 +77,8 @@ def main() -> int:
             if getattr(args, field.name) is not None:
                 setattr(options, field.name, getattr(args, field.name))
         stage = simulation_stage(metadata)
-        final_stage = SINGLE_CLOCK_STAGES[-1] if metadata.get("grhsim.model") == "single-clock" else STAGES[-1]
+        single_clock = metadata.get("grhsim.model") == "single-clock"
+        final_stage = SINGLE_CLOCK_STAGES[-1] if single_clock else STAGES[-1]
         if stage in ("activity-partitioned", "compute-partitioned", final_stage):
             if any(getattr(args, field.name) is not None for field in dataclasses.fields(options)):
                 parser.error("Activity options require a checkpoint taken before activity-partition")
@@ -103,7 +104,7 @@ def main() -> int:
             store_checkpoint(session, flow / "xiangshan_grhsim.json", design="design.main", top=top)
         if not args.checkpoint_only and args.stop_after in (None, final_stage):
             progress("emit model")
-            switches = cpp_emit_switches(args, when_size=options.merge_when_size)
+            switches = cpp_emit_switches(args, when_size=options.merge_when_size, single_clock=single_clock)
             if args.no_inspection_artifacts:
                 switches["inspection_artifacts"] = False
             emit_cpp(session, design="design.main", top=top, output=flow / "model", overwrite=args.overwrite,

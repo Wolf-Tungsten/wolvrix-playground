@@ -404,7 +404,7 @@ def main() -> int:
         if args.store_grh_checkpoints:
             store_checkpoint(session, final_path, design="design.main", top=args.top)
         if args.emit_cpp_dir:
-            switches = cpp_emit_switches(args, when_size=options.merge_when_size)
+            switches = cpp_emit_switches(args, when_size=options.merge_when_size, single_clock=single_clock)
             if args.no_inspection_artifacts:
                 switches["inspection_artifacts"] = False
             timed("emit-grhsim-cpp", lambda: emit_cpp(

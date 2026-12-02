@@ -87,9 +87,10 @@ def add_cpp_emit_switches(parser: argparse.ArgumentParser) -> None:
                         help="maximum lines for inlining short Compute SuperNodes")
 
 
-def cpp_emit_switches(args: argparse.Namespace, *, when_size: int) -> dict:
-    options = {**{name: getattr(args, name) for name in _CPP_EMIT_SWITCHES if getattr(args, name) is not None},
-               "private_mux_threshold": when_size}
+def cpp_emit_switches(args: argparse.Namespace, *, when_size: int, single_clock: bool = False) -> dict:
+    options = {name: getattr(args, name) for name in _CPP_EMIT_SWITCHES if getattr(args, name) is not None}
+    if not single_clock:
+        options["private_mux_threshold"] = when_size
     options.update({name: getattr(args, name) for name in _EXPERIMENTAL_CPP_EMIT_SWITCHES
                     if getattr(args, name) is not None})
     if args.split_sibling_marking:
