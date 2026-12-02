@@ -155,6 +155,7 @@ F46 从单时钟分图差集逐轮选取一个 Node，回溯各 pass 至 ingest�
 | [F44-single-clock-graph-structure-plan.md](F44-single-clock-graph-structure-plan.md) | 单时钟模型分图前后的双端图结构对照计划：观察点、指标、工具缺口和差异清单格式 |
 | [F45-semantic-node-cycles.md](F45-semantic-node-cycles.md) | 单周期 GRH 与 GSIM 从 ingest 开始的 SemanticNode 依赖边对齐及环样本 |
 | [F46-single-clock-partition-alignment-plan.md](F46-single-clock-partition-alignment-plan.md) | 单时钟分图差异的逐节点回溯、修复和整机复验计划 |
+| [F47-perf-counter-analysis.md](F47-perf-counter-analysis.md) | F46 R13 GRH 与 GSIM 的 CoreMark 50k 硬件计数器对照 |
 | [pass-optimization-20261101.md](pass-optimization-20261101.md) | 保留完整优化的 flatten/simplify 实现加速、严格 A/B 与 20 分钟整机复测 |
 | [F10-components.md](F10-components.md) | 真实代表模块的双路线比较、激励、记分板及当前证据 |
 | [F10-replacer.md](F10-replacer.md) | AheadBtbReplacer 独立 PLRU 记分板、四路线执行与 reference 断言缩减 |
@@ -235,6 +236,7 @@ F46 从单时钟分图差集逐轮选取一个 Node，回溯各 pass 至 ingest�
 | [F44](F44-single-clock-graph-structure-plan.md) | 单时钟模型分图前后的双端图结构对照 | P0 全路径同名命中 99.3897%。容量 21 的入口较 P0 净增 59,340 个 Compute Node，状态写节点是最大增量来源。F43 第 6 轮容量 15 的 Compute 超节点从 102,768 降至 89,913。双端 P1 配对待完成。 |
 | [F45](F45-semantic-node-cycles.md) | 从 ingest 开始对齐 SemanticNode 依赖边，末次 DCE 验收目标 99% | Ingest 基线为 96.30518%，有 471,418 条 GRH 单侧边。第 3 轮末次 DCE 复测为 92.18607%。 |
 | [F46](F46-single-clock-partition-alignment-plan.md) | 同容量下缩小最终超节点总数和跨超节点数据边总数与 GSIM 的差距 | 第 13 轮作为默认配置，修复了代表 ROB 槽位的条件分组并以 CoreMark 50k 配对测得比第 12 轮快 3.02%。第 12 轮保留为较接近 GSIM 分图总量的对照。 |
+| [F47](F47-perf-counter-analysis.md) | 从硬件计数器定位双端仿真速度差距 | 首轮对照完成。CoreMark 50k 的 GRH/GSIM 用户态周期比为 1.68×，退休指令比与 CPI 比均约为 1.30×。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按

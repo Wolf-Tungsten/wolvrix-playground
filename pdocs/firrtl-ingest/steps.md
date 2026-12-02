@@ -1286,3 +1286,11 @@ PatternDetect、CommonExpr 和第四次 DCE。香山全图报告五界双端 Nod
 唯一同名候选率和第四次 DCE 单独删除量。功能期执行逐 pass 两倍守卫，正式性能
 分别核对四个 pass 和连续窗口。
 [F34 计划](F34-post-third-dce-alignment-plan.md)
+
+## F47 硬件计数器对照
+
+2026-12-02 完成首轮分析。以主仓 `5ca1587` 下的 F46 R13 GRH 归档和
+F43 GSIM 归档为起点，通过 `make --no-print-directory -f ptmp/firrtl-ingest/F47/Makefile perf`
+复验完整提交轨迹与 UART，再对基础计数、前端及 I-cache 分别做两次配对采样。
+三批用户态周期比均约为 1.68×，归一化指标及热点评估见报告。
+[F47 报告](F47-perf-counter-analysis.md) · [采样证据](../../ptmp/firrtl-ingest/F47/results/runs/summary.json)
