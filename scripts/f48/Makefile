@@ -17,7 +17,7 @@ F48_F47 := "$(MAKE_COMMAND)" --no-print-directory -f "$(SCRIPTS)/Makefile" \
     "RTL_BUILD=$(RTL_BUILD)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"
 
 RUNS ?= 5
-.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events isomorphism line-table-build mispredict-constructs
+.PHONY: check baseline attribute dispatch gap round extend promote discard gc layout-after noise measure-pmu class-events isomorphism line-table-build mispredict-constructs static-counts construct-attribution finalize-r17
 
 ISOMORPHISM_JOBS ?= 12
 
@@ -30,7 +30,9 @@ check:
 	    "$(F48_SCRIPTS)/gate.py" "$(F48_SCRIPTS)/attribution.py" \
 	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py" "$(F48_SCRIPTS)/noise.py" \
 	    "$(F48_SCRIPTS)/measure_pmu.py" "$(F48_SCRIPTS)/branch_record.py" \
-	    "$(F48_SCRIPTS)/branch_classify.py" "$(F48_SCRIPTS)/mispredict_constructs.py"
+	    "$(F48_SCRIPTS)/branch_classify.py" "$(F48_SCRIPTS)/mispredict_constructs.py" \
+	    "$(F48_SCRIPTS)/static_counts.py" "$(F48_SCRIPTS)/construct_attribution.py" \
+	    "$(F48_SCRIPTS)/finalize_r17.py"
 	@$(F48_GATE) check
 
 F48_LINE_TABLE_FLAGS ?= -gline-tables-only
@@ -49,6 +51,19 @@ line-table-build:
 
 mispredict-constructs:
 	@$(F48_BRANCH_ATTRIBUTION) "$(ROUND)" measure --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)"
+
+static-counts:
+	@PYTHONDONTWRITEBYTECODE=1 $(F48_PYTHON) "$(F48_SCRIPTS)/static_counts.py" \
+	    --model "$(F48_WORK)/frontier/model" \
+	    --executions "$(ROOT)/ptmp/firrtl-ingest/F47/tuning/tiered-work/array-512-activity/activity/supernode.tsv" \
+	    --output "$(F48_ROUND)/static-counts.json"
+
+construct-attribution:
+	@PYTHONDONTWRITEBYTECODE=1 $(F48_PYTHON) "$(F48_SCRIPTS)/construct_attribution.py" "$(ROUND)" \
+	    --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)" $(if $(filter 1,$(RECLASSIFY)),--reclassify)
+
+finalize-r17:
+	@PYTHONDONTWRITEBYTECODE=1 $(F48_PYTHON) "$(F48_SCRIPTS)/finalize_r17.py"
 
 baseline:
 	@$(F48_GATE) baseline "$(ROUND)" $(F48_SAMPLING) --runs "$(RUNS)"

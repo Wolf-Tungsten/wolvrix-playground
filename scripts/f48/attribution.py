@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -128,6 +129,18 @@ def collect(args, output, paths, baseline, frontier_runs, steps):
                 for ordinal in range(1, frontier_runs + 1):
                     quiet()
                     run = inside(raw / "cache" / f"{ordinal}-frontier")
+                    result_path = run / "result.json"
+                    if result_path.is_file():
+                        result = json.loads(result_path.read_text())
+                        if (result.get("design") != "grh" or result.get("group") != "cache"
+                                or result.get("endpoint") != [73583, 49997, 50001, "0x8000131c"]
+                                or result.get("launch") != launch_metadata()
+                                or set(result.get("counts", {})) != set(CACHE_EVENTS)
+                                or set(result.get("running_percent", {}).values()) != {100.0}
+                                or not (run / "perf.csv").is_file()):
+                            raise ValueError(f"Invalid completed cache-stat record: {result_path}")
+                        cache_runs.append({"raw_csv": str((run / "perf.csv").relative_to(output)), **result})
+                        continue
                     try:
                         result = run_one(run_args, ordinal, "grh", "cache", "frontier", events=CACHE_EVENTS)
                     except (OSError, ValueError, subprocess.CalledProcessError):
