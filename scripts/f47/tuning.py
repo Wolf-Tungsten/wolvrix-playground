@@ -22,37 +22,43 @@ def binary(build):
     return build / "emu/grhsim-compile/emu"
 
 
-def partition(reference, candidate, checkpoint):
+def partition(reference, candidate, checkpoint, source_reference=None):
+    registering = checkpoint.parent == candidate
+    if reference == candidate and (not registering or source_reference in (None, candidate)):
+        raise ValueError(f"{candidate}: registering a partition requires a separate source reference")
+
     control = reference / "model"
     trial = candidate / "model"
     keys = ("ordinal", "partition", "operation_symbols")
-    control_manifest = read(control / "manifest.json")
     trial_manifest = read(trial / "manifest.json")
-    reference_groups = [tuple(row[key] for key in keys) for row in control_manifest["compute_functions"]]
     trial_groups = [tuple(row[key] for key in keys) for row in trial_manifest["compute_functions"]]
-    if reference_groups != trial_groups:
-        raise ValueError(f"{candidate}: ordered Compute members differ from R13")
     stat_keys = ("compute_supernodes", "compute_data_dag_edges", "compute_dependency_dag_edges")
-    control_stats = read(control / "activation-stats.json")
     trial_stats = read(trial / "activation-stats.json")
     stats = {key: trial_stats[key] for key in stat_keys}
-    if stats != {key: control_stats[key] for key in stat_keys}:
-        raise ValueError(f"{candidate}: Compute graph statistics differ from R13")
+    if reference != candidate:
+        control_manifest = read(control / "manifest.json")
+        reference_groups = [tuple(row[key] for key in keys) for row in control_manifest["compute_functions"]]
+        if reference_groups != trial_groups:
+            raise ValueError(f"{candidate}: ordered Compute members differ from {reference}")
+        control_stats = read(control / "activation-stats.json")
+        if stats != {key: control_stats[key] for key in stat_keys}:
+            raise ValueError(f"{candidate}: Compute graph statistics differ from {reference}")
     identity = trial / "generation-identity.json"
-    if checkpoint.parent == candidate:
+    if registering:
         checkpoint_sha = digest(checkpoint)
         frozen_identity = read(identity)
-        reference_identity = read(control / "generation-identity.json")
+        source_reference = source_reference or reference
+        reference_identity = read(source_reference / "model/generation-identity.json")
         for key, original in reference_identity["inputs"].items():
             if key != "sources_manifest" and frozen_identity["inputs"][key]["sha256"] != original["sha256"]:
-                raise ValueError(f"{candidate}: source {key} differs from R13")
-        if reference_identity["emit"] != frozen_identity["emit"]:
-            raise ValueError(f"{candidate}: checkpoint generation used different R13 emitter settings")
+                raise ValueError(f"{candidate}: source {key} differs from {source_reference}")
+        if reference != candidate and reference_identity["emit"] != frozen_identity["emit"]:
+            raise ValueError(f"{candidate}: checkpoint generation used different emitter settings from {reference}")
     else:
         checkpoint_sha = read(identity)["inputs"]["checkpoint"]["sha256"]
         frozen = read(checkpoint.parent / "partition.json")
         if checkpoint_sha != frozen["checkpoint_sha256"]:
-            raise ValueError(f"{candidate}: checkpoint differs from the frozen R13 partition")
+            raise ValueError(f"{candidate}: checkpoint differs from the frozen partition at {checkpoint.parent}")
     save(candidate / "partition.json", {
         **stats,
         "same_ordered_compute_members": True,
@@ -61,7 +67,10 @@ def partition(reference, candidate, checkpoint):
         "generation_identity_sha256": digest(identity),
         "checkpoint_sha256": checkpoint_sha,
     })
-    print(f"Verified {len(trial_groups):,} ordered Compute memberships against R13")
+    if reference == candidate:
+        print(f"Registered {len(trial_groups):,} ordered Compute memberships in {candidate}")
+    else:
+        print(f"Verified {len(trial_groups):,} ordered Compute memberships against {reference}")
 
 
 def verify_correctness(evidence):
@@ -247,6 +256,7 @@ def main():
     partition_parser.add_argument("reference", type=Path)
     partition_parser.add_argument("candidate", type=Path)
     partition_parser.add_argument("checkpoint", type=Path)
+    partition_parser.add_argument("--source-reference", type=Path)
     perf_parser = commands.add_parser("perf")
     for name in ("root", "rtl", "baseline", "previous", "candidate", "baseline-correctness"):
         perf_parser.add_argument("--" + name, type=Path, required=True)
@@ -264,7 +274,8 @@ def main():
     gsim_parser.add_argument("--cpu", type=int, required=True)
     args = parser.parse_args()
     if args.action == "partition":
-        partition(args.reference.resolve(), args.candidate.resolve(), args.checkpoint.resolve())
+        source_reference = args.source_reference.resolve() if args.source_reference else None
+        partition(args.reference.resolve(), args.candidate.resolve(), args.checkpoint.resolve(), source_reference)
     elif args.action == "summarize-profile":
         summary = args.paired / "summary.json"
         result = read(summary)

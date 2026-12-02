@@ -12,6 +12,7 @@ F48_SAMPLING := --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)" \
 # Reuse the configured F47 compiler build and put this round's installation in candidate scratch.
 F48_F47 := "$(MAKE_COMMAND)" --no-print-directory -f "$(SCRIPTS)/Makefile" \
     "PYTHON=$(PYTHON)" "CANDIDATE=$(F48_WORK)/candidate" "FROZEN=$(FROZEN)" \
+    "PARTITION_REFERENCE=$(PARTITION_REFERENCE)" \
     "TUNING=$(F48_WORK)/candidate/tmp/compiler" "COMPILER_BUILD=$(COMPILER_BUILD)" \
     "BUILD_CPUS=$(BUILD_CPUS)" "JOBS=$(JOBS)" "CPU=$(CPU)" \
     "RTL_BUILD=$(RTL_BUILD)" "TUNING_PERF=0" "TUNING_SN_TIMING=0"

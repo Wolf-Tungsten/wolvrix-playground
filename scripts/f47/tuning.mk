@@ -1,7 +1,10 @@
 TUNING := $(WORK)/tuning
 R13 := $(GRH_BUILD)
-FROZEN := $(TUNING)/frozen
-CHECKPOINT := $(FROZEN)/xiangshan_grhsim.json
+FROZEN ?= $(TUNING)/frozen
+CHECKPOINT = $(FROZEN)/xiangshan_grhsim.json
+PARTITION_REFERENCE ?= $(R13)
+FREEZE_COMPILER_PACKAGE ?= $(R13)/compiler-package
+FREEZE_MAX_SUPERNODE_NODES ?= 15
 CANDIDATE ?= $(TUNING)/stage1
 PREVIOUS ?= $(R13)
 COMPILER_PACKAGE ?= $(TUNING)/compiler-package
@@ -28,18 +31,19 @@ freeze-partition:
 	@test ! -e "$(CHECKPOINT)" || { echo "Frozen checkpoint already exists"; exit 1; }
 	@mkdir -p "$(FROZEN)/tmp" "$(FROZEN)/logs"
 	@cp "$(R13)/frozen-sources.json" "$(FROZEN)/frozen-sources.json"
-	+@env TMPDIR="$(FROZEN)/tmp" PYTHONPATH="$(R13)/compiler-package" \
+	+@env TMPDIR="$(FROZEN)/tmp" PYTHONPATH="$(FREEZE_COMPILER_PACKAGE)" \
 	    /usr/bin/time -v -o "$(FROZEN)/generation-resources.log" \
 	    $(MAKE) --no-print-directory -C "$(ROOT)" xs_firrtl_grhsim PYTHON="$(PYTHON)" SKIP_PY_INSTALL=1 \
 	    XS_FIRRTL_BUILD="$(FROZEN)" XS_LOG_DIR="$(FROZEN)/logs" \
 	    XS_FIRRTL_SOURCES_MANIFEST="$(FROZEN)/frozen-sources.json" XS_FIRRTL_SIMULATION_MODEL=single-clock \
 	    XS_FIRRTL_FLATTEN_THREADS="$(THREADS)" XS_FIRRTL_GENERATION_TIMEOUT=45m \
-	    XS_GRHSIM_MAX_SUPERNODE_NODES=15 XS_GRHSIM_MERGE_WHEN_SIZE=5 XS_GRHSIM_ROUNDTRIP_VERIFY=0 \
+	    XS_GRHSIM_MAX_SUPERNODE_NODES="$(FREEZE_MAX_SUPERNODE_NODES)" XS_GRHSIM_MERGE_WHEN_SIZE=5 XS_GRHSIM_ROUNDTRIP_VERIFY=0 \
 	    XS_GRHSIM_INSPECTION_ARTIFACTS=0 GRHSIM_CPP_DISABLE=inline-supernodes > "$(FROZEN)/generate.log" 2>&1
 	+@$(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" tuning-check-partition
 
 tuning-check-partition:
-	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/tuning.py" partition "$(R13)" "$(FROZEN)" "$(CHECKPOINT)"
+	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/tuning.py" partition "$(PARTITION_REFERENCE)" "$(FROZEN)" "$(CHECKPOINT)" \
+	    --source-reference "$(R13)"
 
 tuning-compiler:
 	@mkdir -p "$(TUNING)" "$(COMPILER_PACKAGE)"
@@ -60,7 +64,7 @@ tuning-emit:
 	    GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES="$(TUNING_SMALL_NEXT_ARRAY_BYTES)" \
 	    GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES="$(TUNING_COMPUTE_INLINE_MAX_LINES)" \
 	    > "$(CANDIDATE)/generate.log" 2>&1
-	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/tuning.py" partition "$(R13)" "$(CANDIDATE)" "$(CHECKPOINT)"
+	@PYTHONPATH="$(ROOT)/scripts" "$(PYTHON)" "$(SCRIPTS)/tuning.py" partition "$(PARTITION_REFERENCE)" "$(CANDIDATE)" "$(CHECKPOINT)"
 
 tuning-compile:
 	@test -s "$(CANDIDATE)/partition.json"
