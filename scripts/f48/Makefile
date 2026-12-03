@@ -1,5 +1,5 @@
 F48_SCRIPTS := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-FROZEN ?= $(F48_WORK)/frozen-cap32
+FROZEN ?= $(F48_WORK)/frozen-cap64
 PARTITION_REFERENCE ?= $(FROZEN)
 include $(F48_SCRIPTS)/../f47/Makefile
 

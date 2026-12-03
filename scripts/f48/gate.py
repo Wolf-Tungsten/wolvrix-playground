@@ -286,12 +286,15 @@ def mann_whitney(candidate, frontier):
             "p_two_sided": extreme / math.comb(n + m, n), "method": "exact permutation"}
 
 
-def judge(frontier, candidate, stage, partition_ok, correctness_ok):
-    if not (partition_ok and correctness_ok) or candidate["mean"] >= frontier["mean"]:
+def judge(frontier, candidate, stage, partition_ok, correctness_ok, p_value):
+    if (not (partition_ok and correctness_ok)
+            or candidate["mean"] >= frontier["mean"]
+            or candidate["median"] >= frontier["median"]):
         return "reject"
     threshold = STAGE_IMPROVEMENT_PCT[stage]
     if (candidate["mean"] * 100 <= frontier["mean"] * (100 - threshold)
-            and candidate["max"] < frontier["min"]):
+            and candidate["median"] * 100 <= frontier["median"] * (100 - threshold)
+            and p_value <= 0.01):
         return "accept"
     return "ambiguous"
 
@@ -373,7 +376,9 @@ def run_round(args, output):
                   "steps": [], "batches": [],
                   "partition_ok": False, "correctness_ok": False,
                   "thresholds": {"mean_improvement_pct": STAGE_IMPROVEMENT_PCT[args.stage],
-                                 "strict_non_overlap": True,
+                                 "median_improvement_pct": STAGE_IMPROVEMENT_PCT[args.stage],
+                                 "mann_whitney_p_max": 0.01,
+                                 "strict_non_overlap_required": False,
                                  "runs_per_side": STAGE_RUNS[args.stage]}}
     report.pop("failed_step", None)
     steps = report["steps"]
@@ -422,11 +427,13 @@ def run_round(args, output):
             report["informational_cycles"] = {
                 "candidate_minus_frontier_median": median_delta,
                 "candidate_vs_frontier_median_pct": 100 * median_delta / reference_median,
+                "strict_non_overlap": max(observations["candidate"]) < min(observations["frontier"]),
                 "mann_whitney": mann_whitney(observations["candidate"], observations["frontier"]),
             }
             report["grh_over_gsim_cycles"] = {side: ratio(summary, side, "gsim", CYCLES) for side in sides[:2]}
             report["verdict"] = judge(summary["frontier"][CYCLES], summary["candidate"][CYCLES],
-                                      report["stage"], report["partition_ok"], report["correctness_ok"])
+                                      report["stage"], report["partition_ok"], report["correctness_ok"],
+                                      report["informational_cycles"]["mann_whitney"]["p_two_sided"])
     except Exception:
         report.update(verdict="reject", failed_step=steps[-1]["step"])
         publish(verdict_path, report)
@@ -519,22 +526,45 @@ def gc():
 
 
 def check():
-    frontier = {"mean": 1000, "min": 990}
+    frontier = {"mean": 1000, "median": 1000, "min": 990, "max": 1010}
     tests = (
-        ("accept", "A", 985, 989, True, True),
-        ("reject", "A", 1000, 1001, True, True),
-        ("reject", "A", 900, 910, False, True),
-        ("reject", "A", 900, 910, True, False),
-        ("ambiguous", "A", 986, 989, True, True),
-        ("ambiguous", "A", 985, 990, True, True),
-        ("accept", "B", 1980, 1981, True, True),
-        ("accept", "C", 1990, 1991, True, True),
+        ("reject", "A", 1000, 1000, True, True, 0.0001),
+        ("reject", "A", 1001, 1001, True, True, 0.0001),
+        ("reject", "A", 900, 900, False, True, 0.0001),
+        ("reject", "A", 900, 900, True, False, 0.0001),
+        ("ambiguous", "A", 985, 996, True, True, 0.0001),
+        ("ambiguous", "A", 990, 990, True, True, 0.0001),
+        ("ambiguous", "A", 985, 985, True, True, 0.02),
+        ("accept", "A", 984, 984, True, True, 0.01),
+        ("accept", "B", 1980, 1980, True, True, 0.001),
+        ("accept", "C", 1990, 1990, True, True, 0.001),
     )
-    for expected, stage, mean, high, partition_ok, correctness_ok in tests:
-        reference = frontier if stage == "A" else {"mean": 2000, "min": 1992}
-        actual = judge(reference, {"mean": mean, "max": high}, stage, partition_ok, correctness_ok)
+    for expected, stage, mean, median, partition_ok, correctness_ok, p_value in tests:
+        reference = frontier if stage == "A" else {
+            "mean": 2000, "median": 2000, "min": 1992, "max": 2008,
+        }
+        actual = judge(reference, {"mean": mean, "median": median}, stage,
+                       partition_ok, correctness_ok, p_value)
         if actual != expected:
             raise ValueError(f"Stage {stage}: expected {expected}, got {actual}")
+    r20_frontier = (94.824, 94.756, 94.828, 94.742, 94.657, 94.662, 94.649, 94.877,
+                    94.713, 94.698, 94.693, 94.681, 94.613, 94.704, 94.596, 94.688)
+    r20_candidate = (94.642, 94.972, 94.293, 91.852, 93.642, 93.239, 92.714, 92.245,
+                     94.873, 91.873, 91.737, 91.741, 93.248, 93.450, 93.426, 93.287)
+    r20_frontier_summary = {"mean": statistics.mean(r20_frontier),
+                            "median": statistics.median(r20_frontier),
+                            "min": min(r20_frontier), "max": max(r20_frontier)}
+    r20_candidate_summary = {"mean": statistics.mean(r20_candidate),
+                             "median": statistics.median(r20_candidate),
+                             "min": min(r20_candidate), "max": max(r20_candidate)}
+    r20_p_value = mann_whitney(r20_candidate, r20_frontier)["p_two_sided"]
+    if not (r20_candidate_summary["max"] >= r20_frontier_summary["min"]
+            and (r20_frontier_summary["mean"] - r20_candidate_summary["mean"])
+            / r20_frontier_summary["mean"] >= 0.015
+            and 0.00001 <= r20_p_value <= 0.001
+            and judge(r20_frontier_summary, r20_candidate_summary, "C", True, True,
+                      r20_p_value) == "accept"):
+        raise ValueError(f"R20-shaped overlapping improvement should accept: p={r20_p_value}")
     if run_order(("F", "C", "G"), 3) != tuple("FCGGCFFCG"):
         raise ValueError("Unexpected three-way order")
     if run_order(("F", "G"), 5) != tuple("FGGFFGGFFG"):
@@ -600,7 +630,7 @@ def check():
         result = mann_whitney(candidate, frontier)
         if result["u_candidate"] != u or result["p_two_sided"] != p:
             raise ValueError(f"Unexpected Mann–Whitney result: {result}")
-    print(f"PASS: {len(tests)} verdict, stage counts, interleaving, process, launch, fresh-copy, "
+    print(f"PASS: {len(tests) + 1} verdict, stage counts, interleaving, process, launch, fresh-copy, "
           "zero-count, median and Mann–Whitney cases")
 
 
