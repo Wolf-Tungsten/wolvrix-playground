@@ -17,6 +17,7 @@ ROUNDS = ROOT / "ptmp/firrtl-ingest/F51/rounds"
 F50 = ROOT / "ptmp/firrtl-ingest/F50/complete"
 STAGE_SCRIPT = Path(__file__).with_name("gen_measure.py")
 SAMPLE_INTERVAL_S = 2
+GEN_LOWER_THREADS = 4
 
 
 def append_json(stream, row):
@@ -153,6 +154,19 @@ def collect_rss(process, output):
                 continue
 
 
+def generation_sources(args, output):
+    frozen = F50 / "sources.json"
+    if args.round == "G00" and args.variant == "baseline":
+        return frozen
+
+    request = json.loads(frozen.read_text(encoding="utf-8"))
+    request["input_root"] = str((frozen.parent / request.get("input_root", ".")).resolve())
+    request["firrtl_options"]["lower_threads"] = GEN_LOWER_THREADS
+    manifest = output / "input-sources.json"
+    manifest.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest
+
+
 def make_command(args, output):
     variables = {
         # An editable install in the venv can redirect wolvrix ahead of PYTHONPATH.
@@ -163,7 +177,7 @@ def make_command(args, output):
         "XS_LOG_DIR": output,
         "RUN_ID": "gen",
         "XS_FIRRTL_STAGE_LOG": output / "stages.jsonl",
-        "XS_FIRRTL_SOURCES_MANIFEST": F50 / "sources.json",
+        "XS_FIRRTL_SOURCES_MANIFEST": generation_sources(args, output),
         "XS_FIRRTL_SIMULATION_MODEL": "event",
         "XS_FIRRTL_FLATTEN_THREADS": 16,
         "XS_FIRRTL_GENERATION_TIMEOUT": "40m",
