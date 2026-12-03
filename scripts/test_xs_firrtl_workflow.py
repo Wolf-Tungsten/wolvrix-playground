@@ -463,7 +463,7 @@ circuit SimTop :
                           if row["scope"] == "pipeline" and row["event"] == "done"],
                          ["ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline()],
                           "grh-to-grhsim", "split-event-output",
-                          "activity-partition", "split-compute-commit",
+                          "activity-partition", "split-compute-nba",
                           "emit-grhsim-cpp"])
         # eq(invalid, 0) must evaluate as eq(0, 0) before constant-analysis.
         # A manifest ignored until TwoState projection would produce zero.
@@ -965,13 +965,13 @@ circuit SimTop :
         production = [row for row in rows if row["scope"] == "pipeline"]
         expected = ["ingest-firrtl", *[name for name, _ in firrtl_canonical_pipeline()],
                     "grh-to-grhsim", "split-event-output", "activity-partition",
-                    "split-compute-commit", "emit-grhsim-cpp"]
+                    "split-compute-nba", "emit-grhsim-cpp"]
         self.assertEqual([(row["stage"], row["event"]) for row in production],
                          [(stage, event) for stage in expected for event in ("start", "done")])
         verification = [row for row in rows if row["scope"] == "verification"]
         self.assertEqual([(row["stage"], row["event"]) for row in verification], [
-            ("verify-roundtrip", "start"), ("split-compute-commit", "start"),
-            ("split-compute-commit", "done"), ("verify-roundtrip", "done"),
+            ("verify-roundtrip", "start"), ("split-compute-nba", "start"),
+            ("split-compute-nba", "done"), ("verify-roundtrip", "done"),
         ] if checkpoints else [])
         if checkpoints:
             # Resume without the source manifest: checkpoint evidence, not the
@@ -991,7 +991,7 @@ circuit SimTop :
             self.assertEqual([row["stage"] for row in resume_rows
                               if row["scope"] == "pipeline" and row["event"] == "done"], [
                 "load flat GRH", "grh-to-grhsim", "split-event-output",
-                "activity-partition", "split-compute-commit", "emit-grhsim-cpp",
+                "activity-partition", "split-compute-nba", "emit-grhsim-cpp",
             ])
             self.assertTrue(resumed.is_file())
             self.assertTrue((self.work / "resumed-model/grhsim.txt").is_file())

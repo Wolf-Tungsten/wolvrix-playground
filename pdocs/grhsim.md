@@ -1,39 +1,31 @@
 # GRHSIM 实现与性能记录
 
-## 五阶段调度与 F40 影子分区
+## F50 event 模式调度
 
-仿真转换直接处理完成普通优化和层次展开的 Wolvrix IR。从 FIRRTL 输入运行时，
-第四次 DCE 后依次运行 `grh-to-grhsim`、`split-event-output`、
-`activity-partition` 和 `split-compute-commit`。分图时同一状态的全部写口
-占一个节点，剥离写口后保留原 SuperNode 顺序和依赖边。
-C++ emitter 读取图上的阶段归属与 Compute 拓扑顺序，以及当前 session 的
-`CommitSchedule`。加载已分区 JSON 后，运行 `split-compute-commit` 重建该
-session 的提交调度。
+FIRRTL 完成普通 GRH 优化后，依次运行 `grh-to-grhsim`、
+`split-event-output`、`activity-partition` 和 `split-compute-nba`。
+加载 `nba-partitioned` 检查点后，运行 `split-compute-nba` 在当前 session
+重建 `NbaSchedule`。
 
 ```cpp
 p_input();
+bool again;
 do {
     p_event();
-    p_compute();
-} while (p_commit());
+    again = p_compute();
+    again |= p_nba();
+} while (again);
 p_output();
 ```
 
-Input 每次 `eval()` 采样一次端口。Event 每轮独立采样检测器并激活命中的订阅分区。
-Compute 按拓扑序执行活动分区，同轮发布组合值并标记依赖的影子分区。Commit 块
-按优先级和规范化边沿列表分组。事件触发时只执行脏的影子分区，电平敏感的 latch
-仍逐轮检查。每条写口读取该轮提交前的操作数，标量状态改变或数组有效写入会标脏
-同目标的其他影子分区、激活读者并要求续轮。
-Output 在收敛后发布端口，使用最终的 Compute 边界值执行待输出的系统任务。
+Event 每轮采样检测器。Compute 按拓扑序访问活动超节点，事件门关闭时保留
+写和调用超节点的活动位。Compute 先读轮首状态，再原地写入。读写约束成环或
+写口事件门交错时，该状态的写口由 NBA 依 `writerOrder` 生效。标量状态改变或
+数组有效写入会激活读者并续轮。带边沿的调用执行后重新置活动位，Output 则在
+收敛后发布端口并读取延迟系统任务的显示参数。
 
-生成的 C++ 固定使用来源命名、有名 frame 字段和源码注释，并附带
-`grhsim.txt` 与 `code-map.json`。变量名优先保留 FIRRTL/SV 源标识，末尾的
-IR ID 用于区分同名值。
-
-具体接口、生成模型和验证入口见
-[Wolvrix GRHSIM 文档](../wolvrix/docs/grhsim.md)。
-分区规则和实施记录见 [F38 计划](firrtl-ingest/F38-grhsim-scheduling-plan.md)、
-[F40 影子分区设计和验证](firrtl-ingest/F40-generated-cpp-performance-review.md#7-影子分区-commit-调度)。
+接口见 [Wolvrix GRHSIM 文档](../wolvrix/docs/grhsim.md)。
+分图约束、调度语义和验证记录见 [F50 规划](firrtl-ingest/F50-event-model-upgrade-plan.md)。
 
 ## F38 之前的实现与性能基线
 

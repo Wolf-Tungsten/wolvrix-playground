@@ -74,12 +74,14 @@ def phase_category(name):
     method = name.split("::", 1)[1]
     for prefix, category in ((r"sn_\d+", "compute_supernode"),
                              (r"compute_active_batch_\d+", "compute_schedule"),
+                             (r"nba_block_\d+", "nba_block"),
                              (r"commit_block_\d+", "commit_block"),
                              (r"output_task_\d+", "output")):
         if re.match(rf"{prefix}(?:_chunk\d+)?\(", method):
             return category
     for method_name, category in (("p_input", "input"), ("p_event", "event"),
                                   ("p_compute", "compute_schedule"), ("p_commit", "commit_schedule"),
+                                  ("p_nba", "nba_schedule"),
                                   ("p_output", "output"),
                                   ("eval", "evaluator"), ("init", "initialization"),
                                   ("dump_waveform", "waveform"), ("ensure_waveform_open", "waveform"),
@@ -93,11 +95,11 @@ def validate_model(model):
     manifest = model / "manifest.json" if model.is_dir() else model.parent / "manifest.json"
     info = json.loads(manifest.read_bytes())
     functions = info.get("functions")
+    names = {item.get("name") for item in functions if isinstance(item, dict)} if isinstance(functions, list) else set()
     if (info.get("emitter") != "grhsim-cpu-st-cpp" or not isinstance(functions, list)
             or not isinstance(info.get("compute_functions"), list)
-            or not {"p_input", "p_event", "p_compute", "p_commit", "p_output"} <= {
-                item.get("name") for item in functions if isinstance(item, dict)
-            }):
+            or not {"p_input", "p_event", "p_compute", "p_output"} <= names
+            or not names.intersection({"p_nba", "p_commit"})):
         raise ValueError("incomplete five-phase CPU emitter manifest")
 
 

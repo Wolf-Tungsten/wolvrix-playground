@@ -83,7 +83,7 @@ int main() {
                     finish_simulation_graph(session, design="design.main", top="top", options=options)
                 executed = [call.args[1] for call in passes.call_args_list]
                 self.assertEqual(executed[-4:], ["grh-to-grhsim", "split-event-output",
-                                                 "activity-partition", "split-compute-commit"])
+                                                 "activity-partition", "split-compute-nba"])
                 for name in ("dead-code-elim", "expr-opt", "used-bits", "split-nodes", "constant-analysis",
                              "alias-analysis", "pattern-detect", "common-expr"):
                     self.assertIn(name, executed)
@@ -139,7 +139,7 @@ annotations-on annotations-off:
             self.assertFalse((lean / name).exists())
         self.assertNotIn("code_map", manifest)
         for name in (*manifest["sources"], "grhsim_top.hpp", "Makefile",
-                     "activation-stats.json", "commit-stats.json", "private-mux-stats.json"):
+                     "activation-stats.json", "nba-stats.json", "private-mux-stats.json"):
             self.assertEqual((complete / name).read_bytes(), (lean / name).read_bytes(), name)
 
     def test_retired_api_is_absent(self):
@@ -195,9 +195,8 @@ endmodule
             self.assertEqual(session.kind("design.main"), "design")
             self.assertFalse(any(session.kind(key) == "grhsim-model" for key in session.keys()))
 
-        final = checkpoints["commit-partitioned"].read_bytes()
-        # The old pre-Compute stage stored writers under a singleton Commit
-        # owner. Those writers still take part in Activity partitioning on replay.
+        final = checkpoints["nba-partitioned"].read_bytes()
+        # A legacy checkpoint needs to be regenerated from Event/Output split.
         legacy = json.loads(checkpoints["event-output-split"].read_bytes())
         graph = legacy["graphs"][0]
         graph["metadata"]["grhsim.computeCommitSplit"] = {"t": "bool", "v": True}
@@ -210,13 +209,8 @@ endmodule
         with wolvrix.Session() as session:
             checked(session.read_json_file(str(legacy_path), out_design="design.main"),
                     "load legacy compute/commit checkpoint")
-            with mock.patch("grhsim_flow.run_pass", wraps=run_pass) as passes:
+            with self.assertRaisesRegex(ValueError, "pre_partition"):
                 finish_simulation_graph(session, design="design.main", top="flow_top", options=options)
-            self.assertEqual([call.args[1] for call in passes.call_args_list],
-                             ["activity-partition", "split-compute-commit"])
-            rewritten = WORK / "legacy-compute-commit-split-resumed.json"
-            store_checkpoint(session, rewritten, design="design.main", top="flow_top")
-            self.assertEqual(rewritten.read_bytes(), final)
 
         for stage, path in checkpoints.items():
             graph = json.loads(path.read_bytes())["graphs"][0]
@@ -235,7 +229,7 @@ endmodule
                 diagnostics = session.emit_grhsim_cpu_st_cpp(design="design.main", output=str(bad))
                 self.assertTrue(any(entry.get("kind") == "error" for entry in diagnostics))
                 self.assertFalse(bad.exists())
-                resume_options = options if stage != "commit-partitioned" else None
+                resume_options = options if stage != "nba-partitioned" else None
                 resumed_stages = []
                 finish_simulation_graph(session, design="design.main", top="flow_top", options=resume_options,
                                         checkpoint=resumed_stages.append)
@@ -243,7 +237,7 @@ endmodule
                     self.assertEqual(resumed_stages, list(STAGES))
                 rewritten = WORK / f"{stage}-resumed.json"
                 store_checkpoint(session, rewritten, design="design.main", top="flow_top")
-                if stage in ("activity-partitioned", "commit-partitioned"):
+                if stage in ("activity-partitioned", "nba-partitioned"):
                     self.assertEqual(rewritten.read_bytes(), final)
                 for budget in (16, 1024):
                     case = WORK / f"{stage}-b{budget}"

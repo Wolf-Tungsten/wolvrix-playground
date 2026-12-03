@@ -41,6 +41,8 @@ class ProfileReaderTests(unittest.TestCase):
             "GrhSIM_SimTop::p_commit()": "commit_schedule",
             "GrhSIM_SimTop::commit_block_8(bool*)": "commit_block",
             "GrhSIM_SimTop::commit_block_8_chunk2(GrhSIM_SimTop::Frame&)": "commit_block",
+            "GrhSIM_SimTop::p_nba_chunk1(GrhSIM_SimTop::Frame&)": "nba_schedule",
+            "GrhSIM_SimTop::nba_block_8_chunk2(GrhSIM_SimTop::Frame&)": "nba_block",
             "GrhSIM_SimTop::p_output()": "output",
             "GrhSIM_SimTop::output_task_10()": "output",
             "GrhSIM_SimTop::init_chunk9()": "initialization",
@@ -69,12 +71,14 @@ class ProfileReaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=work) as directory:
             path = Path(directory)
             manifest = path / "manifest.json"
-            phases = ("p_input", "p_event", "p_compute", "p_commit", "p_output")
-            manifest.write_text(json.dumps({"emitter": "grhsim-cpu-st-cpp",
-                                            "functions": [{"name": name} for name in phases],
-                                            "compute_functions": []}))
-            validate_model(path)
-            validate_model(path / "grhsim_SimTop_tu0.cpp")
+            for publish_phase in ("p_commit", "p_nba"):
+                with self.subTest(publish_phase=publish_phase):
+                    phases = ("p_input", "p_event", "p_compute", publish_phase, "p_output")
+                    manifest.write_text(json.dumps({"emitter": "grhsim-cpu-st-cpp",
+                                                    "functions": [{"name": name} for name in phases],
+                                                    "compute_functions": []}))
+                    validate_model(path)
+                    validate_model(path / "grhsim_SimTop_tu0.cpp")
             manifest.write_text(json.dumps({"emitter": "grhsim-cpu-st-cpp"}))
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 validate_model(path)

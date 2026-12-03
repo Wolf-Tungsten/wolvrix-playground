@@ -22,8 +22,10 @@ L1I = "ic_tag_hit_miss.instruction_cache_miss:u"
 EVENTS = (*gate.EVENTS, L1I)
 CLASSES = {
     "event_eval": r"(?:eval|p_event\w*|p_output\w*)",
-    "compute_dispatch": r"(?:p_compute\w*|compute_active_batch_\d+)",
+    "compute_dispatch": r"(?:p_compute\w*|compute_active_batch_\d+\w*)",
     "supernode_bodies": r"sn_\d+\w*",
+    "nba_dispatch": r"p_nba\w*",
+    "nba_blocks": r"nba_block_\d+\w*",
     "commit_dispatch": r"p_commit\w*",
     "commit_blocks": r"commit_block_\d+\w*",
     "sibling_dirty": r"(?:mark_commit_\w+|sample_commit_states\w*)",
@@ -45,6 +47,15 @@ def symbol_class(symbol, dso):
             start = match.end()
             return symbol_class("GrhSIM_SimTop::" + symbol[start:start + int(match[1])], dso)
     return "other"
+
+
+def validate_body_samples(counts, nba_model):
+    if not any(sum(counts[name].values()) for name in ("supernode_bodies", "compute_dispatch")):
+        raise ValueError("Missing Compute samples")
+    # In the NBA route in-place writers execute in Compute. A small or empty
+    # NBA phase may produce no samples in a statistical profiling pass.
+    if not nba_model and not sum(counts["commit_blocks"].values()):
+        raise ValueError("Missing Commit body samples")
 
 
 def publish(path, value):
@@ -90,11 +101,10 @@ def attribute(args, output, path, baseline):
     with log_step(args, "P2 attribute scale", steps):
         counts, totals, samples = attribution.classify_samples(
             output / recording["samples"], EVENTS, classes=CATEGORIES, classify=symbol_class)
+        validate_body_samples(counts, (path.parents[2] / "model/nba-stats.json").is_file())
         means = {event: baseline["summary"]["complete"][event]["mean"] for event in gate.EVENTS}
         means[L1I] = row["counts"][L1I]
         classes = attribution.scale_classes(counts, totals, means, categories=CATEGORIES)
-        if not all(sum(counts[name].values()) for name in ("supernode_bodies", "commit_blocks")):
-            raise ValueError("Missing Compute or Commit body samples")
         with (output / "attribution.tsv").open("w", newline="") as stream:
             writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
             writer.writerow(("class", *EVENTS))
@@ -102,7 +112,7 @@ def attribute(args, output, path, baseline):
                 writer.writerow((name, *(round(entry["estimate"][event]) for event in EVENTS)))
     publish(output / "attribution.json", {
         "binary": str(path), "sha256": gate.digest(path), "cpu": args.cpu, "events": EVENTS,
-        "method": "Period-weighted shares from one non-precise perf record pass, scaled to R00b "
+        "method": "Period-weighted shares from one non-precise perf record pass, scaled to baseline "
                   "perf stat means and one supplemental L1I stat. Inlined activity stays with its "
                   "containing symbol. Attribution can skid across symbol boundaries.",
         "counter_totals": means, "l1i_stat": row, "recording": recording, "steps": steps,
@@ -226,7 +236,7 @@ def main():
     baseline = read(args.baseline)
     if (hashes({"complete": path}) != {"complete": baseline["sha256"]["complete"]}
             or baseline["cpu"] != args.cpu or baseline["launch"] != gate.launch_metadata()):
-        raise ValueError("Complete frontier or launch settings differ from R00b")
+        raise ValueError("Complete frontier or launch settings differ from the registered baseline")
     if not (args.rtl / "rtl/SimTop.sv").is_file():
         raise ValueError("Missing prebuilt SimTop RTL")
     if args.action == "screen":

@@ -5,6 +5,7 @@ import filecmp
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import time
 
@@ -46,18 +47,29 @@ def compare_sources(frontier, candidate):
             "removed": removed, "changed": changed, "files_compared": len(old_files & new_files)}
 
 
-def verify_complete_partition(frontier, candidate):
-    """Check the frozen checkpoint identity and the ordered Compute membership."""
-    sha256, name = (FROZEN / "SHA256SUMS").read_text().split()
-    if name != CHECKPOINT:
-        raise ValueError(f"Invalid checkpoint checksum entry: {name}")
+def verify_complete_partition(frontier, candidate, nba_checkpoint=None):
+    """Check the supplied checkpoint identity and the ordered Compute membership."""
     control = frontier / "model"
     trial = candidate / "model"
-    for model in (control, trial):
-        identity = read(model / GENERATION_IDENTITY)
-        if identity["inputs"]["checkpoint"]["sha256"] != sha256:
-            raise ValueError(f"{model}: wrong complete checkpoint")
     old_manifest, new_manifest = (read(model / "manifest.json") for model in (control, trial))
+    control_identity, trial_identity = (read(model / GENERATION_IDENTITY) for model in (control, trial))
+    if nba_checkpoint:
+        if any(manifest.get("nba_stats") != "nba-stats.json" for manifest in (old_manifest, new_manifest)):
+            raise ValueError("An NBA checkpoint requires an NBA complete frontier and candidate")
+        sha256 = digest(nba_checkpoint)
+        # The first accepted F50 model is generated from FIRRTL. Later F49
+        # frontiers publish a checkpoint hash and must use that exact input.
+        if control_identity["kind"] != "original-firrtl-mixed":
+            if control_identity["inputs"]["checkpoint"]["sha256"] != sha256:
+                raise ValueError(f"{control}: wrong complete checkpoint")
+    else:
+        sha256, name = (FROZEN / "SHA256SUMS").read_text().split()
+        if name != CHECKPOINT:
+            raise ValueError(f"Invalid checkpoint checksum entry: {name}")
+        if control_identity["inputs"]["checkpoint"]["sha256"] != sha256:
+            raise ValueError(f"{control}: wrong complete checkpoint")
+    if trial_identity["inputs"]["checkpoint"]["sha256"] != sha256:
+        raise ValueError(f"{trial}: wrong complete checkpoint")
     counts = []
     for model in (control, trial):
         activation = read(model / "activation-stats.json")
@@ -76,6 +88,71 @@ def verify_complete_partition(frontier, candidate):
         raise ValueError(f"{candidate}: complete partition differs from {frontier}")
     print(f"Verified {len(new_members):,} ordered Compute memberships against {frontier}")
     return report
+
+
+def prepare_f50_models(prepared, candidate, frontiers):
+    """Bind the F50 event model to the frozen inputs and verify the single-clock replay."""
+    complete, single_before, single_after = (path.resolve(strict=True) for path in prepared)
+    if set(frontiers) != set(("complete", "single-clock")):
+        raise ValueError("The F50 round requires both F49 frontiers")
+    trial = complete / "model"
+    identity = read(trial / GENERATION_IDENTITY)
+    reference = read(FROZEN / "xiangshan_grhsim.generation-identity.json")
+    if identity["kind"] != "original-firrtl-mixed" or identity["emit"]["model"] != "event":
+        raise ValueError(f"{trial}: expected a fresh event model from FIRRTL")
+    def input_hashes(record):
+        return {name: item["sha256"] for name, item in record["inputs"].items()}
+
+    if input_hashes(identity) != input_hashes(reference):
+        raise ValueError(f"{trial}: FIRRTL inputs differ from the frozen reference")
+    manifest = read(trial / "manifest.json")
+    if (manifest["top"] != reference["configuration"]["arguments"]["top"]
+            or manifest["emitter"] != "grhsim-cpu-st-cpp"
+            or manifest.get("nba_stats") != "nba-stats.json" or manifest.get("shadow_commit")
+            or not any(function["name"] == "p_nba" for function in manifest["functions"])):
+        raise ValueError(f"{trial}: expected an F50 NBA model")
+    nba = read(trial / "nba-stats.json")
+    count = read(frontiers["complete"] / "model/commit-stats.json")["writers"]
+    if nba["in_place_writers"] <= 0 or nba["in_place_writers"] + nba["nba_writers"] != count:
+        raise ValueError(f"{trial}: F50 writer count differs from the frozen model")
+    activation = read(trial / "activation-stats.json")
+    nodes = manifest["compute_functions"]
+    if (len(nodes) != activation["compute_supernodes"]
+            or not any(node["kind"] == "write" for node in nodes)):
+        raise ValueError(f"{trial}: invalid F50 Compute schedule in emitted artifacts")
+
+    baseline = single_before / "model"
+    single = single_after / "model"
+    source_check = compare_sources(baseline, single)
+    if not source_check["identical"]:
+        raise ValueError(f"{single}: single-clock sources differ from the baseline checkpoint replay")
+    sha256 = read(SINGLE_CLOCK_FROZEN / "partition.json")["checkpoint_sha256"]
+    for model in (baseline, single):
+        if read(model / GENERATION_IDENTITY)["inputs"]["checkpoint"]["sha256"] != sha256:
+            raise ValueError(f"{model}: wrong single-clock checkpoint")
+
+    complete_model = candidate / "complete/model"
+    complete_model.mkdir(parents=True)
+    for name in generated_files(trial) | {Path(GENERATION_IDENTITY)}:
+        destination = complete_model / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(trial / name, destination)
+    complete_evidence = {
+        **{key: activation[key] for key in PARTITION_STATS},
+        "input_sha256": input_hashes(identity), "nba": nba,
+        "candidate_manifest_sha256": digest(complete_model / "manifest.json"),
+        "generation_identity_sha256": digest(complete_model / GENERATION_IDENTITY),
+    }
+    single_evidence = {"checkpoint_sha256": sha256, "identical": True,
+                       "files_compared": source_check["files_compared"],
+                       "baseline_manifest_sha256": digest(baseline / "manifest.json"),
+                       "baseline_generation_identity_sha256": digest(baseline / GENERATION_IDENTITY),
+                       "candidate_manifest_sha256": digest(single / "manifest.json"),
+                       "generation_identity_sha256": digest(single / GENERATION_IDENTITY)}
+    (candidate / "single-clock").mkdir()
+    save(candidate / "complete/partition.json", complete_evidence)
+    save(candidate / "single-clock/partition.json", single_evidence)
+    return {"complete": complete_evidence, "single-clock": single_evidence}, source_check
 
 
 def verify_model(log, reference, evidence):
@@ -140,19 +217,34 @@ def build_candidates(args, output, candidate, frontiers, report):
                      "F49_COMPLETE_PACKAGE": compiler / "compiler-package"}
     validation = report.setdefault("validation", {model: {} for model in frontiers})
 
-    run_target(args, output, report, "_f49-candidate-compiler", common, (compiler / "install.log",))
-    if "complete" in frontiers:
+    single_replay = None
+    if args.prepared_f50:
         complete_logs.mkdir()
-        run_target(args, output, report, "complete-emit", complete_args, (complete_logs / "reemit.make.log",))
-        validation["complete"]["partition"] = verify_complete_partition(frontiers["complete"], complete)
-    if "single-clock" in frontiers:
-        run_target(args, output, report, "_f49-single-clock-emit", common, (single_clock / "generate.log",))
-        partition(frontiers["single-clock"], single_clock, SINGLE_CLOCK_FROZEN / CHECKPOINT)
-        validation["single-clock"]["partition"] = read(single_clock / "partition.json")
+        evidence, single_replay = prepare_f50_models(args.prepared_f50, candidate, frontiers)
+        for model, record in evidence.items():
+            validation[model]["partition"] = record
+    else:
+        run_target(args, output, report, "_f49-candidate-compiler", common, (compiler / "install.log",))
+        if "complete" in frontiers:
+            configured_checkpoint = os.environ.get("F49_NBA_CHECKPOINT")
+            nba_checkpoint = Path(configured_checkpoint).resolve(strict=True) if configured_checkpoint else None
+            if nba_checkpoint:
+                complete_args["F49_NBA_CHECKPOINT"] = nba_checkpoint
+            complete_logs.mkdir()
+            run_target(args, output, report, "complete-emit", complete_args, (complete_logs / "reemit.make.log",))
+            validation["complete"]["partition"] = verify_complete_partition(
+                frontiers["complete"], complete, nba_checkpoint)
+        if "single-clock" in frontiers:
+            run_target(args, output, report, "_f49-single-clock-emit", common, (single_clock / "generate.log",))
+            partition(frontiers["single-clock"], single_clock, SINGLE_CLOCK_FROZEN / CHECKPOINT)
+            validation["single-clock"]["partition"] = read(single_clock / "partition.json")
 
     unchanged = []
     for model, frontier in frontiers.items():
-        comparison = compare_sources(frontier / "model", candidate / model / "model")
+        if single_replay and model == "single-clock":
+            comparison = single_replay
+        else:
+            comparison = compare_sources(frontier / "model", candidate / model / "model")
         save(output / f"{model}-source-comparison.json", comparison)
         validation[model]["sources"] = comparison
         if comparison["identical"]:

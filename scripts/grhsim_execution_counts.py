@@ -17,7 +17,8 @@ from grhsim_grh_reader import GraphReader, READ_KINDS, WRITE_KINDS, attribute
 
 SCHEMA = "grhsim-execution-counts.v1"
 MAX_COUNT = (1 << 64) - 1
-CATEGORIES = {"operation", "effect", "writer-commit", "deferred-effect"}
+WRITE_CATEGORIES = {"writer-commit", "writer-compute", "writer-nba"}
+CATEGORIES = {"operation", "effect", "deferred-effect"} | WRITE_CATEGORIES
 NON_COMPUTE = READ_KINDS | WRITE_KINDS | {
     "grh.constant", "grh.registerDecl", "grh.latch", "grh.dpicImport", "grhsim.edgeDetect",
     "grhsim.systemTask", "grhsim.systemFunction", "grhsim.dpicCall"}
@@ -88,7 +89,7 @@ class NativeExecutionCounts:
             if name not in self.reader.ops or category not in CATEGORIES:
                 raise ValueError("unknown native execution operation/category")
             kind = self.reader.ops[name]["kind"]
-            if ((category == "writer-commit" and kind not in WRITE_KINDS) or
+            if ((category in WRITE_CATEGORIES and kind not in WRITE_KINDS) or
                     (category == "deferred-effect" and
                      (kind != "grhsim.systemTask" or attribute(self.reader.ops[name], "name") not in {"monitor", "strobe"})) or
                     (category == "effect" and kind not in

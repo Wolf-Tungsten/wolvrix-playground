@@ -428,8 +428,8 @@ def build_grh_manifest(model_path, model, emitted_path, top=None, op_level=False
     require(len(graphs) == 1, "GRH must contain exactly one selected top: " + str(top))
     graph = graphs[0]
     metadata = {key: entry.get("v", entry.get("vs")) for key, entry in graph.get("metadata", {}).items()}
-    require(simulation_stage(metadata) == "commit-partitioned",
-            "Origin analysis requires the emitted commit-partitioned GRH checkpoint")
+    require(simulation_stage(metadata) in {"nba-partitioned", "commit-partitioned"},
+            "Origin analysis requires the emitted event GRH checkpoint")
     ops = {op["sym"]: op for op in graph["ops"]}
     require(len(ops) == len(graph["ops"]), "Duplicate GRH operation symbol")
     values = {value["id"]: value for value in graph["vals"]}

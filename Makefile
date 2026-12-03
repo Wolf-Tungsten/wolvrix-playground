@@ -895,13 +895,11 @@ F38_WOLVRIX_TRACE ?= $(F38_OUTPUT)/wolvrix.tsv
 F38_COMPARISON_SAMPLES ?= 5
 GRHSIM_CPP_DISABLE ?=
 GRHSIM_CPP_ENABLE ?=
-GRHSIM_CPP_SPARSE_COMMIT_WORDS ?=
 GRHSIM_CPP_SPARSE_COMPUTE_BYTES ?=
 GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES ?=
 GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES ?=
 grhsim_cpp_switches = $(foreach feature,$(GRHSIM_CPP_DISABLE),--no-$(feature)) \
 	$(foreach feature,$(GRHSIM_CPP_ENABLE),--$(feature)) \
-	$(if $(strip $(GRHSIM_CPP_SPARSE_COMMIT_WORDS)),--sparse-commit-words "$(GRHSIM_CPP_SPARSE_COMMIT_WORDS)",) \
 	$(if $(strip $(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)),--sparse-compute-bytes "$(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)",) \
 	$(if $(strip $(GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES)),--small-next-array-bytes "$(GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES)",) \
 	$(if $(strip $(GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES)),--compute-inline-max-lines "$(GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES)",)
@@ -1200,7 +1198,7 @@ test_f36_gsim_inventory: f36_work
 
 .PHONY: test_f37_core_dialects
 F37_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F37
-F37_TEST_TARGETS ?= op-definition-tests grh-tests grh-roundtrip-tests grh-sim-foundation-tests array-update-tests firrtl-array-update store-json store-json-ir store-load-origin-attrs load-json-file store-semantic-tree-json transform-pass-manager transform-verify grh-to-grhsim-tests grhsim-dialect-tests grhsim-virtual-partition-tests grhsim-commit-schedule-tests grhsim-readable-store transform-f32-pipeline grhsim-transform-tests transform-f33-pipeline grhsim-firrtl-nodes grhsim-cpu-st-cpp-tests
+F37_TEST_TARGETS ?= op-definition-tests grh-tests grh-roundtrip-tests grh-sim-foundation-tests array-update-tests firrtl-array-update store-json store-json-ir store-load-origin-attrs load-json-file store-semantic-tree-json transform-pass-manager transform-verify grh-to-grhsim-tests grhsim-dialect-tests grhsim-virtual-partition-tests grhsim-nba-schedule-tests grhsim-readable-store transform-f32-pipeline grhsim-transform-tests transform-f33-pipeline grhsim-firrtl-nodes grhsim-cpu-st-cpp-tests
 F37_EMPTY :=
 F37_SPACE := $(F37_EMPTY) $(F37_EMPTY)
 F37_TEST_REGEX ?= ^($(subst $(F37_SPACE),|,$(strip $(F37_TEST_TARGETS))))$$
@@ -2587,12 +2585,12 @@ benchmark_xs_sv_ingest: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 debug_grhsim_transforms:
 	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp gdb -q -batch -ex 'catch throw' -ex run -ex bt --args $(WOLVRIX_BUILD_DIR)/bin/grhsim-transform-tests
 
-.PHONY: test_grhsim_virtual_partitions test_grhsim_commit_schedule
-test_grhsim_virtual_partitions test_grhsim_commit_schedule:
+.PHONY: test_grhsim_virtual_partitions test_grhsim_nba_schedule
+test_grhsim_virtual_partitions test_grhsim_nba_schedule:
 	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
 	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-virtual-partition-tests grhsim-commit-schedule-tests grhsim-transform-tests -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grhsim-virtual-partition-tests|grhsim-commit-schedule-tests|grhsim-transform-tests)$$' --output-on-failure
+	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-virtual-partition-tests grhsim-nba-schedule-tests grhsim-transform-tests -j 4
+	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grhsim-virtual-partition-tests|grhsim-nba-schedule-tests|grhsim-transform-tests)$$' --output-on-failure
 
 .PHONY: test_ingest_expression_width
 GRHSIM_CPU_ST_CPP_JOBS ?= 4
@@ -2747,7 +2745,7 @@ test_array_create:
 test_grhsim_whole_opt: test_grhsim_transforms
 
 .PHONY: test_grhsim_select_state_stores
-test_grhsim_select_state_stores: test_grhsim_commit_schedule
+test_grhsim_select_state_stores: test_grhsim_nba_schedule
 
 .PHONY: test_grhsim_split_phases
 test_grhsim_split_phases: test_grhsim_virtual_partitions
@@ -2800,7 +2798,7 @@ test_transform_memory_read_retime:
 test_grhsim_event_lowering: test_grh_to_grhsim test_grhsim_virtual_partitions
 
 .PHONY: test_grhsim_cpu_phases
-test_grhsim_cpu_phases: test_grhsim_commit_schedule test_grhsim_cpu_st_cpp
+test_grhsim_cpu_phases: test_grhsim_nba_schedule test_grhsim_cpu_st_cpp
 
 F42_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F42
 F42_TEST_TARGETS := grh-to-grhsim-tests grhsim-virtual-partition-tests grhsim-cpu-st-cpp-tests firrtl-state firrtl-memory
@@ -2813,7 +2811,7 @@ test_f42_native:
 	@set -o pipefail; TMPDIR="$(F42_WORK)/tmp" ctest --test-dir "$(WOLVRIX_BUILD_DIR)" -R '$(F42_TEST_REGEX)' --output-on-failure 2>&1 | tee "$(F42_WORK)/native-test.log"
 
 .PHONY: test_grhsim_cpu_stores
-test_grhsim_cpu_stores: test_grhsim_commit_schedule test_grhsim_cpu_st_cpp
+test_grhsim_cpu_stores: test_grhsim_nba_schedule test_grhsim_cpu_st_cpp
 
 .PHONY: test_grhsim_cpu_phase_emit
 .PHONY: test_array_create_cpu
@@ -3825,7 +3823,7 @@ xs_firrtl_pipeline_manifest: xs_firrtl_inputs
 		if [[ "$(XS_FIRRTL_SIMULATION_MODEL)" == single-clock ]]; then \
 			echo '    "event-free-activity-partition",'; \
 		else \
-			echo '    "split-event-output", "activity-partition", "split-compute-commit",'; \
+			echo '    "split-event-output", "activity-partition", "split-compute-nba",'; \
 		fi; \
 		echo '    "emit-grhsim-cpp"'; \
 		echo '  ]'; \

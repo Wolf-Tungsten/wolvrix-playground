@@ -5,7 +5,7 @@ F49_CENSUS_WORK ?= $(F49_CENSUS_ROOT)/ptmp/firrtl-ingest/F49
 F49_CENSUS_ROUND ?= $(F49_CENSUS_WORK)/rounds/R00g
 F49_CENSUS_OUTPUT ?= $(F49_CENSUS_ROUND)/p3
 F49_CENSUS_GRAPH ?= $(F49_CENSUS_WORK)/frozen/complete/xiangshan_grhsim.json
-F49_CENSUS_MODEL ?= $(F49_CENSUS_WORK)/frontier/complete/model
+F49_CENSUS_MODEL ?= $(F49_CENSUS_WORK)/builds/R00/complete/model
 F49_CENSUS_EXECUTIONS ?= $(F49_CENSUS_ROUND)/codex/counting-writers.tsv
 PYTHON ?= $(F49_CENSUS_ROOT)/.venv/bin/python
 

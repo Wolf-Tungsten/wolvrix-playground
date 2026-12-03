@@ -1,4 +1,4 @@
-"""Resume an ordinary GRH checkpoint, rebuild CommitSchedule and emit C++."""
+"""Resume an ordinary GRH checkpoint, rebuild its NBA schedule and emit C++."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--top", help="top graph; defaults to the unique top in the checkpoint")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--store-checkpoint", action="store_true",
-                        help="write the resumed checkpoint even when the input is already commit-partitioned")
+                        help="write the resumed checkpoint even when the input is at the final stage")
     parser.add_argument("--checkpoint-only", action="store_true",
                         help="write the resumed checkpoint without emitting C++")
     parser.add_argument("--emit-waveform", action="store_true")
@@ -40,6 +40,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--isolate-rising-calls", action="store_true", default=None)
     parser.add_argument("--group-next-state", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--change-driven-system-tasks", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--absorb-state-reads", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--stop-after", choices=(*STAGES, SINGLE_CLOCK_STAGES[-1]))
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
@@ -94,9 +95,9 @@ def main() -> int:
         finish_simulation_graph(session, design="design.main", top=top, options=options,
                                 stop_after=args.stop_after, preprocessed=preprocessed)
         progress("schedule ready")
-        # A commit-partitioned checkpoint already contains the complete graph
+        # A final-stage checkpoint already contains the complete graph
         # state needed by the emitter.  Re-saving a multi-gigabyte JSON after
-        # rebuilding its revision-local CommitSchedule only duplicates work and
+        # rebuilding its revision-local schedule only duplicates work and
         # can dominate a checkpoint re-emit.  Keep the old artifact-producing
         # behavior for earlier stages, and allow callers to request the
         # redundant write explicitly when they need a fresh checkpoint file.

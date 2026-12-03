@@ -241,6 +241,84 @@ def check_round_flow(gate):
                   ("reject", "screening_direction", [], ["screening"]))
 
 
+def check_prepared_f50(gate):
+    models = gate.models
+    scratch_root = gate.inside(gate.WORK / "tmp")
+    scratch_root.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="f50-prepared-", dir=scratch_root) as scratch:
+        work = Path(scratch)
+        frozen, single_frozen = work / "frozen-event", work / "frozen-single"
+        frontier = work / "frontier"
+        prepared = tuple(work / model for model in ("complete", "single-before", "single-after"))
+        complete, before, after = (model / "model" for model in prepared)
+        frontiers = {model: frontier / model for model in metrics.MODELS}
+        for directory in (frozen, single_frozen, complete, before, after,
+                          frontiers["complete"] / "model"):
+            directory.mkdir(parents=True)
+        inputs = {"source_0": {"sha256": "firrtl"}, "sources_manifest": {"sha256": "sources"}}
+        models.save(frozen / "xiangshan_grhsim.generation-identity.json",
+                    {"inputs": inputs, "configuration": {"arguments": {"top": "SimTop"}}})
+        models.save(single_frozen / "partition.json", {"checkpoint_sha256": "checkpoint"})
+        identity = {"kind": "original-firrtl-mixed", "inputs": inputs, "emit": {"model": "event"}}
+        models.save(complete / models.GENERATION_IDENTITY, identity)
+        models.save(complete / "manifest.json", {
+            "top": "SimTop", "emitter": "grhsim-cpu-st-cpp", "nba_stats": "nba-stats.json",
+            "functions": [{"name": "p_nba"}],
+            "compute_functions": [{"kind": "write"}],
+        })
+        models.save(complete / "nba-stats.json", {"in_place_writers": 2, "nba_writers": 1})
+        models.save(complete / "activation-stats.json", dict.fromkeys(models.PARTITION_STATS, 1))
+        models.save(frontiers["complete"] / "model/commit-stats.json", {"writers": 3})
+        for model in (before, after):
+            models.save(model / "manifest.json", {})
+            models.save(model / models.GENERATION_IDENTITY, {"inputs": {"checkpoint": {"sha256": "checkpoint"}}})
+        with (patch.object(models, "FROZEN", frozen), patch.object(models, "SINGLE_CLOCK_FROZEN", single_frozen)):
+            candidate = work / "candidate"
+            evidence, comparison = models.prepare_f50_models(prepared, candidate, frontiers)
+            equal("F50 accepts repartitioned event source and identical single-clock replay",
+                  (comparison["identical"], evidence["complete"]["nba"]["nba_writers"],
+                   (candidate / "complete/model/manifest.json").is_file()), (True, 1, True))
+            models.save(after / "manifest.json", {"changed": True})
+            raises("F50 rejects a changed single-clock replay",
+                   lambda: models.prepare_f50_models(prepared, work / "reject", frontiers), "differ from the baseline")
+            identity["inputs"] = {"source_0": {"sha256": "different"}}
+            models.save(complete / models.GENERATION_IDENTITY, identity)
+            raises("F50 rejects altered FIRRTL inputs",
+                   lambda: models.prepare_f50_models(prepared, work / "reject", frontiers), "FIRRTL inputs differ")
+
+
+def check_nba_frontier(gate):
+    models = gate.models
+    scratch_root = gate.inside(gate.WORK / "tmp")
+    scratch_root.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="f49-nba-frontier-", dir=scratch_root) as scratch:
+        work = Path(scratch)
+        frontier, candidate = work / "frontier", work / "candidate"
+        baseline, trial = frontier / "model", candidate / "model"
+        checkpoint = work / "nba-partitioned.json"
+        models.save(checkpoint, {})
+        replay = {"kind": "checkpoint-reemit",
+                  "inputs": {"checkpoint": {"sha256": models.digest(checkpoint)}}}
+        manifest = {"nba_stats": "nba-stats.json", "compute_functions": [
+            {"ordinal": 0, "partition": ["compute", "entry"], "operation_symbols": ["write"]},
+        ]}
+        for model, identity in ((baseline, {"kind": "original-firrtl-mixed"}), (trial, replay)):
+            model.mkdir(parents=True)
+            models.save(model / models.GENERATION_IDENTITY, identity)
+            models.save(model / "manifest.json", manifest)
+            models.save(model / "activation-stats.json", dict.fromkeys(models.PARTITION_STATS, 1))
+        result = models.verify_complete_partition(frontier, candidate, checkpoint)
+        equal("verifies an NBA checkpoint against the raw FIRRTL frontier",
+              (result["checkpoint_sha256"], result["same_ordered_compute_members"]),
+              (models.digest(checkpoint), True))
+        models.save(baseline / models.GENERATION_IDENTITY, replay)
+        models.save(trial / models.GENERATION_IDENTITY, {
+            "kind": "checkpoint-reemit", "inputs": {"checkpoint": {"sha256": "different"}},
+        })
+        raises("rejects a different input checkpoint in an NBA round",
+               lambda: models.verify_complete_partition(frontier, candidate, checkpoint), "wrong complete checkpoint")
+
+
 def check(gate):
     check_verdicts()
     check_ratios_and_stage()
@@ -258,3 +336,5 @@ def check(gate):
             raises(f"{action} refuses unset noise floor before sampling",
                    lambda: gate.run_round(args, gate.WORK / "unused-synthetic-round"), "R00e")
     check_round_flow(gate)
+    check_prepared_f50(gate)
+    check_nba_frontier(gate)

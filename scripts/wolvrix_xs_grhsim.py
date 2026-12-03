@@ -428,7 +428,7 @@ def main() -> int:
         with stage_journal_scope("verification"):
             timed("verify-roundtrip", verify_roundtrip)
         log("single-clock GRH round trip verified" if single_clock else
-            "ordinary GRH round trip and CommitSchedule rebuild verified")
+            "ordinary GRH round trip and schedule rebuild verified")
     log(f"total done {round((time.perf_counter() - started) * 1000)}ms")
     return 0
 

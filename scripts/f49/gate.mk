@@ -16,7 +16,9 @@ inputs-check:
 
 baseline:
 	@mkdir -p "$(dir $(LOCK))" && touch "$(LOCK)"
-	@$(F49_GATE) baseline "$(ROUND)" $(F49_GATE_SAMPLING) --runs "$(RUNS)"
+	@$(F49_GATE) baseline "$(ROUND)" $(F49_GATE_SAMPLING) --runs "$(RUNS)" \
+	    $(if $(F49_BASELINE_P0),--complete-p0 "$(F49_BASELINE_P0)") \
+	    $(if $(F49_BASELINE_P7),--complete-p7 "$(F49_BASELINE_P7)")
 
 aa:
 	@mkdir -p "$(dir $(LOCK))" && touch "$(LOCK)"
@@ -26,6 +28,8 @@ round:
 	@mkdir -p "$(dir $(LOCK))" && touch "$(LOCK)"
 	+@$(F49_GATE) round "$(ROUND)" $(F49_GATE_SAMPLING) --stage "$(STAGE)" \
 	    $(if $(DRIVER),--driver "$(DRIVER)") $(if $(EXPECT),--expect "$(EXPECT)") \
+	    $(if $(F49_PREPARED_F50_COMPLETE),--prepared-f50 "$(F49_PREPARED_F50_COMPLETE)" \
+	        "$(F49_PREPARED_F50_SINGLE_CLOCK_BEFORE)" "$(F49_PREPARED_F50_SINGLE_CLOCK_AFTER)") \
 	    --make "$(MAKE_COMMAND)" --python "$(PYTHON)" --jobs "$(JOBS)" \
 	    --build-cpus "$(BUILD_CPUS)" --compiler-build "$(COMPILER_BUILD)"
 

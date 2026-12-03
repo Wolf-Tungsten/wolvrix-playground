@@ -10,6 +10,10 @@ from isomorphism_cpp import NUM, uncomment
 PENDING_WORD = "Compute dispatch pending-word guard"
 PENDING_BYTE = "Compute dispatch pending-byte test"
 PENDING_BIT = "Compute dispatch per-bit test"
+EVENT_GATE = "Compute event-gate test"
+NBA_DISPATCH = "NBA event dispatch"
+NBA_WRITER = "NBA writer"
+IN_PLACE_WRITER = "Compute in-place writer"
 DIRTY_SCAN = "Scalar commit dirty-word scan"
 GROUP_LOOP = "Scalar commit per-group loop"
 ACTIVATION_LOOP = "Scalar commit activation loop"
@@ -32,7 +36,7 @@ CONSTRUCTS = (
 )
 
 GENERATED_FILE = re.compile(r"grhsim_\w+(?:\.cpp|\.hpp)$")
-DISPATCH = re.compile(r"\b(?:compute_active_batch_\d+|p_compute(?:_chunk\d+)?)\b")
+DISPATCH = re.compile(r"\b(?:compute_active_batch_\d+|p_compute)(?:_chunk\d+)?\b")
 BIT_GUARD = re.compile(
     r"^\s*if \((?:compute_active_flags_(\d+)|compute_partition_pending_bits\[(\d+)\])"
     r" & UINT8_C\((\d+)\)\) \{"
@@ -142,6 +146,14 @@ def classify_source(lines, line_number, function, file_name):
         construct = scalar_commit_construct(source)
     elif re.search(r"\b(?:p_commit(?:_chunk\d+)?|copy_next_\w*|scalar_next_word_pending)\b", function):
         construct = ARRAY_COMMIT
+    elif re.search(r"\bp_nba(?:_chunk\d+)?\b", function):
+        construct = NBA_DISPATCH
+    elif re.search(r"\bnba_block_\d+(?:_chunk\d+)?\b", function):
+        construct = NBA_WRITER
+    elif DISPATCH.search(function) and control and "event_gate_open_[" in source:
+        construct = EVENT_GATE
+    elif control and "/* compute writer;" in raw:
+        construct = IN_PLACE_WRITER
     elif "PendingArrayBitmap" in function and re.search(r"\bcommit(?:<|\()", function):
         construct = ARRAY_COMMIT
     elif "compute_pending_word" in function or (

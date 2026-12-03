@@ -111,7 +111,7 @@ def main():
             session, design=design, top=args.top, preprocessed=True,
             options=FlowOptions(args.supernode_max_size, args.when_size,
                                 None if args.no_trace else str(args.output / "wolvrix.tsv")),
-            stop_after="commit-partitioned" if args.emit else "activity-partitioned",
+            stop_after="nba-partitioned" if args.emit else "activity-partitioned",
         )
         if args.partition_checkpoint:
             store_checkpoint(session, args.partition_checkpoint, design=design, top=args.top)

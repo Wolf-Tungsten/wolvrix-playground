@@ -5,14 +5,18 @@ include $(F49_MEASURE_DIR)/Makefile
 F49_MEASURE_ROUND ?= $(F49_WORK)/rounds/R00g
 F49_MEASURE_OUTPUT ?= $(F49_MEASURE_ROUND)/codex
 F49_MEASURE_FRONTIER ?= $(F49_WORK)/frontier/complete
-F49_MEASURE_BASELINE ?= $(F49_WORK)/rounds/R00f/baseline.json
+F49_MEASURE_BASELINE ?= $(F49_ROUNDS_DIR)/R00e/baseline.json
 F49_LINE_TABLE_BUILD := $(F49_MEASURE_ROUND)/tmp/line-table-build
 F49_LINE_TABLE_LOG := $(F49_MEASURE_OUTPUT)/line-table-build
 F49_MEASURE_TOOL := $(F49_ENV) PYTHONPATH="$(F48_SCRIPTS):$(SCRIPTS):$(ROOT)/scripts" "$(PYTHON)" "$(F49_MEASURE_DIR)/measurement.py"
 F49_MEASURE_ARGS := --round-dir "$(F49_MEASURE_ROUND)" --frontier "$(F49_MEASURE_FRONTIER)" \
     --baseline "$(F49_MEASURE_BASELINE)" --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)"
 
-.PHONY: r00c-attribute r00c-topdown r00c-screen r00c-line-table-build r00c-line-table-check r00c-ibs
+.PHONY: check-measurement r00c-attribute r00c-topdown r00c-screen r00c-line-table-build r00c-line-table-check r00c-ibs
+
+check-measurement:
+	@$(F49_ENV) PYTHONPATH="$(F48_SCRIPTS):$(SCRIPTS):$(ROOT)/scripts" \
+	    "$(PYTHON)" "$(F49_MEASURE_DIR)/measurement_check.py"
 
 r00c-attribute:
 	@$(F49_MEASURE_TOOL) attribute $(F49_MEASURE_ARGS)

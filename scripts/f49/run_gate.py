@@ -119,6 +119,11 @@ def sample_baseline(args, output):
     if report.get("status") == "complete":
         raise ValueError(f"Baseline already exists: {target}")
     paths = {model: binary(path) for model, path in pairs("frontier").items()}
+    if args.complete_p0 is not None:
+        paths.pop("complete", None)
+        paths["complete-p0"] = inside(binary(args.complete_p0.absolute()))
+    if args.complete_p7 is not None:
+        paths["complete-p7"] = inside(binary(args.complete_p7.absolute()))
     paths["gsim"] = args.gsim
     binaries, checksums = register(paths)
     launch = shared.launch_metadata()
@@ -164,7 +169,7 @@ def sample_aa(args, output):
     try:
         with shared.step(output, "aa", report["steps"], workspace=WORK):
             sampling.measure(args, output, paths, sampling.run_order(paths, args.runs), checksums,
-                             report["batches"], models=designs, events=(metrics.CYCLES,), copy=args.copy)
+                             report["batches"], models=designs, events=metrics.WALL_EVENTS, copy=args.copy)
             summary = metrics.summarize(report["batches"], paths, events=(metrics.CYCLES,))
             gaps = {}
             for metric in (metrics.WALL, metrics.CYCLES):
@@ -202,19 +207,32 @@ def screen(args, output, report, paths):
 def run_round(args, output):
     verdict = inside(output / "verdict.json")
     extending = args.action == "extend"
-    threshold = metrics.acceptance_threshold(args.stage)
-    baseline_path, baseline = latest_baseline()
-    metrics.validate_stage(args.stage, baseline)
+    prepared = [str(path.resolve()) for path in getattr(args, "prepared_f50", None) or ()]
     retry = verdict.exists()
+    previous = read(verdict) if retry else {}
+    machine = metrics.MACHINE.copy()
+    if prepared or previous.get("prepared_f50"):
+        baseline_path, baseline = latest_baseline()
+        for key in ("noise_floor_pct", "sentinel_spread_limit_pct"):
+            if machine[key] is None:
+                measured = baseline.get("noise", {}).get("recommend_" + key)
+                if not isinstance(measured, (int, float)) or measured <= 0:
+                    raise ValueError(f"{baseline_path}: missing F50 calibration for {key}")
+                machine[key] = measured
+        threshold = metrics.acceptance_threshold(args.stage, machine)
+    else:
+        threshold = metrics.acceptance_threshold(args.stage, machine)
+        baseline_path, baseline = latest_baseline()
+    metrics.validate_stage(args.stage, baseline)
     frontiers = pairs("frontier")
     if not frontiers:
         raise ValueError("No GRH model frontier is available")
     settings = {"stage": args.stage, "cpu": args.cpu, "launch": shared.launch_metadata(),
                 "runs_per_side": metrics.STAGE_RUNS[args.stage], "acceptance_threshold_pct": threshold,
-                "noise_floor_pct": metrics.MACHINE["noise_floor_pct"],
-                "sentinel_spread_limit_pct": metrics.MACHINE["sentinel_spread_limit_pct"]}
+                "noise_floor_pct": machine["noise_floor_pct"],
+                "sentinel_spread_limit_pct": machine["sentinel_spread_limit_pct"]}
     if retry or extending:
-        report = read(verdict)
+        report = previous
         valid = sum(batch["complete"] and not batch.get("void") for batch in report["batches"])
         allowed = report["verdict"] in ("ambiguous", "void") if extending else report["verdict"] == "void"
         if not allowed or valid != int(extending) or not (report["partition_ok"] and report["correctness_ok"]):
@@ -223,6 +241,8 @@ def run_round(args, output):
             raise ValueError("Retry or extend requires the original CPU, launch policy and decision settings")
         if not extending and (report["expect"] != args.expect or report["driver"] != args.driver):
             raise ValueError("Round retry requires the original EXPECT and DRIVER")
+        if not extending and report.get("prepared_f50", []) != prepared:
+            raise ValueError("Round retry requires the same prepared F50 models")
         candidate = candidate_for(output)
         check_evidence(candidate, output, frontiers, report)
         paths = round_paths(frontiers, candidate, report["unchanged"], args.gsim)
@@ -246,6 +266,8 @@ def run_round(args, output):
                   "C": {"frontier": None, "candidate": None},
                   "R": {"frontier": None, "candidate": None},
                   "summary": {}, "mann_whitney_vs_gsim": {}, "void_batches": []}
+        if prepared:
+            report["prepared_f50"] = prepared
         candidate.mkdir()
         (candidate / "round-id").write_text(output.name + "\n")
 
@@ -274,7 +296,7 @@ def run_round(args, output):
             sampling.measure(args, output, paths, order, checksums, batches, events=metrics.WALL_EVENTS)
             void = metrics.mark_sentinel(batches[-1], settings["sentinel_spread_limit_pct"])
         report.update(metrics.results(batches, args.stage, report["model_states"],
-                                      report["partition_ok"], report["correctness_ok"]))
+                                      report["partition_ok"], report["correctness_ok"], machine))
         if extending and not void:
             report["extend_used"] = True
             if report["verdict"] == "ambiguous":
@@ -422,6 +444,9 @@ def arguments():
                 command.add_argument(f"--{name}", type=Path, required=True)
         if action in ("baseline", "aa"):
             command.add_argument("--runs", required=True, type=int)
+        if action == "baseline":
+            command.add_argument("--complete-p0", type=Path)
+            command.add_argument("--complete-p7", type=Path)
         if action == "aa":
             command.add_argument("--side", choices=(*MODELS, "gsim"), required=True)
             command.add_argument("--copy", choices=("fresh", "same"), default="fresh")
@@ -431,6 +456,9 @@ def arguments():
             command.add_argument("--driver", choices=MODELS)
             command.add_argument("--expect", default="")
             command.add_argument("--jobs", type=int, required=True)
+            command.add_argument("--prepared-f50", type=Path, nargs=3,
+                                 metavar=("COMPLETE", "SINGLE_CLOCK_BEFORE", "SINGLE_CLOCK_AFTER"),
+                                 help="F50 event generation and before/after single-clock replay directories")
             for name in ("make", "python", "build-cpus", "compiler-build"):
                 command.add_argument(f"--{name}", required=True)
     args = parser.parse_args()
@@ -440,6 +468,8 @@ def arguments():
         parser.error(f"measurement CPU {args.cpu} is offline or outside the cpuset")
     if hasattr(args, "runs") and args.runs < 1:
         parser.error("RUNS must be positive")
+    if args.action == "baseline" and args.complete_p7 is not None and args.complete_p0 is None:
+        parser.error("--complete-p7 requires --complete-p0")
     if args.action == "round":
         if args.id == "R00":
             parser.error("ROUND R00 is reserved for the raw generation archive")

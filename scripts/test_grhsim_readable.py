@@ -146,8 +146,9 @@ class ReadableTest(unittest.TestCase):
                 self.assertIn(f'workflow-stage: "{stage}"', snapshot)
                 self.assertIn("five-phase-model:", snapshot)
                 self.assertIn("hierarchy.sv", snapshot)
-                if stage == "commit-partitioned":
-                    self.assertIn("block[0] priority=0", snapshot)
+                if stage == "nba-partitioned":
+                    self.assertIn("nba-schedule:", snapshot)
+                    self.assertIn("kind=write event=", snapshot)
                 else:
                     self.assertIn("status: unavailable", snapshot)
                 saved_stages.add(stage)
@@ -267,7 +268,8 @@ class ReadableTest(unittest.TestCase):
         self.assertTrue(any(local["reference"].startswith("chunkFrame.val_readable_top_input_")
                             for function in mapping["functions"] for local in function["locals"]))
         readable = (model / "grhsim.txt").read_text()
-        self.assertIn("block[0] priority=0", readable)
+        self.assertIn("nba-schedule:", readable)
+        self.assertIn("kind=write event=", readable)
         self.assertIn("core$alu", readable)
         self.assertIn("origin-sets:", readable)
         self.assertIn("hierarchy.sv", readable)

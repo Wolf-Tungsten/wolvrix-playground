@@ -22,7 +22,6 @@ from grhsim_provenance import capture_generation, generated_identity, write_iden
 _STAGE_JOURNAL_SCOPE = ContextVar("grhsim_stage_journal_scope", default="pipeline")
 
 _CPP_EMIT_SWITCHES = {
-    "shadow_commit": "schedule Commit by shadow-partition dirty bits",
     "inline_supernodes": "inline SuperNode bodies into Compute batches",
     "branchless_publications": "publish boundary changes with masked bit updates",
     "private_mux_regions": "evaluate private mux arms conditionally",
@@ -38,30 +37,14 @@ def add_cpp_emit_switches(parser: argparse.ArgumentParser) -> None:
     for name, help_text in _CPP_EMIT_SWITCHES.items():
         parser.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction,
                             default=None, help=help_text)
-    parser.add_argument("--split-sibling-marking", action=argparse.BooleanOptionalAction,
-                        default=False, help="hoist the current shadow exclusion out of sibling marking loops")
-    parser.add_argument("--sparse-commit-words", default="",
-                        help="comma-separated global Commit dirty word indices or inclusive ranges")
-    parser.add_argument("--hoist-commit-word-enable", action=argparse.BooleanOptionalAction,
-                        default=False, help="consume a dirty word with a shared write enable once")
     parser.add_argument("--sparse-compute-bytes", default="",
                         help="comma-separated Compute pending byte indices or inclusive ranges, or all")
-    parser.add_argument("--group-commit-events", action=argparse.BooleanOptionalAction,
-                        default=False, help="share event tests across consecutive Commit blocks")
-    parser.add_argument("--commit-dirty-hints", action=argparse.BooleanOptionalAction,
-                        default=False, help="tell the compiler that Commit dirty tests usually return false")
     parser.add_argument("--guard-compute-batches", action=argparse.BooleanOptionalAction,
                         default=False, help="skip out-of-line Compute batches with no pending bits")
     parser.add_argument("--inline-compute-segment-bytes", type=int, default=0,
                         help="target source bytes per inline Compute segment (0 uses the line budget)")
     parser.add_argument("--guard-inline-compute-words", action=argparse.BooleanOptionalAction,
                         default=False, help="skip complete groups of eight empty pending bytes in inline Compute segments")
-    parser.add_argument("--unroll-sibling-marking", action=argparse.BooleanOptionalAction,
-                        default=False, help="emit straight-line sibling updates for large tables")
-    parser.add_argument("--precise-scalar-shadows", action=argparse.BooleanOptionalAction,
-                        default=False, help="invalidate eligible Commit shadows on operand changes")
-    parser.add_argument("--restore-consumed-sibling-bit", action=argparse.BooleanOptionalAction,
-                        default=False, help="restore the consumed bit after publishing a sibling table")
     parser.add_argument("--guard-write-arguments", action=argparse.BooleanOptionalAction,
                         default=False, help="evaluate private scalar write arguments inside the task guard")
     parser.add_argument("--nested-private-mux-regions", action=argparse.BooleanOptionalAction,
@@ -93,30 +76,14 @@ def cpp_emit_switches(args: argparse.Namespace, *, when_size: int, single_clock:
         options["private_mux_threshold"] = when_size
     options.update({name: getattr(args, name) for name in _EXPERIMENTAL_CPP_EMIT_SWITCHES
                     if getattr(args, name) is not None})
-    if args.split_sibling_marking:
-        options["split_sibling_marking"] = True
-    if args.sparse_commit_words:
-        options["sparse_commit_words"] = args.sparse_commit_words
-    if args.hoist_commit_word_enable:
-        options["hoist_commit_word_enable"] = True
     if args.sparse_compute_bytes:
         options["sparse_compute_bytes"] = args.sparse_compute_bytes
-    if args.group_commit_events:
-        options["group_commit_events"] = True
-    if args.commit_dirty_hints:
-        options["commit_dirty_hints"] = True
     if args.guard_compute_batches:
         options["guard_compute_batches"] = True
     if args.inline_compute_segment_bytes:
         options["inline_compute_segment_bytes"] = args.inline_compute_segment_bytes
     if args.guard_inline_compute_words:
         options["guard_inline_compute_words"] = True
-    if args.unroll_sibling_marking:
-        options["unroll_sibling_marking"] = True
-    if args.precise_scalar_shadows:
-        options["precise_scalar_shadows"] = True
-    if args.restore_consumed_sibling_bit:
-        options["restore_consumed_sibling_bit"] = True
     if args.guard_write_arguments:
         options["guard_write_arguments"] = True
     if args.nested_private_mux_regions:
@@ -191,7 +158,7 @@ def record_stage_event(stage: str, event: str, *, elapsed_s: float | None = None
         return
 
 
-STAGES = ("converted", "event-output-split", "activity-partitioned", "commit-partitioned")
+STAGES = ("converted", "event-output-split", "activity-partitioned", "nba-partitioned")
 SINGLE_CLOCK_STAGES = ("converted", "event-free-activity-partitioned")
 
 
@@ -201,6 +168,7 @@ def simulation_stage(metadata):
         raise ValueError("Cannot resume a failed GRHSIM checkpoint")
     for key, stage in (
         ("grhsim.eventFreeActivityPartitioned", SINGLE_CLOCK_STAGES[-1]),
+        ("grhsim.nbaPartitioned", STAGES[-1]),
         ("grhsim.commitPartitioned", "commit-partitioned"),
         ("grhsim.activityPartitioned", "activity-partitioned"),
         ("grhsim.computePartitioned", "compute-partitioned"),
@@ -249,6 +217,7 @@ class FlowOptions:
     isolate_rising_calls: bool | None = None
     group_next_state: bool | None = None
     change_driven_system_tasks: bool | None = None
+    absorb_state_reads: bool | None = None
 
     def compute_options(self, *, single_clock: bool = False) -> dict:
         options = {
@@ -262,6 +231,8 @@ class FlowOptions:
                 value = getattr(self, name)
                 if value is not None:
                     options[name] = value
+        elif self.absorb_state_reads is not None:
+            options["absorb_state_reads"] = self.absorb_state_reads
         return options
 
 
@@ -280,10 +251,10 @@ def finish_simulation_graph(session, *, design: str, top: str,
     if stop_after not in sequence:
         raise ValueError(f"Unknown stop stage: {stop_after}")
     options = options or FlowOptions()
-    # The old pre-Compute checkpoint still contains all inputs to Activity.
-    # The old post-Compute checkpoint can also finish its original schedule.
-    stage_index = {"compute-commit-split": 1, "compute-partitioned": 2}
-    index = stage_index.get(stage) if stage not in sequence else sequence.index(stage)
+    if not single_clock and (stage in {"compute-commit-split", "compute-partitioned", "commit-partitioned"} or
+                             (stage == "activity-partitioned" and "grhsim.eventActivity" not in metadata)):
+        raise ValueError("Legacy event checkpoint requires regeneration from the pre_partition checkpoint")
+    index = sequence.index(stage) if stage in sequence else None
     if index is not None and index > sequence.index(stop_after):
         raise ValueError("Checkpoint has already passed the requested stop stage")
 
@@ -343,13 +314,12 @@ def finish_simulation_graph(session, *, design: str, top: str,
     stages = (
         ("split-event-output", {}),
         ("activity-partition", options.compute_options()),
-        ("split-compute-commit", {}),
+        ("split-compute-nba", {}),
     )
-    if stage == "commit-partitioned":
-        # The commit schedule uses graph-local IDs and is rebuilt after load.
-        run("split-compute-commit")
+    if stage == STAGES[-1]:
+        run("split-compute-nba")
     else:
-        start = stage_index.get(stage) if stage not in STAGES else STAGES.index(stage)
+        start = STAGES.index(stage)
         for index in range(start, len(stages)):
             saved()
             if stage == stop_after:

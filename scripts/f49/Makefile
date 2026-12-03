@@ -30,7 +30,8 @@ F49_COMPILER_PACKAGE := $(F49_COMPILER_DIR)/compiler-package
 F49_SOURCES ?= $(F49_INPUTS)/event-sources.json
 F49_SINGLE_CLOCK_SOURCES ?= $(F49_INPUTS)/single-clock-sources.json
 F49_REEMIT := $(F49_ROUND)/tmp/reemit
-F49_EMIT_SWITCHES := GRHSIM_CPP_DISABLE=inline-supernodes GRHSIM_CPP_ENABLE=commit-dirty-hints
+F49_EMIT_SWITCHES := GRHSIM_CPP_DISABLE=inline-supernodes \
+    GRHSIM_CPP_ENABLE='commit-dirty-hints precise-scalar-shadows hoist-commit-word-enable group-commit-events guard-compute-batches unroll-sibling-marking guard-write-arguments split-sibling-marking'
 F49_ENV := F49_WORK="$(F49_WORK)" F49_ROUNDS_DIR="$(F49_ROUNDS_DIR)" F49_IDENTITY="$(F49_IDENTITY)" \
     F49_REFERENCE="$(F49_REFERENCE)" F49_SINGLE_CLOCK_REFERENCE="$(F49_SINGLE_CLOCK_REFERENCE)" \
     F49_GSIM_REFERENCE="$(F49_GSIM_REFERENCE)" \
@@ -162,19 +163,23 @@ F49_COMPLETE_BUILD ?= $(F49_WORK)/frontier/complete
 F49_COMPLETE_LOG ?= $(F49_LOG)
 F49_COMPLETE_PACKAGE ?= $(F49_COMPILER_PACKAGE)
 F49_COMPLETE_SOURCES ?= $(F49_SOURCES)
+F49_NBA_CHECKPOINT ?=
+F49_COMPLETE_CHECKPOINT := $(if $(F49_NBA_CHECKPOINT),$(F49_NBA_CHECKPOINT),$(F49_FROZEN)/xiangshan_grhsim.json)
+F49_COMPLETE_EMIT_SWITCHES ?= $(if $(F49_NBA_CHECKPOINT),,$(F49_EMIT_SWITCHES))
 export F49_COMPLETE_SOURCES
+export F49_NBA_CHECKPOINT
 
 .PHONY: complete-emit complete-compile
 complete-emit:
-	@test -s "$(F49_FROZEN)/xiangshan_grhsim.json"
+	@test -s "$(F49_COMPLETE_CHECKPOINT)"
 	@test -s "$(F49_COMPLETE_PACKAGE)/wolvrix/_wolvrix.so"
 	@test ! -e "$(F49_COMPLETE_BUILD)/model"
 	@mkdir -p "$(F49_COMPLETE_BUILD)/tmp" "$(F49_COMPLETE_LOG)"
 	+@env TMPDIR="$(F49_COMPLETE_BUILD)/tmp" PYTHONPATH="$(F49_COMPLETE_PACKAGE)" \
 	    /usr/bin/time -v -o "$(F49_COMPLETE_LOG)/reemit.time" \
 	    $(MAKE) --no-print-directory -C "$(ROOT)" reemit_grhsim PYTHON="$(PYTHON)" SKIP_PY_INSTALL=1 \
-	    GRHSIM_REEMIT_MODEL="$(F49_FROZEN)/xiangshan_grhsim.json" GRHSIM_REEMIT_FLOW="$(F49_COMPLETE_BUILD)" \
-	    $(TUNING_LIMITS) $(F49_EMIT_SWITCHES) > "$(F49_COMPLETE_LOG)/reemit.make.log" 2>&1
+	    GRHSIM_REEMIT_MODEL="$(F49_COMPLETE_CHECKPOINT)" GRHSIM_REEMIT_FLOW="$(F49_COMPLETE_BUILD)" \
+	    $(TUNING_LIMITS) $(F49_COMPLETE_EMIT_SWITCHES) > "$(F49_COMPLETE_LOG)/reemit.make.log" 2>&1
 
 complete-compile:
 	+@$(MAKE) --no-print-directory -f "$(F49_SCRIPTS)/Makefile" r00a-compile \

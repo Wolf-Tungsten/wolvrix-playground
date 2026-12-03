@@ -5,7 +5,7 @@ include $(F49_COUNT_DIR)/Makefile
 F49_COUNT_ROUND ?= $(F49_WORK)/rounds/R00g
 F49_COUNT_OUTPUT ?= $(F49_COUNT_ROUND)/codex
 F49_COUNT_BUILD ?= $(F49_COUNT_ROUND)/tmp/counting
-F49_COUNT_INPUT ?= $(F49_WORK)/frontier/complete
+F49_COUNT_INPUT ?= $(F49_WORK)/builds/R00/complete
 F49_COUNT_LOG := $(F49_COUNT_OUTPUT)/counting
 F49_COUNT_BIN := $(F49_COUNT_BUILD)/emu/grhsim-compile/emu
 F49_COUNT_TOOL := $(F49_PYTHON) "$(F49_COUNT_DIR)/counting.py"
