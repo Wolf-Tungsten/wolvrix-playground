@@ -23,6 +23,8 @@ _STAGE_JOURNAL_SCOPE = ContextVar("grhsim_stage_journal_scope", default="pipelin
 
 _CPP_EMIT_SWITCHES = {
     "inline_supernodes": "inline SuperNode bodies into Compute batches",
+    "guard_compute_batches": "skip out-of-line Compute batches with no pending bits",
+    "guard_write_arguments": "evaluate private scalar write arguments inside the task guard",
     "branchless_publications": "publish boundary changes with masked bit updates",
     "private_mux_regions": "evaluate private mux arms conditionally",
     "compact_boundaries": "emit compact boundary storage and direct scalar state reads",
@@ -39,14 +41,10 @@ def add_cpp_emit_switches(parser: argparse.ArgumentParser) -> None:
                             default=None, help=help_text)
     parser.add_argument("--sparse-compute-bytes", default="",
                         help="comma-separated Compute pending byte indices or inclusive ranges, or all")
-    parser.add_argument("--guard-compute-batches", action=argparse.BooleanOptionalAction,
-                        default=False, help="skip out-of-line Compute batches with no pending bits")
     parser.add_argument("--inline-compute-segment-bytes", type=int, default=0,
                         help="target source bytes per inline Compute segment (0 uses the line budget)")
     parser.add_argument("--guard-inline-compute-words", action=argparse.BooleanOptionalAction,
                         default=False, help="skip complete groups of eight empty pending bytes in inline Compute segments")
-    parser.add_argument("--guard-write-arguments", action=argparse.BooleanOptionalAction,
-                        default=False, help="evaluate private scalar write arguments inside the task guard")
     parser.add_argument("--nested-private-mux-regions", action=argparse.BooleanOptionalAction,
                         default=False, help="include private nested muxes in the enclosing arm")
     parser.add_argument("--dense-next-arrays", action=argparse.BooleanOptionalAction,
@@ -78,14 +76,10 @@ def cpp_emit_switches(args: argparse.Namespace, *, when_size: int, single_clock:
                     if getattr(args, name) is not None})
     if args.sparse_compute_bytes:
         options["sparse_compute_bytes"] = args.sparse_compute_bytes
-    if args.guard_compute_batches:
-        options["guard_compute_batches"] = True
     if args.inline_compute_segment_bytes:
         options["inline_compute_segment_bytes"] = args.inline_compute_segment_bytes
     if args.guard_inline_compute_words:
         options["guard_inline_compute_words"] = True
-    if args.guard_write_arguments:
-        options["guard_write_arguments"] = True
     if args.nested_private_mux_regions:
         options["nested_private_mux_regions"] = True
     if args.dense_next_arrays:
@@ -345,6 +339,10 @@ def emit_cpp(session, *, design: str, top: str, output: Path, overwrite: bool = 
         identity = generation_identity if generation_identity is not None else capture_generation("api-emit")
         metadata = session.graph_metadata(design=design, top=top)["metadata"]
         single_clock = metadata.get("grhsim.model") == "single-clock"
+        if not single_clock:
+            options.setdefault("inline_supernodes", False)
+            options.setdefault("guard_compute_batches", True)
+            options.setdefault("guard_write_arguments", True)
         emitter = (session.emit_grhsim_single_clock_cpu_st_cpp if single_clock
                    else session.emit_grhsim_cpu_st_cpp)
         if options.get("max_function_lines") is None:
