@@ -49,8 +49,9 @@ BUILD_JOB = re.compile(
 )
 
 
-def inside(path):
-    if not path.is_relative_to(WORK) or path.resolve() != path:
+def inside(path, workspace=None):
+    workspace = WORK if workspace is None else workspace
+    if not path.is_relative_to(workspace) or path.resolve() != path:
         raise ValueError(f"Unsafe F48 path: {path}")
     return path
 
@@ -99,21 +100,21 @@ def frontier_build():
     return build
 
 
-def publish(path, value):
-    pending = inside(path.with_suffix(".pending"))
+def publish(path, value, *, workspace=None):
+    pending = inside(path.with_suffix(".pending"), workspace)
     save(pending, value)
-    pending.replace(inside(path))
+    pending.replace(inside(path, workspace))
 
 
 @contextmanager
-def step(output, name, steps):
+def step(output, name, steps, *, workspace=None):
     start = time.monotonic()
     log = output / f"{name}.log"
     entry = {"step": name, "log": log.name}
     steps.append(entry)
     print(f"{output.name}: {name}", flush=True)
     try:
-        with inside(log).open("a", buffering=1) as stream, redirect_stdout(stream):
+        with inside(log, workspace).open("a", buffering=1) as stream, redirect_stdout(stream):
             yield stream
     except Exception as error:
         entry["error"] = str(error)
@@ -158,11 +159,12 @@ def launch_metadata():
 
 
 @contextmanager
-def private_executable(source):
-    scratch = inside(WORK / "tmp")
+def private_executable(source, workspace=None):
+    workspace = WORK if workspace is None else workspace
+    scratch = inside(workspace / "tmp", workspace)
     scratch.mkdir(exist_ok=True)
     if scratch.stat().st_dev != source.stat().st_dev:
-        raise ValueError(f"Simulator and F48 scratch must share a filesystem: {source}, {scratch}")
+        raise ValueError(f"Simulator and {workspace.name} scratch must share a filesystem: {source}, {scratch}")
     with TemporaryDirectory(prefix="run-", dir=scratch) as directory:
         executable = Path(directory) / "emu"
         with source.open("rb") as original, executable.open("xb") as copy:
@@ -172,18 +174,22 @@ def private_executable(source):
 
 
 def run_one(args, ordinal, design, group, label=None, *, events=None,
-            executable=None, env_overrides=None, fresh_copy=False):
+            executable=None, env_overrides=None, fresh_copy=False, workspace=None,
+            expected_endpoint=None):
     if fresh_copy:
         if executable is not None or env_overrides:
             raise ValueError("Fresh-copy runs use the gate's executable and environment")
         source = args.gsim if design == "gsim" else args.grh
-        with private_executable(source) as private:
-            return run_executable(args, ordinal, design, group, label, events, private, {}, True)
+        with private_executable(source, workspace) as private:
+            return run_executable(args, ordinal, design, group, label, events, private, {}, True,
+                                  expected_endpoint=expected_endpoint)
     return run_executable(args, ordinal, design, group, label, events,
-                          executable, env_overrides or {}, False)
+                          executable, env_overrides or {}, False,
+                          expected_endpoint=expected_endpoint)
 
 
-def run_executable(args, ordinal, design, group, label, events, executable, env_overrides, fresh_copy):
+def run_executable(args, ordinal, design, group, label, events, executable, env_overrides, fresh_copy,
+                   *, expected_endpoint=None):
     launch = launch_metadata()
     if executable is not None:
         overrides = [f"{key}={value}" for key, value in env_overrides.items()]
@@ -193,7 +199,8 @@ def run_executable(args, ordinal, design, group, label, events, executable, env_
     elif env_overrides:
         raise ValueError("Environment overrides require an execution path")
     return run_perf.run_one(args, ordinal, design, group, label, events=events,
-                            launch_prefix=launch["prefix"], launch=launch)
+                            launch_prefix=launch["prefix"], launch=launch,
+                            expected_endpoint=expected_endpoint)
 
 
 def run_order(sides, runs):
@@ -208,10 +215,23 @@ def log_excerpt(path, stream, limit=32_768):
 
 
 def measure(args, output, paths, sides, runs, expected_hashes, batches):
-    root = inside(output / "perf")
+    def verify_hashes():
+        if hashes(paths) != expected_hashes:
+            raise ValueError("Simulator binaries differ from the registered measurement inputs")
+
+    def verify_final_inputs():
+        if hashes(paths) != expected_hashes or binary(frontier_build()) != paths["frontier"]:
+            raise ValueError("Simulator inputs changed during measurement")
+
+    measure_order(args, output, paths, run_order(sides, runs), batches,
+                  verify_hashes, verify_final_inputs)
+
+
+def measure_order(args, output, paths, order, batches, verify_initial_inputs, verify_final_inputs,
+                  *, workspace=None, endpoints=None):
+    root = inside(output / "perf", workspace)
     root.mkdir(exist_ok=True)
     raw_batch = root / f"batch-{len(list(root.iterdir())) + 1}"
-    order = run_order(sides, runs)
     batch = {"order": order, "runs": [], "complete": False, "launch": launch_metadata(),
              "fresh_copies_used": True}
     batches.append(batch)
@@ -220,23 +240,23 @@ def measure(args, output, paths, sides, runs, expected_hashes, batches):
     with args.lock.open("rb") as lock:
         lock_fd(lock.fileno())
         quiet()
-        if hashes(paths) != expected_hashes:
-            raise ValueError("Simulator binaries differ from the registered measurement inputs")
+        verify_initial_inputs()
         raw_batch.mkdir()
         for ordinal, side in enumerate(order, 1):
             quiet()
             design = "gsim" if side == "gsim" else "grh"
             run_args = SimpleNamespace(root=ROOT, output=raw_batch, cpu=args.cpu, rtl=args.rtl,
-                                       gsim=paths["gsim"], grh=paths.get(side))
+                                       gsim=paths.get("gsim"), grh=paths.get(side))
             raw = raw_batch / "base" / f"{ordinal}-{side}"
             try:
-                row = run_one(run_args, ordinal, design, "base", side, fresh_copy=True)
+                row = run_one(run_args, ordinal, design, "base", side, fresh_copy=True,
+                              workspace=workspace,
+                              expected_endpoint=None if endpoints is None else endpoints[side])
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 log_excerpt(raw / "make.log", sys.stdout)
                 raise ValueError(f"{error}\nRaw log: {raw / 'make.log'}") from error
             batch["runs"].append({"side": side, "raw": str(raw.relative_to(output)), **row})
-        if hashes(paths) != expected_hashes or binary(frontier_build()) != paths["frontier"]:
-            raise ValueError("Simulator inputs changed during measurement")
+        verify_final_inputs()
     batch["complete"] = True
 
 
@@ -465,8 +485,8 @@ def replace_link(link, target):
     pending.replace(link)
 
 
-def check_candidate_owner(build, output):
-    if inside(build / "round-id").read_text().strip() != output.name:
+def check_candidate_owner(build, output, *, workspace=None):
+    if inside(build / "round-id", workspace).read_text().strip() != output.name:
         raise ValueError(f"{build} belongs to another round")
 
 

@@ -61,12 +61,14 @@ def command_for(args, run, design, group, prefix=None, *, launch_prefix=(), even
     ]
 
 
-def read_run_endpoint(log):
+def read_run_endpoint(log, *, ignore_perf_lines=False):
     text = log.read_text(errors="replace")
     if "Difftest enabled" not in text or "The reference model is" not in text:
         raise ValueError(f"{log}: missing active NEMU difftest")
     if not re.search(rf"cycles={CYCLES} max_cycles={CYCLES}|max cycles:\s*{CYCLES}\b", text):
         raise ValueError(f"{log}: missing CoreMark 50k cycle limit")
+    if ignore_perf_lines:
+        text = "\n".join(line for line in text.splitlines() if not line.startswith("[PERF ]"))
     return endpoint_fields(text, require_difftest=True)
 
 
@@ -92,7 +94,8 @@ def read_run_counts(path, events):
     return counts, running
 
 
-def run_one(args, ordinal, design, group, label=None, *, launch_prefix=(), events=None, launch=None):
+def run_one(args, ordinal, design, group, label=None, *, launch_prefix=(), events=None, launch=None,
+            expected_endpoint=None):
     run_name = f"{ordinal}-{label or design}"
     run = args.output / group / run_name
     run.mkdir(parents=True)
@@ -105,9 +108,10 @@ def run_one(args, ordinal, design, group, label=None, *, launch_prefix=(), event
     with log.open("w") as output:
         subprocess.run(command, cwd=args.root, env=environment(), stdout=output,
                        stderr=subprocess.STDOUT, check=True)
-    *endpoint, host_s = read_run_endpoint(log)
-    if tuple(endpoint) != EXPECTED[design]:
-        raise ValueError(f"{log}: endpoint {endpoint} differs from accepted {EXPECTED[design]}")
+    *endpoint, host_s = read_run_endpoint(log, ignore_perf_lines=expected_endpoint is not None)
+    expected = EXPECTED[design] if expected_endpoint is None else expected_endpoint
+    if tuple(endpoint) != expected:
+        raise ValueError(f"{log}: endpoint {endpoint} differs from accepted {expected}")
     counts, running = read_run_counts(run / "perf.csv", events)
     timing = re.fullmatch(r"wall=([\d.]+),exit=0,rss_kib=(\d+)\n", (run / "emu.time").read_text())
     if timing is None:

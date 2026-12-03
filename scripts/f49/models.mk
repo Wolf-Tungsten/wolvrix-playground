@@ -1,0 +1,27 @@
+F49_CANDIDATE ?= $(F49_WORK)/candidate
+F49_CANDIDATE_COMPILER_DIR := $(F49_CANDIDATE)/tmp/compiler
+F49_CANDIDATE_PACKAGE := $(F49_CANDIDATE_COMPILER_DIR)/compiler-package
+F49_SINGLE_CLOCK_BUILD := $(F49_CANDIDATE)/single-clock
+F49_SINGLE_CLOCK_FROZEN := $(F48_WORK)/frozen-cap64
+F49_SINGLE_CLOCK_MAKE = $(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" \
+    CANDIDATE="$(F49_SINGLE_CLOCK_BUILD)" FROZEN="$(F49_SINGLE_CLOCK_FROZEN)" \
+    PARTITION_REFERENCE="$(F49_SINGLE_CLOCK_FROZEN)" COMPILER_PACKAGE="$(F49_CANDIDATE_PACKAGE)" \
+    PYTHON="$(PYTHON)" BUILD_CPUS="$(BUILD_CPUS)" JOBS="$(JOBS)" CPU="$(CPU)" RTL_BUILD="$(RTL_BUILD)" \
+    TUNING_ENABLE= TUNING_DISABLE= TUNING_SMALL_NEXT_ARRAY_BYTES= TUNING_COMPUTE_INLINE_MAX_LINES= \
+    TUNING_PERF=0 TUNING_SN_TIMING=0 WOLVRIX_GRHSIM_WAVEFORM=0
+
+.PHONY: _f49-candidate-compiler _f49-single-clock-emit _f49-single-clock-compile _f49-single-clock-verify
+
+_f49-candidate-compiler:
+	+@$(MAKE) --no-print-directory -f "$(SCRIPTS)/Makefile" tuning-compiler \
+	    TUNING="$(F49_CANDIDATE_COMPILER_DIR)" COMPILER_PACKAGE="$(F49_CANDIDATE_PACKAGE)" \
+	    COMPILER_BUILD="$(COMPILER_BUILD)" PYTHON="$(PYTHON)" BUILD_CPUS="$(BUILD_CPUS)" JOBS="$(JOBS)"
+
+_f49-single-clock-emit:
+	+@$(F49_SINGLE_CLOCK_MAKE) tuning-emit
+
+_f49-single-clock-compile:
+	+@$(F49_SINGLE_CLOCK_MAKE) tuning-compile CC="$(F49_CC)" CXX="$(F49_CXX)"
+
+_f49-single-clock-verify:
+	+@$(F49_SINGLE_CLOCK_MAKE) tuning-verify

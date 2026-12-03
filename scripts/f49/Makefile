@@ -1,8 +1,10 @@
 F49_SCRIPTS := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-include $(F49_SCRIPTS)/../f48/Makefile
+F48_SCRIPTS := $(abspath $(F49_SCRIPTS)/../f48)
+include $(F49_SCRIPTS)/../f47/Makefile
 .DEFAULT_GOAL := r00a-generate
 
 F49_WORK := $(ROOT)/ptmp/firrtl-ingest/F49
+F48_WORK := $(ROOT)/ptmp/firrtl-ingest/F48
 F49_ROUND := $(F49_WORK)/rounds/R00a
 F49_BUILD := $(F49_WORK)/builds/R00
 F49_FROZEN := $(F49_WORK)/frozen
@@ -12,6 +14,7 @@ F49_COMPILER_PACKAGE := $(F49_COMPILER_DIR)/compiler-package
 F49_SOURCES ?= $(F49_ROUND)/event-sources.json
 F49_REEMIT := $(F49_ROUND)/tmp/reemit
 F49_EMIT_SWITCHES := GRHSIM_CPP_DISABLE=inline-supernodes GRHSIM_CPP_ENABLE=commit-dirty-hints
+F49_PYTHON := PYTHONPATH="$(SCRIPTS):$(ROOT)/scripts" "$(PYTHON)"
 
 .PHONY: r00a-compiler r00a-generate r00a-freeze r00a-reemit
 
@@ -107,7 +110,7 @@ r00a-correctness:
 	    > "$(F49_LOG)/correctness.make.log" 2>&1
 
 r00a-reference:
-	@$(F48_PYTHON) "$(F49_SCRIPTS)/reference.py" \
+	@$(F49_PYTHON) "$(F49_SCRIPTS)/reference.py" \
 	    --event-log "$(F49_LOG)/xs_grhsim_f49-r00a.log" \
 	    --gsim-log "$(WORK)/results/correctness/xs_gsim_f47-gsim.log" \
 	    --output "$(F49_WORK)/reference" --comparison "$(F49_LOG)/correctness-comparison.json" \
@@ -129,3 +132,55 @@ r00a-inventory:
 	@"$(PYTHON)" "$(F49_SCRIPTS)/inventory.py" \
 	    --manifest "$(F49_SOURCES)" --from-manifest "$(R13)/frozen-sources.json" \
 	    --generated "$(F49_XS)/build/generated-src" --output "$(F49_ROUND)/inputs.json"
+
+# F49 complete checkpoint re-emission shared by the initial frontier and rounds.
+F49_COMPLETE_BUILD ?= $(F49_WORK)/frontier/complete
+F49_COMPLETE_LOG ?= $(F49_WORK)/rounds/R00b/codex
+F49_COMPLETE_PACKAGE ?= $(F49_COMPILER_PACKAGE)
+F49_COMPLETE_SOURCES ?= $(F49_SOURCES)
+
+.PHONY: complete-emit complete-compile
+complete-emit:
+	@test -s "$(F49_FROZEN)/xiangshan_grhsim.json"
+	@test -s "$(F49_COMPLETE_PACKAGE)/wolvrix/_wolvrix.so"
+	@test ! -e "$(F49_COMPLETE_BUILD)/model"
+	@mkdir -p "$(F49_COMPLETE_BUILD)/tmp" "$(F49_COMPLETE_LOG)"
+	+@env TMPDIR="$(F49_COMPLETE_BUILD)/tmp" PYTHONPATH="$(F49_COMPLETE_PACKAGE)" \
+	    /usr/bin/time -v -o "$(F49_COMPLETE_LOG)/reemit.time" \
+	    $(MAKE) --no-print-directory -C "$(ROOT)" reemit_grhsim PYTHON="$(PYTHON)" SKIP_PY_INSTALL=1 \
+	    GRHSIM_REEMIT_MODEL="$(F49_FROZEN)/xiangshan_grhsim.json" GRHSIM_REEMIT_FLOW="$(F49_COMPLETE_BUILD)" \
+	    $(TUNING_LIMITS) $(F49_EMIT_SWITCHES) > "$(F49_COMPLETE_LOG)/reemit.make.log" 2>&1
+
+complete-compile:
+	+@$(MAKE) --no-print-directory -f "$(F49_SCRIPTS)/Makefile" r00a-compile \
+	    F49_BUILD="$(F49_COMPLETE_BUILD)" F49_LOG="$(F49_COMPLETE_LOG)" F49_SOURCES="$(F49_COMPLETE_SOURCES)"
+
+.PHONY: complete-trace
+complete-trace:
+	+@/usr/bin/time -v -o "$(F49_COMPLETE_LOG)/verify.time" \
+	    $(MAKE) --no-print-directory -f "$(F49_SCRIPTS)/Makefile" r00a-correctness \
+	    F49_BUILD="$(F49_COMPLETE_BUILD)" F49_LOG="$(F49_COMPLETE_LOG)"
+
+F49_GATE := $(F49_PYTHON) "$(F49_SCRIPTS)/run_gate.py"
+F49_GATE_SAMPLING := --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)" \
+    --gsim "$(GSIM_BUILD)/gsim-compile/emu"
+RUNS ?= 8
+
+.PHONY: complete-compare complete-verify r00b-reemit-compare
+complete-compare:
+	@$(F49_PYTHON) "$(F49_SCRIPTS)/models.py" verify-complete \
+	    "$(F49_COMPLETE_LOG)/xs_grhsim_f49-r00a.log" "$(F49_WORK)/reference" \
+	    "$(F49_COMPLETE_LOG)/correctness-comparison.json"
+
+complete-verify: complete-trace complete-compare
+
+r00b-reemit-compare:
+	@$(F49_PYTHON) "$(F49_SCRIPTS)/models.py" compare-sources \
+	    "$(F49_WORK)/frontier/complete/model" "$(F49_COMPLETE_BUILD)/model" \
+	    "$(F49_COMPLETE_LOG)/determinism.json"
+	@set +e; diff -u "$(F49_WORK)/frontier/complete/model/generation-identity.json" \
+	    "$(F49_COMPLETE_BUILD)/model/generation-identity.json" > "$(F49_COMPLETE_LOG)/generation-identity.diff"; \
+	    test $$? -le 1
+
+include $(F49_SCRIPTS)/gate.mk
+include $(F49_SCRIPTS)/models.mk
