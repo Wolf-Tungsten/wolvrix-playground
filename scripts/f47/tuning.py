@@ -119,7 +119,8 @@ COMMIT_EVENTS = (
 
 
 def profile(run_args, output, events=EVENT_GROUPS["base"], *,
-            sample_fields="period,event,ip,sym", record_options=(), launch=None):
+            sample_fields="period,event,ip,sym", record_options=(), launch=None,
+            expected_endpoint=EXPECTED["grh"]):
     output.mkdir(parents=True)
     perf_data = output / "perf.data"
     prefix = ["timeout", "--signal=KILL", "300s", "taskset", "-c", str(run_args.cpu),
@@ -132,8 +133,8 @@ def profile(run_args, output, events=EVENT_GROUPS["base"], *,
         subprocess.run(command, cwd=run_args.root, env=environment(), stdout=stream,
                        stderr=subprocess.STDOUT, check=True)
     *endpoint, _ = read_run_endpoint(log)
-    if tuple(endpoint) != EXPECTED["grh"]:
-        raise ValueError(f"{log}: profile endpoint differs from R13")
+    if tuple(endpoint) != expected_endpoint:
+        raise ValueError(f"{log}: profile endpoint {endpoint} differs from {expected_endpoint}")
     samples = output / "samples.txt"
     with samples.open("w") as stream:
         subprocess.run(["perf", "script", "-i", str(perf_data), "-F", sample_fields],

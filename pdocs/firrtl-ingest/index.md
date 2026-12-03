@@ -238,7 +238,7 @@ F46 从单时钟分图差集逐轮选取一个 Node，回溯各 pass 至 ingest�
 | [F46](F46-single-clock-partition-alignment-plan.md) | 同容量下缩小最终超节点总数和跨超节点数据边总数与 GSIM 的差距 | 第 13 轮作为默认配置，修复了代表 ROB 槽位的条件分组并以 CoreMark 50k 配对测得比第 12 轮快 3.02%。第 12 轮保留为较接近 GSIM 分图总量的对照。 |
 | [F47](F47-perf-counter-analysis.md) | 从硬件计数器定位双端仿真速度差距 | 首轮对照完成。CoreMark 50k 的 GRH/GSIM 用户态周期比为 1.68×，退休指令比与 CPI 比均约为 1.30×。 |
 | [F48](F48-single-clock-performance-iteration-plan.md) | 单周期 GRH 仿真性能迭代，目标是 CoreMark 50k 同批达到 GSIM 的 1.2 倍速度 | **R21 后暂停做回顾（2026-12-03，阶段 C）**。前沿 R21 为 93.20 G 周期，GSIM 102.18 G，周期比 0.912，墙钟比 0.925；目标 0.833。起点 133.04 G。已接受 R07、R09、R13a、R15、R16、R18、R21；有效方法及解释见文档第 13 节。 |
-| [F49](F49-complete-model-performance-iteration-plan.md) | 完整模型（通用事件路线，FIRRTL + SV 输入）仿真性能迭代，逐轮逼近单周期前沿；两个模型同步演进，单周期不得退化 | **计划已审定（2026-12-03），第 0 轮进行中**。达成线为同批墙钟比 完整／单周期 ≤ 1.10；起点按 F41 收尾数据估计约 1.84，第 0 轮在 HEAD 上重测。 |
+| [F49](F49-complete-model-performance-iteration-plan.md) | 完整模型（通用事件路线，FIRRTL + SV 输入）仿真性能迭代，逐轮逼近单周期前沿；两个模型同步演进，单周期不得退化 | **R00c 后暂停（2026-12-03，阶段 A）**。基线：完整模型 48.96 秒，单周期前沿 18.41 秒，GSIM 20.14 秒，墙钟比 R = 2.660，达成线 R ≤ 1.10。补开 F41 收尾时使用的默认关闭开关后筛选读数为 37.08 秒，尚未过判定门。尚无被接受的实验轮。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按

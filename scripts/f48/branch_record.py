@@ -75,11 +75,11 @@ def run_workload(args, run, perf, artifact, env):
         raise ValueError(f"{command_text}\nexit={result.returncode}\n" + "\n".join(excerpt))
     *endpoint, host_s = read_run_endpoint(log)
     launch_line = re.search(r"^\[F48 launch\].*$", log.read_text(), re.M)
-    if tuple(endpoint) != EXPECTED["grh"] or not launch_line or not artifact.is_file():
+    if tuple(endpoint) != args.expected_endpoint or not launch_line or not artifact.is_file():
         raise ValueError(f"{command_text}\n{log}: unexpected endpoint {endpoint} or missing launch evidence")
     print(f"DONE {run.name} host={host_s:.2f}s", flush=True)
     evidence = {**identity, "endpoint": endpoint, "host_s": host_s, "launch_evidence": launch_line[0]}
-    gate.publish(evidence_path, evidence)
+    gate.publish(evidence_path, evidence, workspace=args.workspace)
     return evidence
 
 
@@ -297,7 +297,8 @@ def decode(run, binary, env, *, ibs, miss_only=False):
                      "decode_stderr": errors_path.read_text()}
 
 
-def collect(binary, frontier_binary, output, cpu, lock, rtl):
+def collect(binary, frontier_binary, output, cpu, lock, rtl, *,
+            workspace=gate.WORK, expected_endpoint=EXPECTED["grh"]):
     """Return per-PC conditional/mispredict weights plus launch and scaling evidence."""
     if cpu != 2:
         raise ValueError("F48 branch sampling uses CPU 2")
@@ -308,7 +309,7 @@ def collect(binary, frontier_binary, output, cpu, lock, rtl):
     for executable in (binary, frontier_binary):
         if (executable.parents[1] / "emu").resolve(strict=True) != executable:
             raise ValueError(f"Harness points to a different emulator from {executable}")
-    scratch = gate.inside(output / "tmp" / "branch-perf")
+    scratch = gate.inside(output / "tmp" / "branch-perf", workspace)
     scratch.mkdir(parents=True, exist_ok=True)
     env = environment()
     env.update(TMPDIR=str(scratch), PERF_BUILDID_DIR=str(scratch / "buildid"),
@@ -316,9 +317,10 @@ def collect(binary, frontier_binary, output, cpu, lock, rtl):
     samples = defaultdict(lambda: [0, 0])
     records = []
     failures = []
-    with measurement_locks(lock):
-        args = SimpleNamespace(cpu=cpu, rtl=rtl, grh=binary, sha256=gate.digest(binary))
-        reference = SimpleNamespace(cpu=cpu, rtl=rtl, grh=frontier_binary, sha256=gate.digest(frontier_binary))
+    with measurement_locks(lock, workspace):
+        common = dict(cpu=cpu, rtl=rtl, workspace=workspace, expected_endpoint=expected_endpoint)
+        args = SimpleNamespace(**common, grh=binary, sha256=gate.digest(binary))
+        reference = SimpleNamespace(**common, grh=frontier_binary, sha256=gate.digest(frontier_binary))
         decoded = scratch / "decoded-samples.json"
         identity = {"collector_sha256": gate.digest(Path(__file__)), "cpu": cpu, "rtl": str(rtl),
                     "binary": str(binary), "binary_sha256": args.sha256,
@@ -407,5 +409,6 @@ def collect(binary, frontier_binary, output, cpu, lock, rtl):
             "stat_frontier": baseline, "stat_line_tables": line_tables,
         }
         gate.publish(decoded, {"identity": identity, "metadata": metadata,
-                               "samples": [[dso, address, *counts] for (dso, address), counts in samples.items()]})
+                               "samples": [[dso, address, *counts] for (dso, address), counts in samples.items()]},
+                     workspace=workspace)
     return dict(samples), metadata

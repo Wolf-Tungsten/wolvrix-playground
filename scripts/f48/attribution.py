@@ -57,8 +57,8 @@ def symbol_class(symbol, dso):
     return "other"
 
 
-def classify_samples(path, events):
-    counts = {category: Counter() for category in CLASSES}
+def classify_samples(path, events, *, classes=CLASSES, classify=symbol_class):
+    counts = {category: Counter() for category in classes}
     totals = Counter()
     samples = Counter()
     with path.open() as stream:
@@ -71,7 +71,7 @@ def classify_samples(path, events):
             period, event, _, symbol, dso = match.groups()
             if event in events:
                 weight = int(period)
-                counts[symbol_class(symbol, dso)][event] += weight
+                counts[classify(symbol, dso)][event] += weight
                 totals[event] += weight
                 samples[event] += 1
     if any(totals[event] <= 0 for event in events):
@@ -79,12 +79,13 @@ def classify_samples(path, events):
     return counts, totals, samples
 
 
-def record_profile(run_args, output, name, events):
-    destination = inside(output / "tmp" / name)
+def record_profile(run_args, output, name, events, *, workspace=None, launch=None, **profile_options):
+    destination = inside(output / "tmp" / name, workspace)
     quiet()
     try:
         profile(run_args, destination, events, sample_fields="period,event,ip,sym,symoff,dso",
-                record_options=("--no-buildid-cache",), launch=launch_metadata())
+                record_options=("--no-buildid-cache",), launch=launch or launch_metadata(),
+                **profile_options)
     except (OSError, ValueError, subprocess.CalledProcessError):
         log_excerpt(destination / "make.log", sys.stdout)
         raise
@@ -96,9 +97,9 @@ def record_profile(run_args, output, name, events):
     }
 
 
-def scale_classes(counts, totals, means):
+def scale_classes(counts, totals, means, *, categories=CLASSES):
     classes = {}
-    for category in CLASSES:
+    for category in categories:
         weights = {event: counts[category][event] for event in means}
         shares = {event: weights[event] / totals[event] for event in means}
         classes[category] = {

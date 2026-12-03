@@ -66,6 +66,7 @@ r00a-reemit:
 F49_XS := $(ROOT)/testcase/xiangshan
 F49_HARNESS := $(F49_BUILD)/harness-inputs
 F49_SIMULATOR := $(F49_BUILD)/emu/grhsim-compile/emu
+F49_PERF ?= 0
 F49_CLANG_BIN ?= $(dir $(shell command -v clang-22))
 F49_CC := $(F49_CLANG_BIN)clang
 F49_CXX := $(F49_CLANG_BIN)clang++
@@ -94,7 +95,7 @@ r00a-compile:
 	    XS_DIFFTEST_GEN_DIR="$(F49_HARNESS)/generated-src" THIS_MAKEFILE="$(F49_HARNESS)/build-identity.json" \
 	    XS_VM_BUILD_JOBS="$(JOBS)" GRHSIM_MODEL_MAKE_J= EMU_THREADS=0 \
 	    EMU_OPTIMIZE="-std=c++20 -O3 -march=native -fno-strict-aliasing" \
-	    WOLVRIX_GRHSIM_PERF=0 WOLVRIX_GRHSIM_SN_TIMING=0 WOLVRIX_GRHSIM_WAVEFORM=0 $(TUNING_NO_PGO) \
+	    WOLVRIX_GRHSIM_PERF=$(F49_PERF) WOLVRIX_GRHSIM_SN_TIMING=0 WOLVRIX_GRHSIM_WAVEFORM=0 $(TUNING_NO_PGO) \
 	    CC="$(F49_CC)" CXX="/usr/bin/time -a -o $(F49_LOG)/compile-commands.time -f '%e %x %C' $(F49_CXX)" \
 	    > "$(F49_LOG)/compile.make.log" 2>&1
 	@awk '$$2 == 0 && / -c /' "$(F49_LOG)/compile-commands.time" | \

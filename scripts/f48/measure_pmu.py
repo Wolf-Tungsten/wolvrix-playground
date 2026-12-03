@@ -152,10 +152,11 @@ def pipeline_shares(group, counts):
     return dict(zip(PIPELINE[group], values, strict=True))
 
 
-def run(args, output, paths, group, ordinal, side, siblings, observe):
+def run(args, output, paths, group, ordinal, side, siblings, observe, *,
+        workspace=None, executable=None, expected_endpoint=None):
     gate.quiet()
     name = f"{ordinal}-{side}"
-    scratch = gate.inside(output / "tmp" / group / name)
+    scratch = gate.inside(output / "tmp" / group / name, workspace)
     scratch.mkdir(parents=True)
     perf_csv = scratch / "perf.csv"
     perf = ["perf", "stat", "-x;", "--no-scale", "-o", str(perf_csv)]
@@ -169,6 +170,8 @@ def run(args, output, paths, group, ordinal, side, siblings, observe):
         events = ("instructions:u", *(f"{event}:u" for event in MISS_GROUPS[group]))
         perf += ["-e", "{" + ",".join(events) + "}"]
     launch = gate.launch_metadata()
+    if executable is not None:
+        launch["prefix"] += ["--exec", str(executable), "--"]
     prefix = ["timeout", "--signal=KILL", "300s", "/usr/bin/time", "-f", "%e",
               "-o", str(scratch / "wall.txt"), "taskset", "-c", str(args.cpu), *perf,
               "--", *launch["prefix"], "stdbuf", "-oL", "-eL"]
@@ -188,8 +191,9 @@ def run(args, output, paths, group, ordinal, side, siblings, observe):
             subprocess.run(command, cwd=gate.ROOT, env=environment(), stdout=stream,
                            stderr=subprocess.STDOUT, check=True)
         *endpoint, host_s = read_run_endpoint(log)
-        if tuple(endpoint) != EXPECTED[side]:
-            raise ValueError(f"{log}: endpoint {endpoint} differs from {EXPECTED[side]}")
+        expected = EXPECTED[side] if expected_endpoint is None else expected_endpoint
+        if tuple(endpoint) != expected:
+            raise ValueError(f"{log}: endpoint {endpoint} differs from {expected}")
         launch_line = re.search(r"^\[F48 launch\].*$", log.read_text(), re.M)
         if not launch_line:
             raise ValueError(f"{log}: missing F48 launch evidence")
@@ -230,33 +234,37 @@ def compare(grh, gsim):
     return grh / gsim if gsim else None
 
 
-def summarize_pipeline(report):
+def summarize_pipeline(report, sides=("grh", "gsim"), runs=2):
     metrics = {}
     for group, rows in report["groups"].items():
-        if len(rows) != 4:
+        if len(rows) != runs * len(sides):
             continue
         for name in PIPELINE[group]:
-            sides = {}
-            for side in ("grh", "gsim"):
+            estimates = {}
+            for side in sides:
                 selected = [row for row in rows if row["side"] == side]
-                sides[side] = {
+                estimates[side] = {
                     "share": statistics.mean(row["share"][name] for row in selected),
                     "cycles": statistics.mean(row["category_cycles"][name] for row in selected),
                 }
-            metrics[name] = {**sides, "grh_minus_gsim_cycles": sides["grh"]["cycles"] - sides["gsim"]["cycles"]}
+            if "gsim" in estimates:
+                estimates["grh_minus_gsim_cycles"] = estimates["grh"]["cycles"] - estimates["gsim"]["cycles"]
+            metrics[name] = estimates
     for parent, group in PARENTS.items():
         if all(name in metrics for name in PIPELINE[group]):
             names = PIPELINE[group]
             metrics[parent] = {
                 side: {field: sum(metrics[name][side][field] for name in names) for field in ("share", "cycles")}
-                for side in ("grh", "gsim")
+                for side in sides
             }
-            metrics[parent]["grh_minus_gsim_cycles"] = sum(metrics[name]["grh_minus_gsim_cycles"] for name in names)
+            if "gsim" in sides:
+                metrics[parent]["grh_minus_gsim_cycles"] = sum(
+                    metrics[name]["grh_minus_gsim_cycles"] for name in names)
     report["metrics"] = metrics
     if len(metrics) == len(FORMULAS) + len(PARENTS):
         report["level1_share_sum"] = {
             side: sum(metrics[name][side]["share"] for name in (*PARENTS, "smt_contention"))
-            for side in ("grh", "gsim")
+            for side in sides
         }
 
 

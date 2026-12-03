@@ -94,8 +94,8 @@ def historical():
 
 
 @contextmanager
-def measurement_locks(lock):
-    fd = os.open(gate.WORK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def measurement_locks(lock, workspace=gate.WORK):
+    fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         gate.lock_fd(fd)
         with lock.open("rb") as cpu_lock:

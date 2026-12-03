@@ -148,9 +148,10 @@ def indexed_samples(samples, binary, sources):
     return groups, totals, missing
 
 
-def summarize(samples, metadata, binary, model):
+def summarize(samples, metadata, binary, model, *, classifier=None):
     from branch_classify import COMPILER_LOGIC, CONSTRUCTS, DIRTY_SCAN, GROUP_LOOP, classify_source
 
+    classifier = classifier or classify_source
     sources = model_sources(model)
     groups, constructs, missing = indexed_samples(samples, binary, sources)
     pending_owners = defaultdict(set)
@@ -175,7 +176,7 @@ def summarize(samples, metadata, binary, model):
                 constructs[UNMAPPED].update(dict(enumerate(counts)))
                 missing.update(dict(enumerate(counts)))
                 continue
-            category, shape = classify_source(lines, location.line, location.function, file)
+            category, shape = classifier(lines, location.line, location.function, file)
             if category == GROUP_LOOP and address == dirty_word_pc and shape.startswith("while (pending)"):
                 category = DIRTY_SCAN
             constructs[category].update(dict(enumerate(counts)))
@@ -248,7 +249,8 @@ def markdown(report):
     raw_counts = Counter()
     for record in report["records"]:
         raw_counts.update(record["sample_counts"])
-    lines = [f"# F48 {report['round']} conditional branch attribution", "", report["mechanism"], "",
+    lines = [f"# {report.get('project', 'F48')} {report['round']} conditional branch attribution", "",
+             report["mechanism"], "",
              f"Frontier and line-table build ELF `.text` SHA-256 `{report['text_section']['sha256']}` "
              f"over {count(report['text_section']['size_bytes'])} bytes.",
              f"The scaling totals are {count(report['conditional_branches_total'])} retired conditional "
@@ -314,22 +316,30 @@ def main():
         prepare(build, model, frontier)
         return
 
+    measure_constructs(args.round, output, build, frontier, args.cpu, args.lock, args.rtl)
+
+
+def measure_constructs(round_id, output, build, frontier, cpu, lock, rtl, *, workspace=gate.WORK,
+                       classifier=None, **collect_options):
     from branch_record import collect
 
     start = time.monotonic()
+    model = frontier / "model"
     binary = build_binary(build)
     frontier_binary = build_binary(frontier)
     section = text_section(binary)
     if section != text_section(frontier_binary):
         raise ValueError("Line-table build has different ELF .text bytes from the frontier")
-    samples, metadata = collect(binary, frontier_binary, output, args.cpu, args.lock, args.rtl)
+    gate.publish(output / "line-table-text.json", section, workspace=workspace)
+    samples, metadata = collect(binary, frontier_binary, output, cpu, lock, rtl,
+                                workspace=workspace, **collect_options)
     print(f"Attributing {len(samples):,} sampled address buckets", flush=True)
-    attribution = summarize(samples, metadata, binary, model)
-    report = {"round": args.round, "frontier": str(frontier), "text_section": section,
-              "cpu": args.cpu, **metadata, **attribution,
+    attribution = summarize(samples, metadata, binary, model, classifier=classifier)
+    report = {"project": workspace.name, "round": round_id, "frontier": str(frontier), "text_section": section,
+              "cpu": cpu, **metadata, **attribution,
               "measurement_elapsed_seconds": round(time.monotonic() - start, 3)}
-    gate.publish(output / "mispredict-constructs.json", report)
-    pending = gate.inside(output / "mispredict-constructs.md.pending")
+    gate.publish(output / "mispredict-constructs.json", report, workspace=workspace)
+    pending = gate.inside(output / "mispredict-constructs.md.pending", workspace)
     pending.write_text(markdown(report))
     pending.replace(output / "mispredict-constructs.md")
     print(output / "mispredict-constructs.md", flush=True)
