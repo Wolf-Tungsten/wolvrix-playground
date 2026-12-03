@@ -1,0 +1,12 @@
+{
+  "measurement_cpu": 2,
+  "noise_floor_pct": null,
+  "sentinel_spread_limit_pct": null,
+  "icache_fill_event": "ic_cache_fill_sys:u",
+  "stages": {
+    "A": {"runs": 5, "improvement_pct": 3},
+    "B": {"runs": 6, "improvement_pct": 2},
+    "C": {"runs": 8, "improvement_pct": 1},
+    "D": {"runs": 8, "improvement_pct": null}
+  }
+}

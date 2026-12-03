@@ -2,13 +2,13 @@ F49_MEASURE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(F49_MEASURE_DIR)/Makefile
 .DEFAULT_GOAL := r00c-attribute
 
-F49_MEASURE_ROUND := $(F49_WORK)/rounds/R00c
-F49_MEASURE_OUTPUT := $(F49_MEASURE_ROUND)/codex
-F49_MEASURE_FRONTIER := $(F49_WORK)/frontier/complete
-F49_MEASURE_BASELINE := $(F49_WORK)/rounds/R00b/baseline.json
+F49_MEASURE_ROUND ?= $(F49_WORK)/rounds/R00g
+F49_MEASURE_OUTPUT ?= $(F49_MEASURE_ROUND)/codex
+F49_MEASURE_FRONTIER ?= $(F49_WORK)/frontier/complete
+F49_MEASURE_BASELINE ?= $(F49_WORK)/rounds/R00f/baseline.json
 F49_LINE_TABLE_BUILD := $(F49_MEASURE_ROUND)/tmp/line-table-build
 F49_LINE_TABLE_LOG := $(F49_MEASURE_OUTPUT)/line-table-build
-F49_MEASURE_TOOL := PYTHONPATH="$(F48_SCRIPTS):$(SCRIPTS):$(ROOT)/scripts" "$(PYTHON)" "$(F49_MEASURE_DIR)/measurement.py"
+F49_MEASURE_TOOL := $(F49_ENV) PYTHONPATH="$(F48_SCRIPTS):$(SCRIPTS):$(ROOT)/scripts" "$(PYTHON)" "$(F49_MEASURE_DIR)/measurement.py"
 F49_MEASURE_ARGS := --round-dir "$(F49_MEASURE_ROUND)" --frontier "$(F49_MEASURE_FRONTIER)" \
     --baseline "$(F49_MEASURE_BASELINE)" --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_BUILD)"
 

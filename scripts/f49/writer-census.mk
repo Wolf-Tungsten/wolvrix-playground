@@ -1,10 +1,10 @@
 SHELL := /bin/bash
 F49_CENSUS_SCRIPTS := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 F49_CENSUS_ROOT := $(abspath $(F49_CENSUS_SCRIPTS)/../..)
-F49_CENSUS_WORK := $(F49_CENSUS_ROOT)/ptmp/firrtl-ingest/F49
-F49_CENSUS_ROUND := $(F49_CENSUS_WORK)/rounds/R00c
+F49_CENSUS_WORK ?= $(F49_CENSUS_ROOT)/ptmp/firrtl-ingest/F49
+F49_CENSUS_ROUND ?= $(F49_CENSUS_WORK)/rounds/R00g
 F49_CENSUS_OUTPUT ?= $(F49_CENSUS_ROUND)/p3
-F49_CENSUS_GRAPH ?= $(F49_CENSUS_WORK)/frozen/xiangshan_grhsim.json
+F49_CENSUS_GRAPH ?= $(F49_CENSUS_WORK)/frozen/complete/xiangshan_grhsim.json
 F49_CENSUS_MODEL ?= $(F49_CENSUS_WORK)/frontier/complete/model
 F49_CENSUS_EXECUTIONS ?= $(F49_CENSUS_ROUND)/codex/counting-writers.tsv
 PYTHON ?= $(F49_CENSUS_ROOT)/.venv/bin/python

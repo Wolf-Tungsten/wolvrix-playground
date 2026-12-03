@@ -1,20 +1,42 @@
 F49_SCRIPTS := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 F48_SCRIPTS := $(abspath $(F49_SCRIPTS)/../f48)
+F49_WORK ?= $(ROOT)/ptmp/firrtl-ingest/F49
+F49_ROUNDS_DIR ?= $(F49_WORK)/rounds
+F49_INPUTS ?= $(F49_WORK)/inputs
+F49_IDENTITY ?= $(F49_WORK)/identity.json
+F49_FROZEN ?= $(F49_WORK)/frozen/complete
+F49_SINGLE_CLOCK_FROZEN ?= $(F49_WORK)/frozen/single-clock
+F49_REFERENCE ?= $(F49_WORK)/reference/complete
+F49_SINGLE_CLOCK_REFERENCE ?= $(F49_WORK)/reference/single-clock
+F49_GENERATED_SRC ?= $(F49_INPUTS)/generated-src/grh
+F49_SINGLE_CLOCK_HARNESS ?= $(F49_INPUTS)/harness-inputs
+GRH_BUILD ?= $(F49_WORK)/frontier/single-clock
+GSIM_BUILD ?= $(F49_WORK)/gsim
+RTL_BUILD ?= $(F49_INPUTS)/rtl-build
+F49_GSIM_LOG ?= $(GSIM_BUILD)/coremark-50k.log
+F49_GSIM_REFERENCE ?= $(GSIM_BUILD)/coremark-50k.json
+LOCK ?= $(F49_WORK)/locks/cpu$(CPU).lock
+CPU ?= $(shell "$(PYTHON)" "$(F49_SCRIPTS)/machine.py" --measurement-cpu)
+BUILD_CPUS ?= $(shell "$(PYTHON)" "$(F49_SCRIPTS)/machine.py" --exclude "$(CPU)")
+JOBS ?= 12
 include $(F49_SCRIPTS)/../f47/Makefile
 .DEFAULT_GOAL := r00a-generate
 
-F49_WORK := $(ROOT)/ptmp/firrtl-ingest/F49
-F48_WORK := $(ROOT)/ptmp/firrtl-ingest/F48
-F49_ROUND := $(F49_WORK)/rounds/R00a
-F49_BUILD := $(F49_WORK)/builds/R00
-F49_FROZEN := $(F49_WORK)/frozen
-F49_LOG := $(F49_ROUND)/codex
+F49_ROUND ?= $(F49_WORK)/rounds/R00f
+F49_BUILD ?= $(F49_WORK)/frontier/complete
+F49_LOG ?= $(F49_ROUND)/codex
 F49_COMPILER_DIR := $(F49_ROUND)/tmp/compiler
 F49_COMPILER_PACKAGE := $(F49_COMPILER_DIR)/compiler-package
-F49_SOURCES ?= $(F49_ROUND)/event-sources.json
+F49_SOURCES ?= $(F49_INPUTS)/event-sources.json
+F49_SINGLE_CLOCK_SOURCES ?= $(F49_INPUTS)/single-clock-sources.json
 F49_REEMIT := $(F49_ROUND)/tmp/reemit
 F49_EMIT_SWITCHES := GRHSIM_CPP_DISABLE=inline-supernodes GRHSIM_CPP_ENABLE=commit-dirty-hints
-F49_PYTHON := PYTHONPATH="$(SCRIPTS):$(ROOT)/scripts" "$(PYTHON)"
+F49_ENV := F49_WORK="$(F49_WORK)" F49_ROUNDS_DIR="$(F49_ROUNDS_DIR)" F49_IDENTITY="$(F49_IDENTITY)" \
+    F49_REFERENCE="$(F49_REFERENCE)" F49_SINGLE_CLOCK_REFERENCE="$(F49_SINGLE_CLOCK_REFERENCE)" \
+    F49_GSIM_REFERENCE="$(F49_GSIM_REFERENCE)" \
+    F49_FROZEN="$(F49_FROZEN)" F49_SINGLE_CLOCK_FROZEN="$(F49_SINGLE_CLOCK_FROZEN)"
+F49_PYTHON := $(F49_ENV) PYTHONPATH="$(SCRIPTS):$(ROOT)/scripts" "$(PYTHON)"
+export F49_GENERATED_SRC F49_SINGLE_CLOCK_HARNESS F49_REFERENCE F49_SINGLE_CLOCK_REFERENCE
 
 .PHONY: r00a-compiler r00a-generate r00a-freeze r00a-reemit
 
@@ -33,6 +55,7 @@ r00a-generate:
 	    XS_FIRRTL_BUILD="$(F49_BUILD)" XS_LOG_DIR="$(F49_LOG)" RUN_ID=f49-r00a \
 	    XS_FIRRTL_STAGE_LOG="$(F49_LOG)/stages.jsonl" \
 	    XS_FIRRTL_SOURCES_MANIFEST="$(F49_SOURCES)" XS_FIRRTL_SIMULATION_MODEL=event \
+	    XS_FIRRTL_FLATTEN_THREADS="$(JOBS)" \
 	    XS_FIRRTL_GENERATION_TIMEOUT=30m XS_GRHSIM_MAX_SUPERNODE_NODES=64 XS_GRHSIM_MERGE_WHEN_SIZE=5 \
 	    XS_GRHSIM_ROUNDTRIP_VERIFY=0 XS_GRHSIM_INSPECTION_ARTIFACTS=0 $(F49_EMIT_SWITCHES) \
 	    > "$(F49_LOG)/generation.make.log" 2>&1
@@ -63,7 +86,6 @@ r00a-reemit:
 	    done; } > "$(F49_LOG)/reemit-first-differences.log"; \
 	    exit 1
 
-F49_XS := $(ROOT)/testcase/xiangshan
 F49_HARNESS := $(F49_BUILD)/harness-inputs
 F49_SIMULATOR := $(F49_BUILD)/emu/grhsim-compile/emu
 F49_PERF ?= 0
@@ -85,7 +107,7 @@ r00a-compile:
 	@mkdir -p "$(F49_BUILD)/tmp" "$(F49_LOG)"
 	+@$(MAKE) --no-print-directory -C "$(ROOT)" xs_firrtl_harness_inputs \
 	    PYTHON="$(PYTHON)" XS_FIRRTL_BUILD="$(F49_BUILD)" XS_FIRRTL_SOURCES_MANIFEST="$(F49_SOURCES)" \
-	    XS_FIRRTL_SIMULATION_MODEL=event XS_FIRRTL_HARNESS_SOURCE="$(F49_XS)/build/generated-src" \
+	    XS_FIRRTL_SIMULATION_MODEL=event XS_FIRRTL_HARNESS_SOURCE="$(F49_GENERATED_SRC)" \
 	    CC="$(F49_CC)" CXX="$(F49_CXX)" > "$(F49_LOG)/harness.make.log" 2>&1
 	@rm -f "$(F49_LOG)/compile-commands.time"
 	+@env TMPDIR="$(F49_BUILD)/tmp" \
@@ -105,7 +127,7 @@ r00a-compile:
 
 r00a-correctness:
 	@test -x "$(F49_SIMULATOR)"
-	@mkdir -p "$(F49_LOG)"
+	@mkdir -p "$(F49_LOG)" "$(dir $(LOCK))"
 	+@flock "$(LOCK)" $(F49_RUN) $(F49_COMMON_RUN) RUN_ID=f49-r00a XS_COMMIT_TRACE=1 \
 	    XS_EMU_PREFIX="timeout --signal=KILL 300s taskset -c $(CPU) stdbuf -oL -eL" \
 	    > "$(F49_LOG)/correctness.make.log" 2>&1
@@ -113,13 +135,13 @@ r00a-correctness:
 r00a-reference:
 	@$(F49_PYTHON) "$(F49_SCRIPTS)/reference.py" \
 	    --event-log "$(F49_LOG)/xs_grhsim_f49-r00a.log" \
-	    --gsim-log "$(WORK)/results/correctness/xs_gsim_f47-gsim.log" \
-	    --output "$(F49_WORK)/reference" --comparison "$(F49_LOG)/correctness-comparison.json" \
+	    --gsim-log "$(F49_GSIM_LOG)" \
+	    --output "$(F49_REFERENCE)" --comparison "$(F49_LOG)/correctness-comparison.json" \
 	    > "$(F49_LOG)/reference.log" 2>&1
 
 r00a-sizing:
 	@test -x "$(F49_SIMULATOR)"
-	@mkdir -p "$(F49_ROUND)/tmp"
+	@mkdir -p "$(F49_ROUND)/tmp" "$(F49_LOG)" "$(dir $(LOCK))"
 	+@set -e; \
 	    scratch=$$(mktemp -d "$(F49_ROUND)/tmp/run-XXXXXX"); \
 	    trap 'rm -rf -- "$$scratch"' EXIT; \
@@ -130,15 +152,17 @@ r00a-sizing:
 
 .PHONY: r00a-inventory
 r00a-inventory:
+	@mkdir -p "$(F49_ROUND)"
 	@"$(PYTHON)" "$(F49_SCRIPTS)/inventory.py" \
-	    --manifest "$(F49_SOURCES)" --from-manifest "$(R13)/frozen-sources.json" \
-	    --generated "$(F49_XS)/build/generated-src" --output "$(F49_ROUND)/inputs.json"
+	    --manifest "$(F49_SOURCES)" --from-manifest "$(F49_SINGLE_CLOCK_SOURCES)" \
+	    --generated "$(F49_GENERATED_SRC)" --output "$(F49_ROUND)/inputs.json"
 
 # F49 complete checkpoint re-emission shared by the initial frontier and rounds.
 F49_COMPLETE_BUILD ?= $(F49_WORK)/frontier/complete
-F49_COMPLETE_LOG ?= $(F49_WORK)/rounds/R00b/codex
+F49_COMPLETE_LOG ?= $(F49_LOG)
 F49_COMPLETE_PACKAGE ?= $(F49_COMPILER_PACKAGE)
 F49_COMPLETE_SOURCES ?= $(F49_SOURCES)
+export F49_COMPLETE_SOURCES
 
 .PHONY: complete-emit complete-compile
 complete-emit:
@@ -158,6 +182,7 @@ complete-compile:
 
 .PHONY: complete-trace
 complete-trace:
+	@mkdir -p "$(F49_COMPLETE_LOG)"
 	+@/usr/bin/time -v -o "$(F49_COMPLETE_LOG)/verify.time" \
 	    $(MAKE) --no-print-directory -f "$(F49_SCRIPTS)/Makefile" r00a-correctness \
 	    F49_BUILD="$(F49_COMPLETE_BUILD)" F49_LOG="$(F49_COMPLETE_LOG)"
@@ -170,12 +195,13 @@ RUNS ?= 8
 .PHONY: complete-compare complete-verify r00b-reemit-compare
 complete-compare:
 	@$(F49_PYTHON) "$(F49_SCRIPTS)/models.py" verify-complete \
-	    "$(F49_COMPLETE_LOG)/xs_grhsim_f49-r00a.log" "$(F49_WORK)/reference" \
+	    "$(F49_COMPLETE_LOG)/xs_grhsim_f49-r00a.log" "$(F49_REFERENCE)" \
 	    "$(F49_COMPLETE_LOG)/correctness-comparison.json"
 
 complete-verify: complete-trace complete-compare
 
 r00b-reemit-compare:
+	@mkdir -p "$(F49_COMPLETE_LOG)"
 	@$(F49_PYTHON) "$(F49_SCRIPTS)/models.py" compare-sources \
 	    "$(F49_WORK)/frontier/complete/model" "$(F49_COMPLETE_BUILD)/model" \
 	    "$(F49_COMPLETE_LOG)/determinism.json"

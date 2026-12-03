@@ -21,6 +21,7 @@ TUNING_COMPUTE_INLINE_MAX_LINES ?=
 TUNING_PAIR_OUTPUT ?= $(CANDIDATE)/paired
 TUNING_PERF_BASELINE ?= $(R13)
 TUNING_PERF_BASELINE_CORRECTNESS ?= $(WORK)/results/correctness/comparison.json
+TUNING_HARNESS ?= $(R13)/harness-inputs
 TUNING_NO_PGO := PGO_WORKLOAD= PGO_CFLAGS= PGO_LDFLAGS= PGO_BOLT=0
 TUNING_LIMITS := GRHSIM_REEMIT_MAX_TU_BYTES=16777216 GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES=34359738368 \
     GRHSIM_REEMIT_INSPECTION_ARTIFACTS=0
@@ -73,8 +74,8 @@ tuning-compile:
 	    /usr/bin/time -v -o "$(CANDIDATE)/compile-resources.log" taskset -c "$(BUILD_CPUS)" \
 	    $(MAKE) --no-print-directory -C "$(ROOT)" -j$(JOBS) _xs_grhsim_build_emu \
 	    XS_GRHSIM_BUILD="$(CANDIDATE)" XS_GRHSIM_EMIT_CPP_DIR="$(CANDIDATE)/model" \
-	    XS_DIFFTEST_GEN_DIR="$(R13)/harness-inputs/generated-src" \
-	    THIS_MAKEFILE="$(R13)/harness-inputs/build-identity.json" \
+	    XS_DIFFTEST_GEN_DIR="$(TUNING_HARNESS)/generated-src" \
+	    THIS_MAKEFILE="$(TUNING_HARNESS)/build-identity.json" \
 	    XS_VM_BUILD_JOBS="$(JOBS)" GRHSIM_MODEL_MAKE_J= EMU_THREADS=0 \
 	    EMU_OPTIMIZE="-std=c++20 -O3 -march=native -fno-strict-aliasing" \
 	    WOLVRIX_GRHSIM_PERF="$(TUNING_PERF)" WOLVRIX_GRHSIM_SN_TIMING="$(TUNING_SN_TIMING)" $(TUNING_NO_PGO) \

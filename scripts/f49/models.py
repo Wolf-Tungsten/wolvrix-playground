@@ -2,25 +2,27 @@
 
 import argparse
 import filecmp
+import os
 from pathlib import Path
 import shlex
 import subprocess
 import time
 
 from coremark_trace import Trace, compare_uart, first_mismatch
+from metrics import WORK
 from reference import F41_ENDPOINT, read_coremark
-from run_perf import EXPECTED, digest, environment, save
-from tuning import partition, read, verify_correctness
+from run_perf import digest, environment, save
+from tuning import partition, read
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = ROOT / "ptmp/firrtl-ingest/F49"
-FROZEN = WORK / "frozen"
-SINGLE_CLOCK_FROZEN = WORK.parent / "F48/frozen-cap64"
+FROZEN = Path(os.environ.get("F49_FROZEN", WORK / "frozen/complete"))
+SINGLE_CLOCK_FROZEN = Path(os.environ.get("F49_SINGLE_CLOCK_FROZEN", WORK / "frozen/single-clock"))
 CHECKPOINT = "xiangshan_grhsim.json"
 GENERATION_IDENTITY = "generation-identity.json"
 PARTITION_STATS = ("compute_supernodes", "compute_data_dag_edges", "compute_dependency_dag_edges")
 PARTITION_MEMBERS = ("ordinal", "partition", "operation_symbols")
+NO_PGO = {"PGO_WORKLOAD": "", "PGO_CFLAGS": "", "PGO_LDFLAGS": "", "PGO_BOLT": "0"}
 
 
 def generated_files(path):
@@ -76,18 +78,20 @@ def verify_complete_partition(frontier, candidate):
     return report
 
 
-def verify_complete(log, reference, evidence):
-    """Compare every commit and UART observation with the frozen event run."""
+def verify_model(log, reference, evidence):
+    """Compare every trace record, UART observation and endpoint with the frozen run."""
     accepted = read(reference / "coremark-50k.json")
     metadata, traces, _, summary = read_coremark(log)
-    difference = first_mismatch([Trace(**row) for row in accepted["trace"]], traces,
-                                lambda row: row)
-    uart = compare_uart(accepted["uart"], metadata["uart"])
+    reference_trace = accepted.get("trace")
+    reference_uart = accepted.get("uart")
+    if reference_trace is None:
+        reference_trace = read(reference / "commits.json")
+    if reference_uart is None:
+        reference_uart = read(reference / "uart.json")
+    difference = first_mismatch([Trace(**row) for row in reference_trace], traces, lambda row: row)
+    uart = compare_uart(reference_uart, metadata["uart"])
     endpoint = [summary["endpoint"][key] for key in F41_ENDPOINT]
     matches = (all(summary[key] == accepted[key] for key in summary)
-               and summary["endpoint"] == F41_ENDPOINT
-               and summary["commit_records"] == 72349
-               and summary["uart_observations"] == 35
                and summary["difftest"] is True
                and difference is None and uart["text_matches"]
                and uart["first_observation_difference"] is None)
@@ -96,7 +100,7 @@ def verify_complete(log, reference, evidence):
               "uart_comparison": uart, "correctness_ok": matches}
     save(evidence, report)
     if not matches:
-        raise ValueError(f"{log}: complete model differs from the frozen CoreMark reference; see {evidence}")
+        raise ValueError(f"{log}: model differs from the frozen CoreMark reference; see {evidence}")
     print(f"Verified {summary['commit_records']:,} commit records and "
           f"{summary['uart_observations']} UART observations; endpoint {endpoint}")
     return report
@@ -104,7 +108,7 @@ def verify_complete(log, reference, evidence):
 
 def run_target(args, output, report, target, variables, logs):
     log = output / f"{target.removeprefix('_f49-')}.log"
-    command = [*args.make, target, *(f"{key}={value}" for key, value in variables.items())]
+    command = [*args.make, target, *(f"{key}={value}" for key, value in (variables | NO_PGO).items())]
     entry = {"step": target, "log": str(log), "logs": [str(path) for path in logs]}
     report["steps"].append(entry)
     start = time.monotonic()
@@ -126,69 +130,69 @@ def run_target(args, output, report, target, variables, logs):
 
 
 def build_candidates(args, output, candidate, frontiers, report):
-    """Emit both models, then compile and verify the sides requiring measurement."""
+    """Emit the available models, then compile and verify each changed side."""
     complete = candidate / "complete"
     single_clock = candidate / "single-clock"
     compiler = candidate / "tmp/compiler"
     complete_logs = output / "complete"
-    complete_logs.mkdir()
     common = {"F49_CANDIDATE": candidate}
     complete_args = {**common, "F49_COMPLETE_BUILD": complete, "F49_COMPLETE_LOG": complete_logs,
                      "F49_COMPLETE_PACKAGE": compiler / "compiler-package"}
-    validation = report.setdefault("validation", {"complete": {}, "single-clock": {}})
+    validation = report.setdefault("validation", {model: {} for model in frontiers})
 
     run_target(args, output, report, "_f49-candidate-compiler", common, (compiler / "install.log",))
-    run_target(args, output, report, "complete-emit", complete_args, (complete_logs / "reemit.make.log",))
-    validation["complete"]["partition"] = verify_complete_partition(frontiers["complete"], complete)
+    if "complete" in frontiers:
+        complete_logs.mkdir()
+        run_target(args, output, report, "complete-emit", complete_args, (complete_logs / "reemit.make.log",))
+        validation["complete"]["partition"] = verify_complete_partition(frontiers["complete"], complete)
+    if "single-clock" in frontiers:
+        run_target(args, output, report, "_f49-single-clock-emit", common, (single_clock / "generate.log",))
+        partition(frontiers["single-clock"], single_clock, SINGLE_CLOCK_FROZEN / CHECKPOINT)
+        validation["single-clock"]["partition"] = read(single_clock / "partition.json")
 
-    run_target(args, output, report, "_f49-single-clock-emit", common, (single_clock / "generate.log",))
-    partition(frontiers["single-clock"], single_clock, SINGLE_CLOCK_FROZEN / CHECKPOINT)
-    validation["single-clock"]["partition"] = read(single_clock / "partition.json")
-    comparison = compare_sources(frontiers["single-clock"] / "model", single_clock / "model")
-    save(output / "single-clock-source-comparison.json", comparison)
-    validation["single-clock"]["sources"] = comparison
+    unchanged = []
+    for model, frontier in frontiers.items():
+        comparison = compare_sources(frontier / "model", candidate / model / "model")
+        save(output / f"{model}-source-comparison.json", comparison)
+        validation[model]["sources"] = comparison
+        if comparison["identical"]:
+            unchanged.append(model)
+        print(f"{output.name}: {model} generated sources are "
+              f"{'unchanged' if comparison['identical'] else 'changed'}", flush=True)
     report["partition_ok"] = True
-    report["single_clock_unchanged"] = comparison["identical"]
-    print(f"{output.name}: single-clock generated sources are "
-          f"{'unchanged' if comparison['identical'] else 'changed'}", flush=True)
+    report["unchanged"] = unchanged
 
-    run_target(args, output, report, "complete-compile", complete_args, (complete_logs / "compile.make.log",))
-    evidence = complete_logs / "correctness-comparison.json"
-    run_target(args, output, report, "complete-verify", complete_args,
-               (complete_logs / "correctness.make.log", evidence))
-    validation["complete"]["correctness"] = read(evidence)
-
-    if not comparison["identical"]:
+    if "complete" in frontiers and "complete" not in unchanged:
+        run_target(args, output, report, "complete-compile", complete_args,
+                   (complete_logs / "compile.make.log",))
+        evidence = complete_logs / "correctness-comparison.json"
+        run_target(args, output, report, "complete-verify", complete_args,
+                   (complete_logs / "correctness.make.log", evidence))
+        validation["complete"]["correctness"] = read(evidence)
+    if "single-clock" in frontiers and "single-clock" not in unchanged:
         run_target(args, output, report, "_f49-single-clock-compile", common, (single_clock / "compile.log",))
         single_correctness = single_clock / "correctness"
         run_target(args, output, report, "_f49-single-clock-verify", common, (single_correctness / "grh.make.log",))
         evidence = single_correctness / "comparison.json"
-        verify_correctness(evidence)
-        _, _, _, summary = read_coremark(single_correctness / "xs_grhsim_f47-grh.log")
-        endpoint = [summary["endpoint"][key] for key in F41_ENDPOINT]
-        if (tuple(endpoint) != EXPECTED["grh"] or summary["commit_records"] != 72349
-                or summary["uart_observations"] != 35 or summary["difftest"] is not True):
-            raise ValueError(f"{evidence}: invalid single-clock CoreMark endpoint or record count")
-        validation["single-clock"]["correctness"] = {
-            **summary, "correctness_ok": True, "evidence": str(evidence), "endpoint_values": endpoint,
-        }
+        validation["single-clock"]["correctness"] = read(evidence)
     report["correctness_ok"] = True
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    verify = commands.add_parser("verify-complete")
-    verify.add_argument("log", type=Path)
-    verify.add_argument("reference", type=Path)
-    verify.add_argument("evidence", type=Path)
+    for action in ("verify-complete", "verify-single-clock"):
+        verify = commands.add_parser(action)
+        verify.add_argument("log", type=Path)
+        verify.add_argument("reference", type=Path)
+        verify.add_argument("evidence", type=Path)
     compare = commands.add_parser("compare-sources")
     compare.add_argument("frontier", type=Path)
     compare.add_argument("candidate", type=Path)
     compare.add_argument("evidence", type=Path)
     args = parser.parse_args()
-    if args.action == "verify-complete":
-        verify_complete(args.log, args.reference, args.evidence)
+    if args.action.startswith("verify-"):
+        verify_model(args.log, args.reference, args.evidence)
     else:
         save(args.evidence, compare_sources(args.frontier, args.candidate))
 

@@ -14,7 +14,7 @@ import branch_classify
 import gate
 import measure_pmu
 from noise import measurement_locks
-from metrics import COMPLETE_ENDPOINT, WORK, hashes, measure, summarize
+from metrics import WORK, hashes, measure, reference_endpoint, summarize
 from tuning import binary, read
 
 
@@ -72,20 +72,21 @@ def log_step(args, name, steps):
 
 def attribute(args, output, path, baseline):
     steps = []
+    endpoint = reference_endpoint("complete")
     stat_args = SimpleNamespace(root=gate.ROOT, cpu=args.cpu, rtl=args.rtl, grh=path,
                                 output=output / "attribute-stat")
     with measurement_locks(args.lock, WORK):
         with log_step(args, "P2 attribute stat", steps):
             gate.quiet()
             row = gate.run_one(stat_args, 1, "grh", "l1i", "complete", events=(L1I,),
-                               fresh_copy=True, workspace=WORK, expected_endpoint=COMPLETE_ENDPOINT)
+                               fresh_copy=True, workspace=WORK, expected_endpoint=endpoint)
         with log_step(args, "P2 attribute record", steps):
             with gate.private_executable(path, WORK) as private:
                 launch = gate.launch_metadata()
                 launch["prefix"] += ["--exec", str(private), "--"]
                 recording = attribution.record_profile(stat_args, output, "profile-complete", EVENTS,
                                                        workspace=WORK, launch=launch,
-                                                       expected_endpoint=COMPLETE_ENDPOINT)
+                                                       expected_endpoint=endpoint)
     with log_step(args, "P2 attribute scale", steps):
         counts, totals, samples = attribution.classify_samples(
             output / recording["samples"], EVENTS, classes=CATEGORIES, classify=symbol_class)
@@ -111,6 +112,7 @@ def attribute(args, output, path, baseline):
 
 def topdown(args, output, path):
     steps = []
+    endpoint = reference_endpoint("complete")
     report = {"binary": str(path), "sha256": gate.digest(path), "cpu": args.cpu,
               "formulas": measure_pmu.FORMULAS, "groups": {}, "steps": steps,
               "conversion": "Per-run slot share times that run's user cycles."
@@ -131,7 +133,7 @@ def topdown(args, output, path):
                 with gate.private_executable(path, WORK) as private:
                     row, _ = measure_pmu.run(
                         args, output, {"frontier": path, "gsim": None}, group, 1, "grh", siblings,
-                        False, workspace=WORK, executable=private, expected_endpoint=COMPLETE_ENDPOINT)
+                        False, workspace=WORK, executable=private, expected_endpoint=endpoint)
                 report["groups"][group] = [row]
                 measure_pmu.summarize_pipeline(report, sides=("grh",), runs=1)
             publish(target, report)
@@ -191,7 +193,7 @@ def ibs(args, output):
     with log_step(args, "P2 IBS branch constructs", []):
         measure_constructs(args.round_dir.name, output, args.candidate, args.frontier,
                            args.cpu, args.lock, args.rtl, workspace=WORK,
-                           expected_endpoint=COMPLETE_ENDPOINT, classifier=event_construct)
+                           expected_endpoint=reference_endpoint("complete"), classifier=event_construct)
 
 
 def line_table_check(args, output, path):
@@ -210,10 +212,12 @@ def main():
     parser.add_argument("action", choices=("attribute", "topdown", "screen", "ibs", "line-table-check"))
     for name in ("round-dir", "frontier", "baseline", "lock", "rtl"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--cpu", type=int, choices=(2,), required=True)
+    parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--label")
     args = parser.parse_args()
+    if args.cpu not in os.sched_getaffinity(0):
+        parser.error(f"measurement CPU {args.cpu} is offline or outside the cpuset")
     output = gate.inside(args.round_dir / "codex", WORK)
     scratch = gate.inside(args.round_dir / "tmp", WORK)
     scratch.mkdir(exist_ok=True)

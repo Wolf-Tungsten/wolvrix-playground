@@ -2,7 +2,7 @@ F49_COUNT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(F49_COUNT_DIR)/Makefile
 .DEFAULT_GOAL := r00c-counting
 
-F49_COUNT_ROUND := $(F49_WORK)/rounds/R00c
+F49_COUNT_ROUND ?= $(F49_WORK)/rounds/R00g
 F49_COUNT_OUTPUT ?= $(F49_COUNT_ROUND)/codex
 F49_COUNT_BUILD ?= $(F49_COUNT_ROUND)/tmp/counting
 F49_COUNT_INPUT ?= $(F49_WORK)/frontier/complete
@@ -42,7 +42,7 @@ r00c-counting-run: $(F49_COUNT_BIN)
 
 r00c-counting-summary: r00c-counting-run
 	@$(F49_PYTHON) "$(F49_COUNT_DIR)/models.py" verify-complete \
-	    "$(F49_COUNT_LOG)/xs_grhsim_f49-r00c-counting.log" "$(F49_WORK)/reference" "$(F49_COUNT_LOG)/correctness.json"
+	    "$(F49_COUNT_LOG)/xs_grhsim_f49-r00c-counting.log" "$(F49_REFERENCE)" "$(F49_COUNT_LOG)/correctness.json"
 	@$(F49_COUNT_TOOL) summarize "$(F49_COUNT_LOG)" "$(F49_COUNT_OUTPUT)"
 	@$(F49_COUNT_TOOL) sibling-calls "$(F49_COUNT_INPUT)/model" "$(F49_COUNT_OUTPUT)"
 	@date '+%FT%T%z R00c census summary complete' >> "$(F49_COUNT_ROUND)/timeline.log"
