@@ -1,7 +1,10 @@
 """Judge single-clock GRH changes using the F47 XiangShan workflow."""
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager, redirect_stdout
+from itertools import groupby
+import math
 import os
 from pathlib import Path
 import re
@@ -25,7 +28,7 @@ FRONTIER = WORK / "frontier"
 CANDIDATE = WORK / "candidate"
 INITIAL_FRONTIER = WORK.parent / "F47/tuning/tiered-work/array-512"
 GSIM_SHA256 = "9af3d4e086ea46c2a337689a8e60e3d02a45b772983dd381693aced9c399927d"
-STAGE_RUNS = {"A": 2, "B": 3, "C": 5}
+STAGE_RUNS = {"A": 4, "B": 6, "C": 8}
 STAGE_IMPROVEMENT_PCT = {"A": 1.5, "B": 1.0, "C": 0.5}
 MIN_FREE_BYTES = 30_000_000_000
 # Linux's initial PID namespace has a fixed nsfs inode. A nested ps can succeed
@@ -154,8 +157,41 @@ def launch_metadata():
             "stack_limit_bytes": STACK_LIMIT_BYTES}
 
 
-def run_one(args, ordinal, design, group, label=None, *, events=None):
+@contextmanager
+def private_executable(source):
+    scratch = inside(WORK / "tmp")
+    scratch.mkdir(exist_ok=True)
+    if scratch.stat().st_dev != source.stat().st_dev:
+        raise ValueError(f"Simulator and F48 scratch must share a filesystem: {source}, {scratch}")
+    with TemporaryDirectory(prefix="run-", dir=scratch) as directory:
+        executable = Path(directory) / "emu"
+        with source.open("rb") as original, executable.open("xb") as copy:
+            shutil.copyfileobj(original, copy, length=1024 * 1024)
+        shutil.copymode(source, executable)
+        yield executable
+
+
+def run_one(args, ordinal, design, group, label=None, *, events=None,
+            executable=None, env_overrides=None, fresh_copy=False):
+    if fresh_copy:
+        if executable is not None or env_overrides:
+            raise ValueError("Fresh-copy runs use the gate's executable and environment")
+        source = args.gsim if design == "gsim" else args.grh
+        with private_executable(source) as private:
+            return run_executable(args, ordinal, design, group, label, events, private, {}, True)
+    return run_executable(args, ordinal, design, group, label, events,
+                          executable, env_overrides or {}, False)
+
+
+def run_executable(args, ordinal, design, group, label, events, executable, env_overrides, fresh_copy):
     launch = launch_metadata()
+    if executable is not None:
+        overrides = [f"{key}={value}" for key, value in env_overrides.items()]
+        launch["prefix"] += ["--exec", str(executable), *overrides, "--"]
+        launch["executable"] = str(executable)
+        launch["fresh_copy"] = fresh_copy
+    elif env_overrides:
+        raise ValueError("Environment overrides require an execution path")
     return run_perf.run_one(args, ordinal, design, group, label, events=events,
                             launch_prefix=launch["prefix"], launch=launch)
 
@@ -176,7 +212,8 @@ def measure(args, output, paths, sides, runs, expected_hashes, batches):
     root.mkdir(exist_ok=True)
     raw_batch = root / f"batch-{len(list(root.iterdir())) + 1}"
     order = run_order(sides, runs)
-    batch = {"order": order, "runs": [], "complete": False, "launch": launch_metadata()}
+    batch = {"order": order, "runs": [], "complete": False, "launch": launch_metadata(),
+             "fresh_copies_used": True}
     batches.append(batch)
     if not args.lock.is_file():
         raise ValueError(f"Missing F47 CPU lock: {args.lock}")
@@ -193,7 +230,7 @@ def measure(args, output, paths, sides, runs, expected_hashes, batches):
                                        gsim=paths["gsim"], grh=paths.get(side))
             raw = raw_batch / "base" / f"{ordinal}-{side}"
             try:
-                row = run_one(run_args, ordinal, design, "base", side)
+                row = run_one(run_args, ordinal, design, "base", side, fresh_copy=True)
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 log_excerpt(raw / "make.log", sys.stdout)
                 raise ValueError(f"{error}\nRaw log: {raw / 'make.log'}") from error
@@ -223,6 +260,32 @@ def ratio(summary, lhs, rhs, metric):
     return summary[lhs][metric]["mean"] / summary[rhs][metric]["mean"]
 
 
+def mann_whitney(candidate, frontier):
+    n, m = len(candidate), len(frontier)
+    pooled = sorted((value, is_candidate) for is_candidate, values in (
+        (True, candidate), (False, frontier)) for value in values)
+    # Use integer doubled midranks so ties remain exact.
+    ranks, observed, start = [], 0, 1
+    for _, group in groupby(pooled, key=lambda sample: sample[0]):
+        tied = list(group)
+        rank = 2 * start + len(tied) - 1
+        ranks.extend([rank] * len(tied))
+        observed += rank * sum(is_candidate for _, is_candidate in tied)
+        start += len(tied)
+
+    # Count candidate labelings by rank sum, including each tied observation.
+    sums = [Counter({0: 1})] + [Counter() for _ in candidate]
+    for index, rank in enumerate(ranks, 1):
+        for size in range(min(index, n), 0, -1):
+            for subtotal, count in sums[size - 1].items():
+                sums[size][subtotal + rank] += count
+    center = n * (n + m + 1)
+    distance = abs(observed - center)
+    extreme = sum(count for total, count in sums[n].items() if abs(total - center) >= distance)
+    return {"u_candidate": (observed - n * (n + 1)) / 2,
+            "p_two_sided": extreme / math.comb(n + m, n), "method": "exact permutation"}
+
+
 def judge(frontier, candidate, stage, partition_ok, correctness_ok):
     if not (partition_ok and correctness_ok) or candidate["mean"] >= frontier["mean"]:
         return "reject"
@@ -246,6 +309,7 @@ def baseline(args, output):
         measure(args, output, paths, sides, args.runs, checksums, batches)
         summary = summarize(batches, sides)
     publish(report, {"cpu": args.cpu, "launch": launch_metadata(), "sha256": checksums,
+                     "fresh_copies_used": True,
                      "batches": batches, "summary": summary,
                      "grh_over_gsim": {key: ratio(summary, "frontier", "gsim", key)
                                        for key in (CYCLES, "wall_s")}, "steps": steps})
@@ -297,12 +361,15 @@ def run_round(args, output):
             raise ValueError("Extend requires a completed, verified measurement batch")
         if report["cpu"] != args.cpu:
             raise ValueError("Extend requires the original measurement CPU")
-        if report.get("launch") != launch_metadata():
+        if (report.get("launch") != launch_metadata() or report.get("fresh_copies_used") is not True
+                or any(batch["complete"] and batch.get("fresh_copies_used") is not True
+                       for batch in report["batches"])):
             raise ValueError("Extend requires measurements under the current launch policy")
     else:
         if verdict_path.exists():
             raise ValueError(f"Round already exists: {verdict_path}")
         report = {"stage": args.stage, "cpu": args.cpu, "launch": launch_metadata(),
+                  "fresh_copies_used": True,
                   "steps": [], "batches": [],
                   "partition_ok": False, "correctness_ok": False,
                   "thresholds": {"mean_improvement_pct": STAGE_IMPROVEMENT_PCT[args.stage],
@@ -347,6 +414,16 @@ def run_round(args, output):
                                    for side in ("frontier", "candidate"))
             report["candidate_minus_frontier"] = {key: candidate[key] - frontier[key] for key in frontier}
             report["candidate_vs_frontier_pct"] = percent_change(candidate, frontier)
+            reference_median = summary["frontier"][CYCLES]["median"]
+            median_delta = summary["candidate"][CYCLES]["median"] - reference_median
+            observations = {side: [row["counts"][CYCLES] for batch in report["batches"] if batch["complete"]
+                                   for row in batch["runs"] if row["side"] == side]
+                            for side in ("frontier", "candidate")}
+            report["informational_cycles"] = {
+                "candidate_minus_frontier_median": median_delta,
+                "candidate_vs_frontier_median_pct": 100 * median_delta / reference_median,
+                "mann_whitney": mann_whitney(observations["candidate"], observations["frontier"]),
+            }
             report["grh_over_gsim_cycles"] = {side: ratio(summary, side, "gsim", CYCLES) for side in sides[:2]}
             report["verdict"] = judge(summary["frontier"][CYCLES], summary["candidate"][CYCLES],
                                       report["stage"], report["partition_ok"], report["correctness_ok"])
@@ -481,7 +558,23 @@ def check():
                         probe.stderr):
         raise ValueError(f"Missing launch evidence: {probe.stderr}")
     with TemporaryDirectory(dir=WORK) as directory:
-        csv = Path(directory) / "perf.csv"
+        fixture = Path(directory)
+        source = fixture / "emu"
+        source.write_text("#!/bin/sh\nprintf '%s\\n' \"$0\" \"$F48_CHECK_PADDING\" \"$@\"\n")
+        source.chmod(0o700)
+        with private_executable(source) as first, private_executable(source) as second:
+            identities = {path.stat().st_ino for path in (source, first, second)}
+            if (len(identities) != 3 or any(path.read_bytes() != source.read_bytes()
+                                            for path in (first, second))):
+                raise ValueError("Expected independent byte-identical executable copies")
+            command = [*launch["prefix"], "--exec", str(first), "F48_CHECK_PADDING=pad", "--",
+                       "stdbuf", "-oL", "-eL", "./emu", "argument"]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            if result.stdout.splitlines() != [str(first), "pad", "argument"]:
+                raise ValueError(f"Unexpected private launch arguments: {result.stdout!r}")
+        if first.exists() or second.exists() or not source.exists():
+            raise ValueError("Private simulator copies were not cleaned up")
+        csv = fixture / "perf.csv"
         csv.write_text("0,,major-faults,123,100.00,\n0,,cpu-migrations,123,100.00,\n")
         events = ("major-faults", "cpu-migrations")
         counts, running = run_perf.read_run_counts(csv, events)
@@ -494,7 +587,21 @@ def check():
         raise ValueError(f"Unexpected wall summary: {summary['wall_s']}")
     if summary[CYCLES]["spread_pct"] != 0.0:
         raise ValueError(f"Unexpected zero counter summary: {summary[CYCLES]}")
-    print(f"PASS: {len(tests)} verdict, two interleaving, four process, launch, zero-count and median cases")
+    if STAGE_RUNS != {"A": 4, "B": 6, "C": 8}:
+        raise ValueError(f"Unexpected stage run counts: {STAGE_RUNS}")
+    for candidate, frontier, u, p in (
+        ((1, 2), (3, 4), 0, 1 / 3),
+        ((1, 4), (2, 3), 2, 1),
+        ((1, 1, 2), (2, 3, 3), 0.5, 0.2),
+        ((2, 3, 3), (1, 1, 2), 8.5, 0.2),
+        ((7,) * 8, (7,) * 8, 32, 1),
+        ((1,) * 16, (2,) * 16, 0, 2 / 601080390),
+    ):
+        result = mann_whitney(candidate, frontier)
+        if result["u_candidate"] != u or result["p_two_sided"] != p:
+            raise ValueError(f"Unexpected Mann–Whitney result: {result}")
+    print(f"PASS: {len(tests)} verdict, stage counts, interleaving, process, launch, fresh-copy, "
+          "zero-count, median and Mann–Whitney cases")
 
 
 def main():

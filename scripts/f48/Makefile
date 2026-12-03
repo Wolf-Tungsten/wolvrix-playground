@@ -1,4 +1,6 @@
 F48_SCRIPTS := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+FROZEN ?= $(F48_WORK)/frozen-cap32
+PARTITION_REFERENCE ?= $(FROZEN)
 include $(F48_SCRIPTS)/../f47/Makefile
 
 .DEFAULT_GOAL := check
@@ -30,6 +32,7 @@ check:
 	@PYTHONPYCACHEPREFIX="$(F48_WORK)/pycache" "$(PYTHON)" -m py_compile \
 	    "$(F48_SCRIPTS)/gate.py" "$(F48_SCRIPTS)/attribution.py" \
 	    "$(F48_SCRIPTS)/dispatch.py" "$(F48_SCRIPTS)/gap.py" "$(F48_SCRIPTS)/noise.py" \
+	    "$(F48_SCRIPTS)/placement.py" \
 	    "$(F48_SCRIPTS)/measure_pmu.py" "$(F48_SCRIPTS)/branch_record.py" \
 	    "$(F48_SCRIPTS)/branch_classify.py" "$(F48_SCRIPTS)/mispredict_constructs.py" \
 	    "$(F48_SCRIPTS)/static_counts.py" "$(F48_SCRIPTS)/construct_attribution.py" \
@@ -104,7 +107,8 @@ layout-after: # Preserve layout evidence before discarding R01.
 	    "$(F48_WORK)/candidate/model" "$(F48_ROUND)/layout-after.json"
 
 noise:
-	@$(F48_PYTHON) "$(F48_SCRIPTS)/noise.py" "$(ROUND)" $(F48_SAMPLING) $(if $(filter 1,$(RESUME)),--resume)
+	@$(F48_PYTHON) "$(F48_SCRIPTS)/noise.py" "$(ROUND)" $(F48_SAMPLING) \
+	    $(if $(filter 1,$(PLACEMENT)),--placement) $(if $(filter 1,$(RESUME)),--resume)
 
 gc:
 	@$(F48_GATE) gc

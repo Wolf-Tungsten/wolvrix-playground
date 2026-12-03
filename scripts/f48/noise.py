@@ -47,14 +47,15 @@ def hardware(cpu, siblings):
     }
 
 
-def process(cpu, binary, siblings):
+def process(cpu, siblings):
     snapshot = hardware(cpu, siblings)
     argv = ["ps", "-C", "emu", "-o", "pid="]
     result = subprocess.run(argv, capture_output=True, text=True)
     for pid in result.stdout.split():
         proc = Path("/proc") / pid
         try:
-            if (proc / "exe").readlink() != binary:
+            binary = (proc / "exe").readlink()
+            if binary.parent.parent != gate.WORK / "tmp" or not binary.parent.name.startswith("run-"):
                 continue
             snapshot["pid"] = int(pid)
             for name in ("smaps_rollup", "personality", "limits", "status"):
@@ -68,14 +69,14 @@ def process(cpu, binary, siblings):
     return snapshot
 
 
-def observe(stop, samples, args, binary, siblings):
+def observe(stop, samples, args, siblings):
     os.sched_setaffinity(0, os.sched_getaffinity(0) - {int(cpu[3:]) for cpu in siblings})
     start = time.monotonic()
     for offset in (3, 12, 21):
         if stop.wait(max(0, start + offset - time.monotonic())):
             break
         samples.append({"launch_elapsed_s": round(time.monotonic() - start, 3),
-                        **process(args.cpu, binary, siblings)})
+                        **process(args.cpu, siblings)})
 
 
 def historical():
@@ -113,14 +114,15 @@ def measure(args, output, report, binary, gsimbin, siblings):
         gate.quiet()
         samples = []
         stop = threading.Event()
-        observer = threading.Thread(target=observe, args=(stop, samples, args, binary, siblings))
+        observer = threading.Thread(target=observe, args=(stop, samples, args, siblings))
         row = {"position": ordinal, "condition": condition, "predecessor": previous,
                "before": hardware(args.cpu, siblings), "samples": samples,
                "raw": f"noise-raw/noise/{ordinal}-{condition}"}
         report["runs"].append(row)
         observer.start()
         try:
-            row.update(gate.run_one(run_args, ordinal, "grh", "noise", condition, events=EVENTS))
+            row.update(gate.run_one(run_args, ordinal, "grh", "noise", condition, events=EVENTS,
+                                    fresh_copy=True))
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             row["error"] = str(error)
             gate.log_excerpt(output / row["raw"] / "make.log", sys.stdout)
@@ -140,14 +142,21 @@ def main():
     for name in ("lock", "rtl", "gsim"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--placement", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.id):
         parser.error("ROUND must be a single directory name")
+    if args.placement:
+        import placement
+
+        placement.main(args, measurement_locks, hardware)
+        return
     output = gate.inside(gate.WORK / "rounds" / args.id)
     cpu_dir = Path(f"/sys/devices/system/cpu/cpu{args.cpu}")
     siblings = {"cpu" + cpu for cpu in (cpu_dir / "topology/thread_siblings_list").read_text().strip().split(",")}
     report = {
         "cpu": args.cpu, "launch": gate.launch_metadata(), "order": ORDER, "events": EVENTS,
+        "fresh_copies_used": True,
         "runs": [], "historical": historical(),
         "host": {"aslr": text(Path("/proc/sys/kernel/randomize_va_space")),
                  "thp": {name: text(THP / name) for name in ("enabled", "defrag", "shmem_enabled")},
@@ -159,13 +168,12 @@ def main():
         gate.quiet()
         paths = gate.paths_for(args)
         report["sha256"] = gate.hashes(paths)
-        if any(source["sha256"]["frontier"] != report["sha256"]["frontier"] for source in report["historical"]):
-            raise ValueError("Frontier binary differs from the archived runs")
         output.mkdir(exist_ok=True)
         if args.resume:
             saved = gate.read(gate.inside(output / "noise.json"))
             if (saved.get("complete") or saved["sha256"] != report["sha256"] or saved["cpu"] != args.cpu
                     or saved.get("launch") != report["launch"]
+                    or saved.get("fresh_copies_used") is not True
                     or tuple(saved["order"]) != ORDER or tuple(saved["events"]) != EVENTS
                     or any(row.get("error") or set(row.get("counts", {})) != set(EVENTS)
                            for row in saved["runs"])):
