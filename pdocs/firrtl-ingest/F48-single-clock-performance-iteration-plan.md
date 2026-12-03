@@ -473,3 +473,164 @@ R08 和 R07 用的是同一个手法，一成一败，区别在于代码的执�
 - 达成判据要求的三批确认和从原始 FIRRTL 重新生成都还没有做；当前的 0.912 来自单批 8 对 8 次。
 - 完整发射器回归上一次是在 R14（R13a 之后）。此后接受了 R15、R16 和两次重新分图，按“每累计接受 3 轮跑一次”的规则已经到期。
 
+## 14. 复现当前前沿（R21）所需的配置
+
+本节记录截至 2026-12-03 复现 R21 前沿及其与 GSIM 对照所需的全部身份、参数和命令。命令均取自 R21 实际执行并留有日志的调用，但没有作为一个整体从头再跑一遍。 [R21 冻结日志](../../ptmp/firrtl-ingest/F48/rounds/R21/freeze.make.log) · [R21 判定门日志](../../ptmp/firrtl-ingest/F48/rounds/R21/gate.make.log)
+
+### 14.1 源码与工具身份
+
+| 项目 | 取值 |
+| --- | --- |
+| 主仓分支与提交 | `grh/firrtl-ingest`，R21 判定时为 `8501f84`，判定规则和默认检查点的修改在 `032be2a` |
+| `wolvrix` 子模块 | `2675d17`（R16 之后未再改动发射器） |
+| `testcase/xiangshan` 子模块 | `d2018eb9a`（`v3.2.2-alpha-1613`） |
+| `reference/gsim` 子模块 | `63f60a3` |
+| 编译器 | Clang 22.1.2（`/home/gaoruihao/wksp/LLVM-22.1.2-Linux-X64/bin/clang-22`） |
+| Python | 3.12.3，仓库内 `.venv` |
+| `perf` | 7.0.12 |
+| 主机 | AMD Ryzen 9 7950X3D，Linux 7.0.0-28-generic |
+| 透明大页 | `madvise`（两个模拟器进程均无大页映射） |
+
+### 14.2 输入与归档产物
+
+以下文件不在 git 中，复现时必须存在。前四项无法由当前仓库直接重新生成，是外部前提。
+
+| 产物 | 路径 | 身份 |
+| --- | --- | --- |
+| FIRRTL 源清单 | `ptmp/firrtl-ingest/F46/r13/benchmark/frozen-sources.json` | SHA-256 `0b66c189…95339b` |
+| 测试台输入 | `ptmp/firrtl-ingest/F46/r13/benchmark/harness-inputs/`（`generated-src`、`build-identity.json`） | F46 R13 归档 |
+| RTL 构建目录 | `build/xs/rtl` | 运行目标的 `XS_RTL_BUILD` |
+| GSIM 参照二进制 | `ptmp/firrtl-ingest/F43/commit-share/gsim-lines/gsim-compile/emu` | SHA-256 `9af3d4e0…99927d`，`.text` 46,310,608 字节 |
+| 负载 | `testcase/xiangshan/ready-to-run/coremark-2-iteration.bin` | 随子模块 |
+| difftest 参考模型 | `testcase/xiangshan/ready-to-run/riscv64-nemu-interpreter-so` | 随子模块 |
+| GSIM 正确性参照日志 | `ptmp/firrtl-ingest/F47/results/correctness/xs_gsim_f47-gsim.log` | `validate.py` 用它比对提交轨迹和 UART |
+| CPU 锁文件 | `ptmp/firrtl-ingest/F40/section7/candidate/cpu2.lock` | 串行化采样 |
+| 容量 64 冻结检查点 | `ptmp/firrtl-ingest/F48/frozen-cap64/xiangshan_grhsim.json` | SHA-256 `8cd0ce53…48df430`，4.76 GB，目录共 13 GB |
+| 前沿构建 | `ptmp/firrtl-ingest/F48/builds/R21`（`frontier` 符号链接指向它） | 二进制 SHA-256 `bf2c4331…412776`，`.text` 64,862,484 字节 |
+
+### 14.3 分图参数
+
+| 参数 | 取值 |
+| --- | --- |
+| 仿真模型 | `XS_FIRRTL_SIMULATION_MODEL=single-clock` |
+| 超节点容量 | `XS_GRHSIM_MAX_SUPERNODE_NODES=64`（经 `FREEZE_MAX_SUPERNODE_NODES=64` 传入） |
+| `when` 合并规模 | `XS_GRHSIM_MERGE_WHEN_SIZE=5` |
+| 展平线程数 | `XS_FIRRTL_FLATTEN_THREADS=24` |
+| 其他 | `XS_GRHSIM_ROUNDTRIP_VERIFY=0`，`XS_GRHSIM_INSPECTION_ARTIFACTS=0`，生成超时 45 分钟 |
+| 结果 | 28,613 个 Compute 超节点，264,797 条跨超节点数据边，275,072 条依赖边 |
+| 资源 | 约 15.5 分钟，峰值约 80 GiB 内存，期间不要并行其他重任务 |
+
+### 14.4 发射配置
+
+单周期模型（`grhsim-single-clock-cpu-st-cpp`）的全部前沿行为都是发射器默认值，重新发射时不需要任何开启或关闭开关。
+
+| 行为 | 取值 | 引入 |
+| --- | --- | --- |
+| 超节点内联 | 关 | F47 |
+| 私有标量表达式折叠 | 开 | F47 |
+| 数组写入即激活、脏行提交 | 开，小数组分档 512 字节，行位图开 | F47 |
+| Compute 批次守卫与同单元布局 | 开，短超节点内联阈值 24 行 | F47 |
+| 标量下一拍值分组提交 | 开，且经数据表和单一循环提交 | F47、R07 |
+| 函数行数预算 | 16,384（`defaultMaxFunctionLines`） | R09 |
+| 私有 Mux 区域 | 关（`defaultPrivateMuxRegions = false`），门槛常量 5 不生效 | R13a |
+| 状态写 | 64 位以内的标量写和数组写无分支 | R15 |
+| 复位专用写 | 静态可证复位释放后恒不成立的写保留守卫 | R16 |
+| 翻译单元上限 | `GRHSIM_REEMIT_MAX_TU_BYTES=16777216` | F47 |
+| 输出文件上限 | `GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES=34359738368` | F47 |
+| 波形、执行计数、检查产物 | 关 | — |
+
+### 14.5 编译配置
+
+| 项目 | 取值 |
+| --- | --- |
+| 优化参数 | `EMU_OPTIMIZE="-std=c++20 -O3 -march=native -fno-strict-aliasing"` |
+| PGO 与 BOLT | 关（`PGO_WORKLOAD= PGO_CFLAGS= PGO_LDFLAGS= PGO_BOLT=0`） |
+| 模拟器线程 | `EMU_THREADS=0` |
+| 计数与计时插桩 | `WOLVRIX_GRHSIM_PERF=0`，`WOLVRIX_GRHSIM_SN_TIMING=0` |
+| 并行度 | `JOBS=12`，`BUILD_CPUS=3-17,19-31`（避开采样用的 CPU 2） |
+| 耗时 | 约 335 秒，最慢的翻译单元约 230 秒 |
+
+GSIM 参照二进制用同一编译器和同一组优化参数构建，另带 `-gline-tables-only`，不影响生成的代码。
+
+### 14.6 运行与测量口径
+
+| 项目 | 取值 |
+| --- | --- |
+| 仿真长度 | `XS_SIM_MAX_CYCLE=50000`（`-C 50000`） |
+| 核数与线程 | `XS_NUM_CORES=1`，单线程 |
+| 关闭的输出 | 波形、提交跟踪、RAM 跟踪、进度输出（计时运行）；正确性运行开启提交跟踪 |
+| CPU 绑定 | `taskset -c 2`，并持有 CPU 锁文件 |
+| 地址随机化 | 关：`setarch x86_64 -R`，`launch.sh` 在启动前核对 `ADDR_NO_RANDOMIZE` |
+| 栈上限 | `prlimit --stack=8388608:`（8 MiB） |
+| 可执行文件 | 每次计时运行在 `ptmp/firrtl-ingest/F48/tmp/run-*/` 下新建一份私有拷贝，运行后删除；三侧相同 |
+| 计数事件 | `perf stat -e cycles:u,instructions:u,branches:u,branch-misses:u`，要求计数覆盖率 100% |
+| 批内顺序 | `前沿、候选、GSIM、GSIM、候选、前沿` 循环 |
+| 每侧次数 | 阶段 A 4 次，B 6 次，C 8 次 |
+| 接受规则 | 均值和中位数都低于前沿至少阶段门槛（A 1.5%、B 1.0%、C 0.5%），且双侧秩和检验 p ≤ 0.01 |
+| 正确性 | 72,349 条提交记录、35 个 UART 观测、终点 `[73583, 49997, 50001, "0x8000131c"]`；GSIM 自身终点为 `[73584, 49998, 50001, "0x8000131e"]` |
+| 采样纪律 | 采样期间不运行任何构建；启动前检查没有残留的模拟器、编译或发射进程，剩余磁盘不低于 30 GB |
+
+单次计时运行展开后的命令形如：
+
+```sh
+timeout --signal=KILL 300s /usr/bin/time -f wall=%e,exit=%x,rss_kib=%M -o <run>/emu.time \
+  taskset -c 2 perf stat -x, -e cycles:u,instructions:u,branches:u,branch-misses:u -o <run>/perf.csv -- \
+  prlimit --stack=8388608: setarch x86_64 -R sh scripts/f48/launch.sh --exec <私有拷贝>/emu -- \
+  stdbuf -oL -eL ./emu -i testcase/xiangshan/ready-to-run/coremark-2-iteration.bin \
+    --diff testcase/xiangshan/ready-to-run/riscv64-nemu-interpreter-so -C 50000 …
+```
+
+它由 `gate.py` 经 `run_xs_firrtl_grhsim_emu` 和 `run_xs_gsim_emu` 两个 Make 目标拼出，不要手工调用。 [一次实际运行的完整命令](../../ptmp/firrtl-ingest/F48/rounds/R21/perf/batch-1/base/10-gsim/command.txt)
+
+### 14.7 命令
+
+全部从仓库根目录执行，按顺序进行，采样步骤与构建步骤不可并行。
+
+```sh
+# 0. 自检
+make -f scripts/f48/Makefile check
+
+# 1. 用 HEAD 构建编译器包（分图用）
+R=$PWD/ptmp/firrtl-ingest/F48/rounds/<ID>
+make -f scripts/f47/Makefile tuning-compiler \
+  TUNING="$R/tmp/freeze-compiler" \
+  COMPILER_PACKAGE="$R/tmp/freeze-compiler/compiler-package"
+
+# 2. 生成容量 64 的冻结检查点（检查点已存在时该目标会拒绝执行）
+F=$PWD/ptmp/firrtl-ingest/F48/frozen-cap64
+make -f scripts/f47/Makefile freeze-partition \
+  FROZEN="$F" PARTITION_REFERENCE="$F" \
+  FREEZE_COMPILER_PACKAGE="$R/tmp/freeze-compiler/compiler-package" \
+  FREEZE_MAX_SUPERNODE_NODES=64
+
+# 3. 重新发射、编译、复验并与前沿和 GSIM 同批对照（F48 默认已指向 frozen-cap64）
+make -f scripts/f48/Makefile round ROUND=<ID> STAGE=C
+
+# 4. 只测当前前沿与 GSIM 的基线
+make -f scripts/f48/Makefile baseline ROUND=<ID> RUNS=8
+
+# 5. 清理本轮的大体积中间产物
+make -f scripts/f48/Makefile gc
+```
+
+第 3 步在工作树等于 HEAD 时，候选就是前沿配置的一次重新构建，可用来核对可复现性：生成源码应与 `builds/R21/model` 逐字节一致，候选与前沿的周期差应在噪声之内，这种情况下判定结果应为拒绝或含糊，随后执行 `make -f scripts/f48/Makefile discard ROUND=<ID>`。第 1、2 步只在冻结检查点缺失时需要。
+
+### 14.8 预期结果
+
+| 指标 | GRH 前沿（R21） | GSIM |
+| --- | ---: | ---: |
+| 用户态周期（8 次均值） | 约 93.2 G | 约 102.2 G |
+| 用户态周期（中位数） | 约 93.0 G | 约 102.3 G |
+| 退休指令 | 137.53 G | 72.35 G |
+| 分支预测失败 | 约 7.41 亿次 | 约 21.45 亿次 |
+| 墙钟 | 约 18.65 s | 约 20.1 s |
+
+GRH 的单次读数会落在约 91.8、93.3 和 94.7 G 几个峰上，GSIM 的波动约 0.3%。退休指令数在同一二进制上可复现到小数点后六位，可用来确认跑的是同一份代码。周期比约 0.912，墙钟比约 0.925。 [R21 判定与逐次数据](../../ptmp/firrtl-ingest/F48/rounds/R21/verdict.json)
+
+### 14.9 已知的复现限制
+
+- 香山的 FIRRTL 源、测试台输入和 GSIM 二进制都来自早期阶段的归档目录，本节没有覆盖它们各自的生成流程。GSIM 生成模型缺少完整的源码提交清单（见 F47 报告的“复现”一节）。
+- 冻结检查点由 HEAD 的分图 pass 生成。`wolvrix` 自 `a8f1b93` 以来只改了发射代码，分图结果与当时一致；如果以后改动分图 pass，同样的参数不保证得到同样的 28,613 个超节点。
+- `-march=native` 使二进制依赖本机的指令集（用到了 AVX-512 掩码存储），换机器后数值不可比。
+- 读数对可执行文件在页缓存中的物理放置敏感，必须用判定门的新拷贝口径测量，单独手工运行归档二进制得到的周期数可能偏离 1–4%。
+
