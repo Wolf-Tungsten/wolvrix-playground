@@ -77,7 +77,7 @@ def results(batches, tier, machine, *, extending=False):
     c_ratio = {side: _c_ratio(summary, side) for side in ("frontier", "candidate")}
     stage = metrics.stage_for({"C": c_ratio["frontier"]})
     if tier == "light":
-        threshold = machine["light_improvement_pct"]
+        threshold = machine["noise_floor_pct"] if extending else machine["light_improvement_pct"]
     else:
         # A void first batch has no usable C. Both calibrated F51 tiers exceed the F49 stage limits.
         threshold = metrics.acceptance_threshold(stage or "A", {**metrics.MACHINE, **machine})
@@ -98,6 +98,8 @@ def results(batches, tier, machine, *, extending=False):
               "extend_used": extending}
     if extending and verdict == "ambiguous":
         report.update(verdict="discard", reason="ambiguous_after_extend")
+    elif extending and tier == "light" and verdict == "reject":
+        report.update(verdict="discard", reason="wall_mean_not_lower_after_extend")
     return report
 
 

@@ -99,10 +99,11 @@ def check(machine):
     ambiguous = verdict.results(batches, "light", machine)
     assert ambiguous["verdict"] == "ambiguous"
     verdict.validate_extend({**ambiguous, "batches": batches})
-    combined = [*batches, batch([101, 102], [90, 91], gsim)]
+    combined = [*batches, batch([101, 102], [95, 96], gsim)]
     extended = verdict.results(combined, "light", machine, extending=True)
     assert extended["verdict"] == "accept" and extended["extend_used"]
-    assert extended["summary"]["candidate"][metrics.WALL]["values"] == [94, 95, 96, 90, 91]
+    assert extended["acceptance_threshold_pct"] == machine["noise_floor_pct"]
+    assert extended["summary"]["candidate"][metrics.WALL]["values"] == [94, 95, 96, 95, 96]
     assert len(extended["summary"]["gsim"][metrics.WALL]["values"]) == 4
     try:
         verdict.validate_extend({**extended, "batches": combined, "verdict": "ambiguous"})
@@ -110,9 +111,18 @@ def check(machine):
         pass
     else:
         raise AssertionError("A second extension was accepted")
-    inconclusive = verdict.results([*batches, batch([101, 102], [95, 96], gsim)],
-                                   "light", machine, extending=True)
-    assert inconclusive["verdict"] == "discard" and inconclusive["extend_used"]
+    boundary = 100 - machine["noise_floor_pct"]
+    boundary_batches = [batch([100] * 3, [boundary] * 3, gsim)]
+    assert verdict.results([*boundary_batches, batch([100] * 2, [boundary] * 2, gsim)],
+                           "light", machine, extending=True)["verdict"] == "accept"
+    for first_batch, extension in (
+        (batch([100] * 3, [97] * 3, gsim), batch([100] * 2, [97] * 2, gsim)),
+        (original, batch([101, 102], [90, 100], gsim)),
+        (original, batch([101, 102], [95, 96], gsim, cycles={"candidate": 120000})),
+        (original, batch([101, 102], [110, 111], gsim)),
+    ):
+        discarded = verdict.results([first_batch, extension], "light", machine, extending=True)
+        assert discarded["verdict"] == "discard" and discarded["extend_used"]
     void_extension = verdict.results([*batches, batch([101, 102], [95, 96], [20, 30])],
                                      "light", machine, extending=True)
     assert void_extension["verdict"] == "void" and void_extension["extend_used"]
