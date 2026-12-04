@@ -34,10 +34,10 @@ DISASSEMBLED = re.compile(rb'^\s*([0-9a-f]+):\t((?:[0-9a-f]{2} )+)\s*\t(\S+)[ \t
 DISPLACEMENT = re.compile(rb'0x([0-9a-f]+)\(%r\w+\)')
 
 # Byte/statement priors, used only for roles with no observed sample or when no DWARF is available.
-PRIORS = dict(pc=5, pubcmp=9, pubstore=6, activation=7, commit=8, writegate=8,
+PRIORS = dict(pc=5, pubcmp=9, pubstore=6, activation=7, commit=8, writegate=8, writeconst=0,
               wide=18, mem=14, call=6, overhead=3, other=5, eventgate=8, dispatch=6)
 ROLE_CLASS = dict(pc='a', pubcmp='b', pubstore='b', activation='b', commit='c',
-                  writegate='d', wide='e', mem='f', call='g', overhead='h',
+                  writegate='d', writeconst='d', wide='e', mem='f', call='g', overhead='h',
                   other='i', eventgate='d', dispatch='h')
 
 
@@ -76,7 +76,7 @@ def source_role(code, note, block, wide, kind):
     return 'pc'
 
 
-def scan_source(path, kinds, wide_members, keep_lines):
+def scan_source(path, kinds, wide_members, keep_lines, folded_writes=False):
     current = None
     rows = {}
     line_roles = {} if keep_lines else None
@@ -100,6 +100,9 @@ def scan_source(path, kinds, wide_members, keep_lines):
                             line_roles[number] = (name, 'overhead')
                     else:
                         current = None
+                elif folded_writes and raw.startswith(b'} catch') and current:
+                    if keep_lines:
+                        line_roles[number] = (name, 'other')
                 elif raw.startswith(b'}') and current:
                     if keep_lines:
                         line_roles[number] = (name, 'overhead')
@@ -140,6 +143,20 @@ def scan_source(path, kinds, wide_members, keep_lines):
                 continue
             elif block == 'disabled':
                 continue
+            elif folded_writes and code.startswith(b'if (const bool write_enable_'):
+                role = ('writeconst' if b'compute_boundary_value.' not in code and b'UINT64_C(0x1)' in code
+                        and b'(((std::uint8_t)UINT64_C(0x1)))' in code else 'writegate')
+            elif folded_writes and (b'needs_next_round = true' in code
+                                    or (kind == 'write' and code.startswith(PENDING) and b'|=' in code)):
+                role = 'commit'
+            elif folded_writes and kind == 'write' and code.startswith(b'if (') and b'written_value_' in code:
+                role = 'commit'
+                if code.endswith(b'{'):
+                    block_at_indent[indent] = 'write'
+            elif folded_writes and kind == 'write' and code.startswith(b'committed_state_value.') and b' = ' in code:
+                role = 'mem' if b'[' in code.partition(b' = ')[0] else 'commit'
+            elif folded_writes and kind == 'write' and b'written_value_' in code and b' = ' in code:
+                role = 'commit'
             elif code.startswith(b'if (') and (b'grhsim.registerWrite' in note or b'grhsim.latchWrite' in note or b'grhsim.memoryWrite' in note):
                 role = 'writegate'
                 if code.endswith(b'{'):
@@ -223,7 +240,7 @@ def calibrate(debug_path, source, line_roles):
     return assigned
 
 
-def fit(rows, measured):
+def fit(rows, measured, groups=(*KINDS, 'batch')):
     sums = defaultdict(Counter)
     counts = defaultdict(Counter)
     for name, roles in measured.items():
@@ -232,7 +249,7 @@ def fit(rows, measured):
             sums[group].update(roles)
             counts[group].update(terms)
     weights = {}
-    for kind in (*KINDS, 'batch'):
+    for kind in groups:
         weights[kind] = {}
         for role, prior in PRIORS.items():
             group = kind if counts[kind][role] >= 10 else 'all'

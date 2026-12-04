@@ -7,16 +7,13 @@ import json
 import re
 import subprocess
 from collections import Counter
-from pathlib import Path
 
 from measure_r04_layout import text_symbols
 from measure_r09_attribution import object_text
+from measure_r09b_inventory import GSIM, GSIM_MODEL, HISTORICAL, OUTPUT, WORK
 from measure_static_lines import line_ranges
 
-WORK = Path('ptmp/firrtl-ingest')
-ORIGINAL = WORK / 'F49/gsim/gsim-compile'
 ARCHIVE = WORK / 'F48/rounds/local-r21/gsim/gsim-compile'
-OUTPUT = WORK / 'F51/rounds/R09b'
 CALIBRATION = (10, 327)
 SOURCE = re.compile(rb'void SSimTop::(subStep\d+)\(\) \{')
 IDENTIFIER = re.compile(rb'[a-zA-Z_][a-zA-Z_0-9$]*')
@@ -217,9 +214,9 @@ def text_relocations(path):
 
 
 def main():
-    model = ORIGINAL / 'model'
+    model = GSIM_MODEL
     alternate = ARCHIVE / 'model'
-    text_size, linked, _ = text_symbols(ORIGINAL / 'emu')
+    text_size, linked, _ = text_symbols(GSIM)
     archived_size, archived, _ = text_symbols(ARCHIVE / 'emu')
     if linked.keys() != archived.keys():
         raise ValueError('historical GSIM subStep symbols differ from the baseline')
@@ -252,7 +249,7 @@ def main():
         attributed = estimate
         unit = int(source.stem[6:])
         if unit in CALIBRATION:
-            calibration = OUTPUT / f'calibration/gsim-tu{unit}.o'
+            calibration = HISTORICAL / f'calibration/gsim-tu{unit}.o'
             if calibration.exists():
                 data = object_text(calibration)
                 if object_text(original_object) != data:
@@ -285,7 +282,7 @@ def main():
     if rounding_bound > 1e-5:
         raise ValueError('GSIM role totals do not close to the exact linked subStep span')
     result = {
-        'elf': str(ORIGINAL / 'emu'), 'whole_text_bytes': text_size,
+        'elf': str(GSIM), 'whole_text_bytes': text_size,
         'historical_elf': str(ARCHIVE / 'emu'), 'historical_whole_text_bytes': archived_size,
         'source_identity': f'The baseline and historical header and all {len(sources)} C++ units share inodes.',
         'paired_state_members': len(index[3]),

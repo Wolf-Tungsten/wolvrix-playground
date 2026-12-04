@@ -5,7 +5,7 @@ import csv
 import json
 from collections import Counter
 from measure_r09_attribution import ROLE_CLASS
-from measure_r09b_inventory import OUTPUT, WORK
+from measure_r09b_inventory import HISTORICAL, OUTPUT, WORK
 
 R09 = WORK / 'F51/rounds/R09'
 
@@ -63,12 +63,14 @@ def reconcile():
     full['g'] += fb['generated_task_helpers']
     gs['g'] += gb['generated_task_helpers']
 
-    term_f = sources()
+    term_f = Counter(complete['source_terms_by_role']) if 'source_terms_by_role' in complete else sources()
     term_g = Counter(gsim['active_source_lines_by_role'])
     source_f = scale['complete_model']['source_sites']
     r09_act = load(R09 / 'activation.json')
     fb_frame = sum(rows.get('frame', 0) for rows in complete['complete_machine']['bytes'].values())
     gb_frame = sum(rows.get('frame', 0) for rows in complete['gsim_machine']['bytes'].values())
+    # Scheduler prefetch has its own ELF symbol in builds starting with R10.
+    full['h'] += fb.get('other_model', 0)
     full['h'] -= fb_frame
     gs['h'] -= gb_frame
     helpers_event = complete['complete_machine']['bytes']['schedule_helpers']['event_direct']
@@ -93,8 +95,9 @@ def reconcile():
         })
 
     add('a', 'a 组合运算与搬运', '运算/搬运源语句', full['a'], gs['a'], term_f['pc'], term_g['logic'])
+    full_publications = term_f['pubcmp'] if OUTPUT != HISTORICAL else r09_act['grhsim_combination_publications']['publication_groups']
     add('b', 'b 比较、发布与下游激活', '组合发布组/比较站点', full['b'], gs['b'],
-        *norm.get('combination_publication_sites', (r09_act['grhsim_combination_publications']['publication_groups'], term_g['compare'])))
+        *norm.get('combination_publication_sites', (full_publications, term_g['compare'])))
     add('c', 'c 状态提交与读者激活', '标量寄存器或锁存写端口/提交站点', full['c'], gs['c'], rf, rg)
     add('d_gate', 'd 事件门及保留阻塞位', '超节点分派站点', event_bytes, 0, complete['batch_source_supernode_calls'], 0)
     add('d_guard', 'd 写使能及调用条件', '写入/调用守卫源语句', full['d'], gs['d'],
@@ -137,7 +140,7 @@ def reconcile():
     sums['difference_bytes'] = sums['full_bytes'] - sums['gsim_bytes']
     runtime = ('i_difftest', 'i_dpi_glue', 'i_testbench', 'i_common_library')
     runtime_totals = {key: sum(row[key] for row in rows if row['key'] in runtime) for key in columns[:3]}
-    return {
+    result = {
         'rows': rows, 'totals': sums, 'nonmodel_runtime': runtime_totals,
         'full_direct_bitmap_bytes': sum(x['instruction_bytes'] for x in event['direct_access_totals'].values()),
         'notes': [
@@ -149,6 +152,12 @@ def reconcile():
             'The total mixes quantities of different units and is an arithmetic sum of the row terms.',
         ],
     }
+    if OUTPUT != HISTORICAL:
+        historical = {row['key']: row['full_bytes'] for row in load(HISTORICAL / 'reconciliation.json')['rows']}
+        for row in rows:
+            row['r09b_full_bytes'] = historical[row['key']]
+            row['since_r09b_bytes'] = row['full_bytes'] - historical[row['key']]
+    return result
 
 
 def main():

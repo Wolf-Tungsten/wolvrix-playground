@@ -5,14 +5,13 @@ import json
 import re
 import subprocess
 from collections import Counter, defaultdict
-from pathlib import Path
+from measure_r09b_inventory import COMPLETE as BINARY, COMPLETE_MODEL, OUTPUT
 
-F51 = Path("ptmp/firrtl-ingest/F51")
-MODEL = F51 / "frontier/complete/model"
-BINARY = MODEL.parent / "emu/grhsim-compile/emu"
-ROUND = F51 / "rounds/R09b"
-HEADER = MODEL / "grhsim_SimTop.hpp"
-BITMAP_BASE = 0x1907D38
+HEADER = COMPLETE_MODEL / "grhsim_SimTop.hpp"
+BITMAP_LAYOUT = {
+    'R09b': (0x1907D38, b'1f6018f'),
+    'R15s': (0x1907100, b'244baf2'),
+}
 LABEL = re.compile(rb"^[0-9a-f]+ <([^>]+)>:$")
 MODEL_LABEL = re.compile(rb"^_ZNK?13GrhSIM_SimTop[0-9]+([a-zA-Z_][a-zA-Z_0-9]*?)E")
 INSN = re.compile(rb"^\s*([0-9a-f]+):\s*((?:[0-9a-f]{2} )+)\s*\t(\S+)\s*(.*)")
@@ -32,7 +31,7 @@ def group_for(name):
     return "other_model"
 
 
-def count_direct_accesses(limit):
+def count_direct_accesses(base, limit, anchor_address):
     groups = defaultdict(Counter)
     instructions = defaultdict(Counter)
     current = None
@@ -48,18 +47,19 @@ def count_direct_accesses(limit):
                 match = MODEL_LABEL.match(label[1]) if label else None
                 current = (match[1], group_for(match[1])) if match else None
                 continue
-            if current is None or b"+0x190" not in line:
+            if current is None or b"+0x" not in line:
                 continue
             match = INSN.match(line)
             if not match:
                 continue
             address, raw, mnemonic, operands = match.groups()
-            if not any(BITMAP_BASE <= int(offset, 16) < limit for offset in MEMORY.findall(operands)):
+            offsets = [int(offset, 16) for offset in MEMORY.findall(operands)]
+            if not any(base <= offset < limit for offset in offsets):
                 continue
             name, group = current
             size = len(raw.split())
-            if name == b"compute_active_batch_173" and address == b"1f6018f":
-                anchor = b"+0x1908d71]" in operands and size == 8
+            if address == anchor_address:
+                anchor = base + 4153 in offsets and mnemonic == b'movzx' and size in (7, 8)
             groups[group]["instruction_count"] += 1
             groups[group]["instruction_bytes"] += size
             instructions[group][mnemonic.decode()] += size
@@ -79,11 +79,12 @@ def main():
                 break
         else:
             raise RuntimeError("could not determine blocked bitmap size")
-    groups, by_opcode = count_direct_accesses(BITMAP_BASE + bitmap_size)
+    base, anchor = BITMAP_LAYOUT[OUTPUT.name]
+    groups, by_opcode = count_direct_accesses(base, base + bitmap_size, anchor)
     output = {
         "elf": str(BINARY),
-        "bitmap_byte_extent": [hex(BITMAP_BASE), hex(BITMAP_BASE + bitmap_size)],
-        "layout_anchor": "compute_active_batch_173 at 0x1f6018f reads bitmap byte 4153",
+        "bitmap_byte_extent": [hex(base), hex(base + bitmap_size)],
+        "layout_anchor": f"instruction at 0x{anchor.decode()} reads bitmap byte 4153",
         "direct_access_totals": groups,
         "direct_access_bytes_by_mnemonic": by_opcode,
         "limitations": [
@@ -92,7 +93,7 @@ def main():
             "This is a subset of the present implementation footprint, not a minimum cost over equivalent implementations.",
         ],
     }
-    (ROUND / "event-direct.json").write_text(json.dumps(output, indent=2) + "\n")
+    (OUTPUT / "event-direct.json").write_text(json.dumps(output, indent=2) + "\n")
 
 
 if __name__ == "__main__":

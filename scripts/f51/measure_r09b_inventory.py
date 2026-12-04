@@ -3,6 +3,7 @@
 
 import csv
 import json
+import os
 import re
 import subprocess
 from collections import Counter, defaultdict
@@ -11,10 +12,14 @@ from pathlib import Path
 from measure_r04_layout import BATCH, SN, SUBSTEP
 
 WORK = Path('ptmp/firrtl-ingest')
-OUTPUT = WORK / 'F51/rounds/R09b'
-COMPLETE = WORK / 'F51/frontier/complete/emu/grhsim-compile/emu'
-GSIM = WORK / 'F49/gsim/gsim-compile/emu'
+HISTORICAL = WORK / 'F51/rounds/R09b'
+OUTPUT = HISTORICAL.parent / os.environ.get('R09B_ROUND', HISTORICAL.name)
+COMPLETE = Path(os.environ.get('R09B_COMPLETE', WORK / 'F51/frontier/complete/emu/grhsim-compile/emu'))
+COMPLETE_MODEL = Path(os.environ.get('R09B_COMPLETE_MODEL', WORK / 'F51/frontier/complete/model'))
+GSIM = Path(os.environ.get('R09B_GSIM', WORK / 'F49/gsim/gsim-compile/emu'))
+GSIM_MODEL = Path(os.environ.get('R09B_GSIM_MODEL', GSIM.parent / 'model'))
 TEXT_SECTION = re.compile(r'\]\s+\.text\s+PROGBITS\s+([\da-f]+)\s+([\da-f]+)\s+([\da-f]+)')
+DATA_SECTION = re.compile(r'\]\s+(\.rodata|\.data|\.bss)\s+\w+\s+[\da-f]+\s+[\da-f]+\s+([\da-f]+)')
 SYMBOL = re.compile(r'^([\da-f]+)\s+(.*?)\s+\.text\s+([\da-f]+)\s+(.+)$')
 OBJECT_SYMBOL = re.compile(r'^(.+\.o): (.+) ([TtWwiI]) [\da-f]+ ([\da-f]+)$')
 METHOD = re.compile(r'^(?:GrhSIM_SimTop|SSimTop)::(~?\w+)(?:\[abi:\w+\])?\(')
@@ -31,12 +36,29 @@ STARTUP = {'deregister_tm_clones', 'register_tm_clones', '__do_global_dtors_aux'
 def object_owners(binary):
     paths = sorted((binary.parent / 'other').glob('*.o'))
     owners = defaultdict(set)
+    if not paths:
+        return owners
     raw = subprocess.check_output(['nm', '-A', '-C', '-P', '--defined-only', *map(str, paths)], text=True)
     for line in raw.splitlines():
         if match := OBJECT_SYMBOL.fullmatch(line):
             path, name, _, width = match.groups()
             owners[(name, int(width, 16))].add(Path(path).stem)
     return owners
+
+
+def section_and_header_sizes(binary, model):
+    sections = subprocess.check_output(['readelf', '-SW', str(binary)], text=True)
+    headers = {}
+    for path in sorted(model.iterdir()):
+        if path.is_file() and path.suffix in ('.h', '.hpp', '.hh', '.hxx'):
+            with path.open('rb') as handle:
+                lines = sum(block.count(b'\n') for block in iter(lambda: handle.read(1024 * 1024), b''))
+            headers[path.name] = {'bytes': path.stat().st_size, 'lines': lines}
+    return {
+        'sections': {section: int(size, 16) for section, size in DATA_SECTION.findall(sections)},
+        'headers': headers,
+        'header_totals': {key: sum(row[key] for row in headers.values()) for key in ('bytes', 'lines')},
+    }
 
 
 def classify(name, size, owners):
@@ -172,7 +194,10 @@ def inventory(binary, label):
 
 
 def main():
-    result = {label: inventory(binary, label) for label, binary in (('complete', COMPLETE), ('gsim', GSIM))}
+    result = {
+        label: {**inventory(binary, label), **section_and_header_sizes(binary, model)}
+        for label, binary, model in (('complete', COMPLETE, COMPLETE_MODEL), ('gsim', GSIM, GSIM_MODEL))
+    }
     (OUTPUT / 'inventory.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({label: item['bytes'] for label, item in result.items()}, indent=2))
 

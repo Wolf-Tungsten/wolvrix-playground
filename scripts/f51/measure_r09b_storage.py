@@ -6,11 +6,10 @@ import re
 import subprocess
 from collections import Counter, defaultdict
 
-from measure_r09b_inventory import COMPLETE, GSIM, OUTPUT
+from measure_r09b_inventory import COMPLETE_MODEL, GSIM_MODEL, OUTPUT
 from measure_r09b_gsim import MEMBER
 
-FULL = COMPLETE.parents[2] / 'model'
-GSIM_MODEL = GSIM.parent / 'model'
+FULL = COMPLETE_MODEL
 REGISTER = re.compile(rb'grh\.(registerDecl|latchDecl|memoryDecl)\b')
 PORT = re.compile(rb'op o(\d+) ((?:grh|grhsim)\.(?:registerReadArrayPort|registerWriteArrayPort|registerReadPort|registerWritePort|latchWritePort|memoryReadPort|memoryWritePort))')
 BIT_WIDTH = re.compile(rb'_BitInt\((\d+)\)')
