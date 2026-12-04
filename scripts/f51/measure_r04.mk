@@ -11,11 +11,21 @@ R04_ARGS = --round "$(R04_ROUND)" --cpu "$(CPU)" --lock "$(LOCK)" --rtl "$(RTL_B
     --single-clock "$(GRH_BUILD)" --gsim "$(GSIM_BUILD)"
 R04_PHASE ?= all
 R04_SIDE ?= all
+R04_COMPLETE_BINARY ?=
 
-.PHONY: r04-measure r04-topdown-summary r04-fetch-summary r04-host r04-report r04-layout r04-data-summary
+.PHONY: r04-measure r04-topdown-summary r04-fetch-summary r04-host r04-report r04-layout r04-data-summary r05-ibs
 r04-measure:
 	+@$(R04_ENV) "$(PYTHON)" "$(R04_SCRIPTS)/measure_r04_run.py" $(R04_ARGS) \
-	    --phase "$(R04_PHASE)" --side "$(R04_SIDE)"
+	    --phase "$(R04_PHASE)" --side "$(R04_SIDE)" \
+	    $(if $(R04_COMPLETE_BINARY),--complete-binary "$(R04_COMPLETE_BINARY)")
+
+r05-ibs:
+	@test -n "$(VARIANT)" || { printf 'Set VARIANT to the R05 candidate name.\n' >&2; exit 2; }
+	+@$(MAKE) --no-print-directory -f "$(R04_SCRIPTS)/measure_r04.mk" r04-measure \
+	    R04_ROUND="$(R04_WORK)/rounds/R05" R04_PHASE=sample R04_SIDE=complete \
+	    R04_COMPLETE_BINARY="$(R04_WORK)/candidate/$(VARIANT)/emu/grhsim-compile/emu"
+	+@$(MAKE) --no-print-directory -f "$(R04_SCRIPTS)/measure_r04.mk" r04-fetch-summary \
+	    R04_ROUND="$(R04_WORK)/rounds/R05"
 
 r04-topdown-summary:
 	@$(R04_ENV) "$(PYTHON)" "$(R04_SCRIPTS)/measure_r04_run.py" $(R04_ARGS) --phase summarize

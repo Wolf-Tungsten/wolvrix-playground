@@ -38,6 +38,8 @@ RECORDED_EVENTS = ("ibs_fetch/", "ibs_op/", "cycles/")
 def binary_path(args, side):
     if side == "gsim":
         return args.gsim / "gsim-compile/emu"
+    if side == "complete" and args.complete_binary is not None:
+        return args.complete_binary
     if side == "single-clock":
         build = args.single_clock
     else:
@@ -232,6 +234,7 @@ def main():
     for name in ("round", "lock", "rtl", "single-clock", "gsim"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--cpu", type=int, required=True)
+    parser.add_argument("--complete-binary", type=Path, help="Use this complete-model executable for the complete side")
     parser.add_argument("--phase", choices=("all", "confirm", "summarize", *PHASES), default="all")
     parser.add_argument("--side", choices=("all", *SIDES), default="all")
     args = parser.parse_args()
