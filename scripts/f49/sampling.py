@@ -1,6 +1,6 @@
 """Collect F49 simulator measurements and evidence about neighboring CPUs."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from f48 import gate as shared
 from inputs_check import identity, verify
+from load_metadata import observe_load, text_section
 
 
 WORK = Path(os.environ.get("F49_WORK", shared.ROOT / "ptmp/firrtl-ingest/F49")).resolve()
@@ -120,11 +121,25 @@ def host_evidence(cpus, before, after):
     return {"l3_shared_cpus": cpus, "before": before, "after": after, "cpu_utilization_pct": utilization}
 
 
+def position_schedule(order, repeats):
+    """Keep distinct copies alive and interleave repeat launches across sides."""
+    if not order or len(order) != len(repeats) or any(count < 1 for count in repeats):
+        raise ValueError("Each load position needs a positive repeat count")
+    positions = list(enumerate(order))
+    return [(position, side) for repeat in range(max(repeats))
+            for position, side in (positions if repeat % 2 == 0 else reversed(positions))
+            if repeat < repeats[position]]
+
+
 def measure(args, output, paths, order, checksums, batches, *, models=None, events=None, copy="fresh",
-            area="perf", all_host_cpus=False):
+            area="perf", all_host_cpus=False, position_repeats=None, load_policy=None, warmup=False):
     """Measure a serial batch through the F48 launcher and F47 run targets."""
     if copy not in ("fresh", "same"):
         raise ValueError(f"Unknown executable copy policy: {copy}")
+    if position_repeats is not None and copy != "fresh":
+        raise ValueError("Load positions require distinct executable copies")
+    if warmup and position_repeats is None:
+        raise ValueError("Warmup needs retained executable copies")
     rtl = args.rtl / "rtl/SimTop.sv"
     if not rtl.is_file():
         raise ValueError(f"Missing prebuilt XiangShan RTL: {rtl}")
@@ -143,8 +158,20 @@ def measure(args, output, paths, order, checksums, batches, *, models=None, even
     root = shared.inside(output / area, WORK)
     root.mkdir(exist_ok=True)
     order = list(order)
-    batch = {"order": order, "runs": [], "complete": False, "launch": shared.launch_metadata(),
-             "copy": copy, "fresh_copies_used": copy == "fresh"}
+    placed = position_repeats is not None
+    schedule = position_schedule(order, position_repeats) if placed else list(enumerate(order))
+    batch = {"order": [side for _, side in schedule], "runs": [], "complete": False,
+             "launch": shared.launch_metadata(), "copy": copy, "fresh_copies_used": copy == "fresh"}
+    if placed:
+        batch.update(copy="positions", fresh_copies_used=all(count == 1 for count in position_repeats),
+                     position_order=order, position_repeats=list(position_repeats),
+                     load_policy=load_policy, warmups=[])
+    launches = [(position, side, False) for position, side in schedule]
+    if warmup:
+        first = {}
+        for position, side in schedule:
+            first.setdefault(side, position)
+        launches = [(position, side, True) for side, position in first.items()] + launches
     batches.append(batch)
     if not args.lock.is_file():
         raise ValueError(f"Missing F49 CPU lock: {args.lock}")
@@ -172,23 +199,36 @@ def measure(args, output, paths, order, checksums, batches, *, models=None, even
                                  and label[3:].isdigit()]
         common_copy = (shared.private_executable(next(iter(resolved.values())), WORK)
                        if copy == "same" else nullcontext())
-        with common_copy as common:
-            for ordinal, side in enumerate(order, 1):
+        sections = {path: text_section(path) for path in set(resolved.values())} if placed else {}
+        with common_copy as common, ExitStack() as retained:
+            copies = {}
+            for ordinal, (position, side, preheat) in enumerate(launches, 1):
                 shared.quiet()
                 design = "gsim" if designs[side] == "gsim" else "grh"
                 run_args = SimpleNamespace(root=shared.ROOT, output=raw_batch, cpu=args.cpu, rtl=args.rtl,
                                            gsim=resolved[side], grh=resolved[side])
                 raw = raw_batch / "base" / f"{ordinal}-{side}"
-                run_copy = (shared.private_executable(resolved[side], WORK)
-                            if common is None else nullcontext(common))
+                loading = None
                 try:
+                    fresh = copy == "fresh"
+                    if placed:
+                        fresh = position not in copies
+                        if fresh:
+                            copies[position] = retained.enter_context(shared.private_executable(resolved[side], WORK))
+                        run_copy = nullcontext(copies[position])
+                    else:
+                        run_copy = (shared.private_executable(resolved[side], WORK)
+                                    if common is None else nullcontext(common))
                     with run_copy as executable:
                         copy_stat = executable.stat()
+                        observer = (observe_load(raw, executable, sections[resolved[side]], args.cpu, cpus)
+                                    if placed else nullcontext())
                         before = host_snapshot(observed_cpus)
                         try:
-                            row = shared.run_executable(run_args, ordinal, design, "base", side, events,
-                                                        executable, {}, copy == "fresh",
-                                                        expected_endpoint=endpoints[side])
+                            with observer as loading:
+                                row = shared.run_executable(run_args, ordinal, design, "base", side, events,
+                                                            executable, {}, fresh,
+                                                            expected_endpoint=endpoints[side])
                         finally:
                             after = host_snapshot(observed_cpus)
                             noise = host_evidence(observed_cpus, before, after)
@@ -196,11 +236,16 @@ def measure(args, output, paths, order, checksums, batches, *, models=None, even
                             if raw.is_dir():
                                 shared.save(raw / "host.json", noise)
                 except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                    if loading is not None:
+                        batch["failed_load"] = {"side": side, "position": position, "warmup": preheat, **loading}
                     shared.log_excerpt(raw / "make.log", sys.stdout)
                     raise ValueError(f"{error}\nRaw log: {raw / 'make.log'}") from error
                 row["host"] = noise
                 row["executable_copy"] = {"device": copy_stat.st_dev, "inode": copy_stat.st_ino}
+                if loading is not None:
+                    row["load"] = {"position": position, **loading}
                 shared.save(raw / "result.json", row)
-                batch["runs"].append({"side": side, "raw": str(raw.relative_to(output)), **row})
+                readings = batch["warmups"] if preheat else batch["runs"]
+                readings.append({"side": side, "raw": str(raw.relative_to(output)), **row})
         verify_binaries()
     batch["complete"] = True

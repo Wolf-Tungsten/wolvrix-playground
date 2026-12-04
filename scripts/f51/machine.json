@@ -1,8 +1,13 @@
 {
   "measurement_cpu": 2,
-  "noise_floor_pct": 3.2116987836545148,
+  "load_policy": {
+    "aslr": "disabled",
+    "repeated_positions": 2,
+    "runs_per_repeated_position": 2
+  },
+  "noise_floor_pct": 0.9463255951500822,
   "sentinel_spread_limit_pct": 18,
-  "light_improvement_pct": 6.4233975673090296,
+  "light_improvement_pct": 1.8926511903001644,
   "standard_at_or_below_c": 1.30,
   "step_budget_minutes": {
     "candidate": {"task": 5, "coding": 20, "build": 10, "screen": 3, "round": 14, "finish": 8},

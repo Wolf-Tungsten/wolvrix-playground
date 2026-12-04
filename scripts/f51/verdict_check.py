@@ -4,6 +4,7 @@ from collections import Counter
 import math
 
 import metrics
+import sampling
 import verdict
 
 
@@ -18,7 +19,44 @@ def batch(frontier, candidate, gsim, *, cycles=None):
     return {"complete": True, "order": [row["side"] for row in rows], "runs": rows}
 
 
+def check_positions():
+    order = ["frontier-a", "frontier-b"] * 3
+    repeats = [2, 2, 2, 2, 1, 1]
+    schedule = sampling.position_schedule(order, repeats)
+    assert [position for position, _ in schedule] == [0, 1, 2, 3, 4, 5, 3, 2, 1, 0]
+    samples = [[90, 110], [98, 102], [101, 103], [103, 105], [110], [103]]
+    rows = []
+    for position, side in schedule:
+        wall = samples[position].pop(0)
+        rows.append({"side": side, metrics.WALL: wall,
+                     "counts": dict.fromkeys(verdict.EVENTS, wall * 1000),
+                     "load": {"position": position, "device": 1, "inode": position + 100}})
+    first = {"complete": True, "position_order": order, "position_repeats": repeats,
+             "order": [row["side"] for row in rows], "runs": rows}
+    second = {**first, "runs": [{**row, metrics.WALL: row[metrics.WALL] -
+                               (6 if row["side"] == "frontier-b" else 0)} for row in rows]}
+    report = verdict.noise_calibration([first, second], 3)
+    stats = report["readings"][0]["summary"]["frontier-a"][metrics.WALL]
+    assert stats["values"] == [100, 102, 110]
+    assert stats["mean"] == 104 and stats["median"] == 102 and stats["spread"] == 10
+    assert math.isclose(report["noise_floor_pct"], 200 * (104 - (307 / 3 - 6)) / (104 + (307 / 3 - 6)))
+    assert report["light_improvement_pct"] == 2 * report["noise_floor_pct"]
+    wrong_file = {**rows[-1], "load": {**rows[-1]["load"], "inode": 101}}
+    try:
+        verdict.noise_calibration([{**first, "runs": [*rows[:-1], wrong_file]}], 3)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("A position with two executable inodes was accepted")
+    print("F51 load position reuse, equal weighting and A/A calibration passed")
+
+
 def check(machine):
+    check_positions()
+    assert 0 <= machine["noise_floor_pct"] < 50
+    assert machine["light_improvement_pct"] == 2 * machine["noise_floor_pct"]
+    # Keep the decision examples independent of the host's measured noise.
+    machine = {**machine, "noise_floor_pct": 3.21, "light_improvement_pct": 6.42}
     assert verdict.choose_tier(None, {"mean": 1.30, "median": 1.29}, machine) == "standard"
     assert verdict.choose_tier(None, {"mean": 1.29, "median": 1.31}, machine) == "light"
     assert verdict.choose_tier("standard", None, machine) == "standard"
@@ -35,6 +73,7 @@ def check(machine):
         assert Counter(order) == {"frontier": runs, "gsim": 2}
         if runs > 1:
             assert order.index("gsim") + 1 != order.index("gsim", order.index("gsim") + 1)
+    assert Counter(verdict.baseline_order(3, 3)) == {"frontier": 3, "gsim": 3}
     print("F51 sampling orders and tier boundary passed")
 
     frontier = [100, 101, 102]

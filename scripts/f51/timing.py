@@ -15,6 +15,7 @@ STAGES = {
     "screen": "screen",
     "round": "round",
     "extend": "round",
+    "calibrate": "round",
     "baseline": "round",
     "quiet-baseline": "round",
     "promote": "finish",

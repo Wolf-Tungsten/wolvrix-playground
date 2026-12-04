@@ -1,7 +1,8 @@
 """Run the F51 complete-model gate."""
 
 import argparse
-from contextlib import nullcontext
+from collections import Counter
+from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -11,14 +12,13 @@ import sampling
 from tuning import binary, read
 
 import builds
-import metrics
 import timing
 import verdict
 
 
 MACHINE = read(Path(__file__).with_name("machine.json"))
 ACTIONS = ("clock-start", "candidate", "regen", "screen", "round", "extend",
-           "baseline", "quiet-baseline", "promote", "discard", "check")
+           "calibrate", "baseline", "quiet-baseline", "promote", "discard", "check")
 
 
 def publish(output, name, report):
@@ -34,9 +34,24 @@ def registration(paths, designs):
     }
 
 
-def measure(args, output, paths, designs, order, registration, batches, area):
-    sampling.measure(args, output, paths, order, registration["sha256"], batches,
-                     models=designs, events=verdict.EVENTS, area=area)
+def measure(args, output, paths, designs, order, registration, batches, area, *,
+            all_host_cpus=False, screen=False):
+    policy = MACHINE["load_policy"]
+    seen = Counter()
+    repeats = []
+    for side in order:
+        index = seen[side]
+        repeated = not screen and index < policy["repeated_positions"]
+        repeats.append(policy["runs_per_repeated_position"] if repeated else 1)
+        seen[side] += 1
+    with ExitStack() as locks:
+        if all_host_cpus:
+            for name in ("build.lock", "bigmem.lock"):
+                lock = locks.enter_context((args.work / "locks" / name).open("rb"))
+                shared.lock_fd(lock.fileno())
+        sampling.measure(args, output, paths, order, registration["sha256"], batches,
+                         models=designs, events=verdict.EVENTS, area=area, all_host_cpus=all_host_cpus,
+                         position_repeats=repeats, load_policy=policy, warmup=not screen)
 
 
 def parse_expect(text, variants):
@@ -95,7 +110,7 @@ def screen(args, output, frontier):
     registered = registration(paths, designs)
     batches = []
     try:
-        measure(args, output, paths, designs, list(paths), registered, batches, "screening")
+        measure(args, output, paths, designs, list(paths), registered, batches, "screening", screen=True)
         report = screening_results(batches[-1], variants, expectations)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         publish(output, "screening.json", {**registered, "verdict": "error",
@@ -108,11 +123,13 @@ def baseline(args, output, frontier):
     paths = {"frontier": binary(frontier), "gsim": args.gsim}
     designs = {"frontier": "complete", "gsim": "gsim"}
     registered = registration(paths, designs)
-    order = verdict.baseline_order(int(os.environ.get("F51_RUNS") or "3"))
+    runs = int(os.environ.get("F51_RUNS") or "3")
+    gsim_runs = int(os.environ.get("F51_GSIM_RUNS") or "2")
+    order = verdict.baseline_order(runs, gsim_runs)
     batches = []
     try:
         measure(args, output, paths, designs, order, registered, batches, "baseline")
-        report = verdict.baseline_results(batches[-1], MACHINE)
+        report = verdict.baseline_results(batches[-1], MACHINE, runs, gsim_runs)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         publish(output, "baseline.json", {**registered, "verdict": "error",
                                           "error": str(error), "batches": batches})
@@ -120,34 +137,55 @@ def baseline(args, output, frontier):
     publish(output, "baseline.json", {**registered, **report})
 
 
+def calibrate(args, output, frontier):
+    paths = dict.fromkeys(verdict.AA_SIDES, binary(frontier))
+    designs = dict.fromkeys(paths, "complete")
+    registered = registration(paths, designs)
+    runs = verdict.TIERS["light"][0]
+    count = int(os.environ.get("F51_CALIBRATION_BATCHES") or "3")
+    if count < 1:
+        raise ValueError("CALIBRATION_BATCHES must be positive")
+    report_path = output / "calibration.json"
+    previous = read(report_path) if report_path.is_file() else {}
+    policy = MACHINE["load_policy"]
+    batches = [batch for batch in previous.get("batches", [])
+               if previous.get("sha256") == registered["sha256"] and batch["complete"]
+               and batch.get("load_policy") == policy]
+    while len(batches) < count:
+        order = sampling.run_order(paths, runs, len(batches))
+        added = []
+        try:
+            measure(args, output, paths, designs, order, registered, added, "calibration")
+            report = verdict.noise_calibration([*batches, *added], runs)
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            publish(output, "calibration.json", {**registered, "verdict": "error", "error": str(error),
+                                                 "batches": batches, "failed_batches": added})
+            raise
+        batches.extend(added)
+        publish(output, "calibration.json", {**registered, **report, "batches": batches,
+                                             "verdict": "calibrated" if len(batches) == count else "sampling"})
+
+
 def quiet_baseline(args, output, frontier):
     paths = {"frontier": binary(frontier), "gsim": args.gsim}
     designs = {"frontier": "complete", "gsim": "gsim"}
-    order = list(paths) * int(os.environ["F51_RUNS"])
+    runs = int(os.environ["F51_RUNS"])
+    order = verdict.baseline_order(runs, runs)
     batches = []
-    with (args.work / "locks/build.lock").open("rb") as build_lock, \
-            (args.work / "locks/bigmem.lock").open("rb") as bigmem_lock:
-        shared.lock_fd(build_lock.fileno())
-        shared.lock_fd(bigmem_lock.fileno())
-        registered = registration(paths, designs)
-        try:
-            sampling.measure(args, output, paths, order, registered["sha256"], batches,
-                             models=designs, events=verdict.EVENTS, area="quiet", all_host_cpus=True)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            publish(output, "quiet.json", {**registered, "verdict": "error",
-                                            "error": str(error), "batches": batches})
-            raise
+    registered = registration(paths, designs)
+    try:
+        measure(args, output, paths, designs, order, registered, batches, "quiet", all_host_cpus=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        publish(output, "quiet.json", {**registered, "verdict": "error",
+                                        "error": str(error), "batches": batches})
+        raise
     batch = batches[-1]
-    summary = metrics.summarize(batches, paths, events=verdict.EVENTS)
-    void = metrics.mark_sentinel(batch, MACHINE["sentinel_spread_limit_pct"])
+    report = verdict.baseline_results(batch, MACHINE, runs, runs)
     other_cpus = [(pct, int(cpu), ordinal) for ordinal, row in enumerate(batch["runs"], 1)
                   for cpu, pct in row["host"]["cpu_utilization_pct"].items()
                   if int(cpu) != args.cpu and pct is not None]
-    max_pct, max_cpu, max_run = max(other_cpus)
-    publish(output, "quiet.json", {**registered, "verdict": "void" if void else "valid",
-                                   "cpu": args.cpu, "batch": batch, "summary": summary,
-                                   "C": metrics.ratio(summary["frontier"], summary["gsim"], metrics.WALL),
-                                   "other_cpu_peak": {"pct": max_pct, "cpu": max_cpu, "run": max_run}})
+    peak = dict(zip(("pct", "cpu", "run"), max(other_cpus))) if other_cpus else None
+    publish(output, "quiet.json", {**registered, **report, "cpu": args.cpu, "other_cpu_peak": peak})
 
 
 def latest_c(work, registered):
@@ -187,7 +225,7 @@ def sample_round(args, output, frontier):
     path = output / "verdict.json"
     old = read(path) if path.is_file() else {}
     if extending:
-        verdict.validate_extend(old)
+        verdict.validate_extend(old, MACHINE["load_policy"])
         variant = old["variant"]
     else:
         variant = required_variant()
@@ -296,6 +334,8 @@ def run(args, output):
         )
     elif args.action == "screen":
         screen(args, output, frontier)
+    elif args.action == "calibrate":
+        calibrate(args, output, frontier)
     elif args.action == "baseline":
         baseline(args, output, frontier)
     elif args.action == "quiet-baseline":
