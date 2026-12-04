@@ -21,7 +21,7 @@ MODEL = COMPLETE_MODEL
 CURRENT = OUTPUT != HISTORICAL
 TRANSFER_CALIBRATION = os.environ.get('R09B_TRANSFER_CALIBRATION')
 CALIBRATION = (OUTPUT if CURRENT else R09) / 'calibration'
-CAL_UNITS = (32, 319)
+CAL_UNITS = tuple(int(unit) for unit in os.environ.get('R09B_CAL_UNITS', '32 319').split())
 INSTRUCTION = re.compile(rb'^\s*([0-9a-f]+):\t((?:[0-9a-f]{2} )+)\s*\t(\S+)[ \t]*(.*)')
 DISPLACEMENT = re.compile(rb'0x([0-9a-f]+)\(%r\w+\)')
 METHOD = re.compile(rb'^void GrhSIM_SimTop::(compute_active_batch_\d+(?:_chunk\d+)?)\(')
@@ -29,7 +29,8 @@ NODE_CALL = re.compile(rb'^\s*sn_(\d+)\(')
 NODE_TARGET = re.compile(rb'<_ZN13GrhSIM_SimTop\d+(sn_\d+(?:_chunk\d+)?)E[^>]*>')
 EVENT_MARKERS = (b'compute_blocked_', b'compute_pending_unblocked', b'event_gate', b'event_open', b'event_masks')
 # Verified against byte 4153 in batch 173 for the old layout and sn_33224 for R14.
-BLOCKED_START = 0x1907100 if OUTPUT.name == 'R15s' else 0x1907D38
+BLOCKED_START = int(os.environ.get('R09B_BLOCKED_START',
+                                  '0x1907100' if OUTPUT.name == 'R15s' else '0x1907D38'), 0)
 BLOCKED_SIZE = 9528
 
 
