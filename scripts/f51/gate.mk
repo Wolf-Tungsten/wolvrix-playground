@@ -1,4 +1,4 @@
-F51_GATE_GOALS := clock-start candidate regen screen round extend baseline promote discard check
+F51_GATE_GOALS := clock-start candidate regen screen round extend baseline quiet-baseline promote discard check
 RUNS ?= 3
 export PYTHONDONTWRITEBYTECODE := 1
 export F51_ROUND := $(ROUND)

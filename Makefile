@@ -47,6 +47,8 @@ LOG_ONLY_SIM ?= 0
 BUILD_DIR ?= build
 WOLVRIX_BUILD_DIR ?= $(WOLVRIX_DIR)/build
 WOLVRIX_CMAKE_ARGS ?=
+WOLVRIX_BUILD_TARGETS ?=
+WOLVRIX_TEST_REGEX ?=
 WOLVRIX_TEST_TMP ?= $(CURDIR)/ptmp/ctest_tmp
 WOLVRIX_TEST_CCACHE ?= $(CURDIR)/ptmp/ctest_ccache
 FST_ROI_DISCOVERY_DIR := $(REPO_ROOT)/tools/fst_tools/roi_discovery
@@ -332,7 +334,7 @@ build:
 		-DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_C_COMPILER=$(CC) \
 		-DCMAKE_CXX_COMPILER=$(CXX) $(WOLVRIX_CMAKE_ARGS)
-	$(CMAKE) --build $(WOLVRIX_BUILD_DIR)
+	$(CMAKE) --build $(WOLVRIX_BUILD_DIR) $(if $(strip $(WOLVRIX_BUILD_TARGETS)),--target $(WOLVRIX_BUILD_TARGETS))
 
 build_fst_roi_discovery:
 	@$(MAKE) --no-print-directory -C $(FST_ROI_DISCOVERY_DIR) all
@@ -356,7 +358,7 @@ $(WOLVRIX_APP): build
 .PHONY: test_wolvrix
 test_wolvrix: build
 	mkdir -p $(WOLVRIX_TEST_TMP) $(WOLVRIX_TEST_CCACHE)
-	TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) --output-on-failure
+	TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) --output-on-failure $(if $(strip $(WOLVRIX_TEST_REGEX)),--no-tests=error -R '$(WOLVRIX_TEST_REGEX)')
 
 .PHONY: test_grh_semantic_tree
 test_grh_semantic_tree:

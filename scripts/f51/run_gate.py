@@ -11,13 +11,14 @@ import sampling
 from tuning import binary, read
 
 import builds
+import metrics
 import timing
 import verdict
 
 
 MACHINE = read(Path(__file__).with_name("machine.json"))
 ACTIONS = ("clock-start", "candidate", "regen", "screen", "round", "extend",
-           "baseline", "promote", "discard", "check")
+           "baseline", "quiet-baseline", "promote", "discard", "check")
 
 
 def publish(output, name, report):
@@ -117,6 +118,36 @@ def baseline(args, output, frontier):
                                           "error": str(error), "batches": batches})
         raise
     publish(output, "baseline.json", {**registered, **report})
+
+
+def quiet_baseline(args, output, frontier):
+    paths = {"frontier": binary(frontier), "gsim": args.gsim}
+    designs = {"frontier": "complete", "gsim": "gsim"}
+    order = list(paths) * int(os.environ["F51_RUNS"])
+    batches = []
+    with (args.work / "locks/build.lock").open("rb") as build_lock, \
+            (args.work / "locks/bigmem.lock").open("rb") as bigmem_lock:
+        shared.lock_fd(build_lock.fileno())
+        shared.lock_fd(bigmem_lock.fileno())
+        registered = registration(paths, designs)
+        try:
+            sampling.measure(args, output, paths, order, registered["sha256"], batches,
+                             models=designs, events=verdict.EVENTS, area="quiet", all_host_cpus=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            publish(output, "quiet.json", {**registered, "verdict": "error",
+                                            "error": str(error), "batches": batches})
+            raise
+    batch = batches[-1]
+    summary = metrics.summarize(batches, paths, events=verdict.EVENTS)
+    void = metrics.mark_sentinel(batch, MACHINE["sentinel_spread_limit_pct"])
+    other_cpus = [(pct, int(cpu), ordinal) for ordinal, row in enumerate(batch["runs"], 1)
+                  for cpu, pct in row["host"]["cpu_utilization_pct"].items()
+                  if int(cpu) != args.cpu and pct is not None]
+    max_pct, max_cpu, max_run = max(other_cpus)
+    publish(output, "quiet.json", {**registered, "verdict": "void" if void else "valid",
+                                   "cpu": args.cpu, "batch": batch, "summary": summary,
+                                   "C": metrics.ratio(summary["frontier"], summary["gsim"], metrics.WALL),
+                                   "other_cpu_peak": {"pct": max_pct, "cpu": max_cpu, "run": max_run}})
 
 
 def latest_c(work, registered):
@@ -267,6 +298,8 @@ def run(args, output):
         screen(args, output, frontier)
     elif args.action == "baseline":
         baseline(args, output, frontier)
+    elif args.action == "quiet-baseline":
+        quiet_baseline(args, output, frontier)
     elif args.action in ("round", "extend"):
         sample_round(args, output, frontier)
     elif args.action == "promote":

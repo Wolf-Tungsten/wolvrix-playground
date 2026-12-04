@@ -121,7 +121,7 @@ def host_evidence(cpus, before, after):
 
 
 def measure(args, output, paths, order, checksums, batches, *, models=None, events=None, copy="fresh",
-            area="perf"):
+            area="perf", all_host_cpus=False):
     """Measure a serial batch through the F48 launcher and F47 run targets."""
     if copy not in ("fresh", "same"):
         raise ValueError(f"Unknown executable copy policy: {copy}")
@@ -164,6 +164,12 @@ def measure(args, output, paths, order, checksums, batches, *, models=None, even
         except (OSError, ValueError) as error:
             cpus = []
             batch["l3_lookup_error"] = str(error)
+        observed_cpus = cpus
+        if all_host_cpus:
+            with Path("/proc/stat").open() as stream:
+                observed_cpus = [int(label[3:]) for line in stream
+                                 if (label := line.partition(" ")[0]).startswith("cpu")
+                                 and label[3:].isdigit()]
         common_copy = (shared.private_executable(next(iter(resolved.values())), WORK)
                        if copy == "same" else nullcontext())
         with common_copy as common:
@@ -178,14 +184,15 @@ def measure(args, output, paths, order, checksums, batches, *, models=None, even
                 try:
                     with run_copy as executable:
                         copy_stat = executable.stat()
-                        before = host_snapshot(cpus)
+                        before = host_snapshot(observed_cpus)
                         try:
                             row = shared.run_executable(run_args, ordinal, design, "base", side, events,
                                                         executable, {}, copy == "fresh",
                                                         expected_endpoint=endpoints[side])
                         finally:
-                            after = host_snapshot(cpus)
-                            noise = host_evidence(cpus, before, after)
+                            after = host_snapshot(observed_cpus)
+                            noise = host_evidence(observed_cpus, before, after)
+                            noise["l3_shared_cpus"] = cpus
                             if raw.is_dir():
                                 shared.save(raw / "host.json", noise)
                 except (OSError, ValueError, subprocess.CalledProcessError) as error:

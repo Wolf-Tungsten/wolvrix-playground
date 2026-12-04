@@ -16,6 +16,7 @@ STAGES = {
     "round": "round",
     "extend": "round",
     "baseline": "round",
+    "quiet-baseline": "round",
     "promote": "finish",
     "discard": "finish",
 }
