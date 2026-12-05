@@ -241,6 +241,7 @@ F46 从单时钟分图差集逐轮选取一个 Node，回溯各 pass 至 ingest�
 | [F49](F49-complete-model-performance-iteration-plan.md) | 单周期模型与完整模型（通用事件路线，FIRRTL + 外部 SV）同步性能迭代，三方（含 GSIM）从同一份 `SimTop.fir` 出发，以同批 GSIM 墙钟为参照：单周期须超过 GSIM，完整模型接近 GSIM | **R00e 已完成，R01 尚未开始。** Ryzen 9 9950X 的 R00e-b 起始基线按墙钟均值为 S = 1.253、C = 3.375。P7 为完整模型前沿。[R00e-b 报告](../../ptmp/firrtl-ingest/F49/rounds/R00e/codex/b/report.md) |
 | [F50](F50-event-model-upgrade-plan.md) | GRHSIM 事件模型升级：写口并入 Compute 就地写并受事件门（event-gate）控制，`p_nba` 发布被推迟的写入，副作用调用保持 Verilog 的执行次数 | **F50.0–F50.5 已完成。** FIRRTL XiangShan CoreMark 50k 正确性通过，旧 event 影子 Commit 路线已清理。F50 默认配置平均墙钟较同批 P7 增加 34.42%，C 从 3.243 增至 4.359，F49 性能判定为 `reject`。[实施记录](F50-event-model-upgrade-plan.md#11-实施记录) |
 | [F51](F51-complete-model-surpass-gsim-plan.md) | GRHSIM 完整模型性能迭代，从输入、pass、分图调度、代码生成各角度减少指令并提高 IPC，目标是 CoreMark 50k 同批墙钟超过 GSIM（C ≤ 0.98） | **2026-12-03 文档框架已建立，R00 尚未开始。** 起点为 F50 默认配置，C = 4.359。每轮硬截止 70 分钟，轮后立即复盘并写入方法库。 |
+| [F53](F53-event-static-instruction-plan.md) | 从 F51 R18 优化 GRHSIM-event 仿真性能，静态机器指令数须 ≤ GSIM 的 1.10 倍 | 前沿 R10 的 `.text` 较 F51 R18 缩小 11.50%，静态指令 11,704,621 条（GSIM 的 1.1954 倍）。R04 对 F51 R18 的同批墙钟下降 3.60%。R10 对 R07 的两批合计墙钟下降 0.71%，在标定波动内。 |
 
 F08 曾以本地 GSIM `a3ecb26` 的 `commonExpr()` 为依据保留源表达式边界。
 当前方案保留 simplify 自由：之后才按提示/MFFC 形成执行 node，再按
