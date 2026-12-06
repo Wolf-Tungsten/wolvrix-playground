@@ -188,6 +188,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="event-staged continuation rule (default: legacy)")
     parser.add_argument("--event-staged-dynamic-counts", action="store_true",
                         help="emit an event-staged model with runtime operation counts")
+    parser.add_argument("--event-staged-activity-driven-outputs", type=int, choices=(0, 1))
     for switch in ("inline-limits", "activity-word-registers", "elide-perf-counters"):
         parser.add_argument(f"--event-staged-{switch}", type=int, choices=(0, 1))
     parser.add_argument("--clock-port", default="clock")
@@ -237,6 +238,8 @@ def parse_args(argv=None) -> argparse.Namespace:
             parser.error("--event-staged-duplicate-epsilon must be in [0, 1]")
     elif args.event_staged_dynamic_counts:
         parser.error("--event-staged-dynamic-counts requires --simulation-model=event-staged")
+    elif args.event_staged_activity_driven_outputs is not None:
+        parser.error("--event-staged-activity-driven-outputs requires --simulation-model=event-staged")
     elif any(getattr(args, f"event_staged_{switch}") is not None
              for switch in ("inline_limits", "activity_word_registers", "elide_perf_counters")):
         parser.error("Stage-three generation switches require --simulation-model=event-staged")
@@ -385,6 +388,7 @@ def run_event_staged(args) -> int:
         max_tu_functions=getattr(args, "event_staged_max_tu_functions", 32),
         max_eval_rounds=args.max_round,
         dynamic_counts=args.event_staged_dynamic_counts,
+        activity_driven_outputs=args.event_staged_activity_driven_outputs,
         inline_limits=args.event_staged_inline_limits,
         activity_word_registers=args.event_staged_activity_word_registers,
         elide_perf_counters=args.event_staged_elide_perf_counters,

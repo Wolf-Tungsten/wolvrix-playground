@@ -107,6 +107,7 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               session=session, checkpoint=checkpoints,
                               fixed_cost=getattr(args, "fixed_cost", 0),
                               duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
+                              activity_driven_outputs=getattr(args, "activity_driven_outputs", None),
                               cross_node_values=os.environ.get("WOLVRIX_F54_CROSS_NODE_VALUES") == "1")
         candidate = Path(work) / "generated"
         candidate.mkdir()
@@ -549,6 +550,7 @@ def main():
                         help="event-staged continuation rule (default: legacy)")
     parser.add_argument("--dynamic-counts", action="store_true",
                         help="emit an event-staged model with runtime operation counts")
+    parser.add_argument("--activity-driven-outputs", type=int, choices=(0, 1))
     for switch in GENERATION_SWITCHES:
         parser.add_argument(f"--{switch}", type=int, choices=(0, 1))
     parser.add_argument("--cxx", default="clang++")

@@ -20,10 +20,14 @@ MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "partition", "duplicate", "order", "verify", "model")
+DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 
 
 def run_stage2(source, top, output, threads, capacity, *, session=None, checkpoint=True, in_memory=True,
-               cross_node_values=False, fixed_cost=0, duplicate_epsilon=None, duplicate_decisions=False):
+               cross_node_values=False, fixed_cost=0, duplicate_epsilon=None, duplicate_decisions=False,
+               activity_driven_outputs=None):
+    if activity_driven_outputs is None:
+        activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
     loads, passes = [], []
@@ -46,7 +50,9 @@ def run_stage2(source, top, output, threads, capacity, *, session=None, checkpoi
                     args = [f"-top={top}", f"-threads={threads}"]
                     if in_memory:
                         args.append("-in-memory")
-                    if name == "partition":
+                    if name == "cones" and activity_driven_outputs:
+                        args.append("-activity-driven-outputs=1")
+                    elif name == "partition":
                         args.append(f"-capacity={capacity}")
                         if fixed_cost:
                             args.append(f"-fixed-cost={fixed_cost}")
@@ -189,6 +195,7 @@ def main():
             command.add_argument("--input", type=Path, required=True)
             command.add_argument("--duplicate-epsilon", type=float)
             command.add_argument("--duplicate-decisions", action="store_true")
+            command.add_argument("--activity-driven-outputs", type=int, choices=(0, 1))
         elif name == "suite":
             inputs = command.add_mutually_exclusive_group(required=True)
             inputs.add_argument("--inputs", type=Path, nargs="+")
@@ -201,7 +208,8 @@ def main():
         parser.error("--threads and --capacity must be positive")
     if args.command == "run":
         run_stage2(args.input, args.top, args.output, args.threads, args.capacity,
-                   duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions)
+                   duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions,
+                   activity_driven_outputs=args.activity_driven_outputs)
         return 0
     sources = args.inputs or sorted(args.dut_dir.glob("dut_*.v"))
     if not sources:

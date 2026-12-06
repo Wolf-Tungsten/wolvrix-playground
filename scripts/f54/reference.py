@@ -19,16 +19,16 @@ ROOT = stage3.ROOT
 FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
             "array-reads", "decoder-families", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
-            "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
+            "activity-outputs", "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
             "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
             "shared-write-guards", "shared-write-guards-split", "round-register-chain", "round-event-chain")
 FIRRTL_FIXTURES = ("comb/basic.fir", "state/priority.fir", "memory/multi-clock.fir", "effects/ordered.fir")
 PRECISE_ROUND_FIXTURES = ("fixed-point", "word-dispatch", "round-register-chain", "round-event-chain",
-                          "state-write-change", "state-write-memory")
+                          "state-write-change", "state-write-memory", "activity-outputs")
 THREAD_COMPARISON_FIXTURES = ("round-trip", "guarded-construction", "state-write-change", "state-write-memory",
                               "publish-masks", "word-dispatch", "local-rewrites", "local-coverage", "shared-write-guards",
                               "shared-write-guards-split", "round-register-chain", "round-event-chain", "array-reads",
-                              "decoder-families")
+                              "decoder-families", "activity-outputs")
 
 
 def normalize(content):
@@ -93,6 +93,8 @@ def run_reference(args):
         cases = [case for case in cases if case[2] == "switch-counts"]
     if args.decoder_families_only:
         cases = [case for case in cases if case[0] == "decoder-families"]
+    if args.activity_outputs_only:
+        cases = [case for case in cases if case[0] == "activity-outputs"]
     rows = []
     for name, source, group in cases:
         if name == "shared-write-guards-split":
@@ -122,6 +124,8 @@ def run_reference(args):
                 case_args.capacity = 8 if name == "shared-write-guards-split" else 64
             if name == "decoder-families":
                 case_args.capacity = 1
+            if name == "activity-outputs":
+                case_args.activity_driven_outputs = 1
             stage3.generate_staged(source, "top", output, model, case_args, from_stage2=replay)
             row["generate_wall_s"] = time.perf_counter() - started
             row["generated"] = stage3.emitted_sources(model)
@@ -161,6 +165,18 @@ def run_reference(args):
                 header = (model / "grhsim_top_internal.hpp").read_text(encoding="utf-8")
                 counters = "PerfCounters perf_{};" in header
             write_reference(case_args, checkpoint, output, name, counters)
+            if name == "activity-outputs":
+                baseline = output / "baseline"
+                baseline_args = copy(case_args)
+                baseline_args.activity_driven_outputs = 0
+                stage3.generate_staged(source, "top", baseline, baseline / "model", baseline_args)
+                write_reference(baseline_args, baseline / "stage2/stage2.json", baseline, "activity-outputs-baseline", False)
+                expected = (output / "expected.txt").read_bytes()
+                observed = b"".join(line for line in expected.splitlines(keepends=True) if not line.startswith(b"@compute "))
+                if observed != (baseline / "expected.txt").read_bytes():
+                    raise ValueError(f"Activity-driven output publication changed the reference trace in {output}")
+                if (baseline / "inputs.txt").read_bytes() != (output / "inputs.txt").read_bytes():
+                    raise ValueError(f"Output activity reference fixtures use different inputs in {output}")
             if name in ("round-trip", "array-reads", "decoder-families"):
                 baseline = output / "baseline"
                 baseline.mkdir(exist_ok=True)
@@ -238,6 +254,7 @@ def main():
     parser.add_argument("--oracle", type=Path)
     parser.add_argument("--word-dispatch-counts-only", action="store_true")
     parser.add_argument("--decoder-families-only", action="store_true")
+    parser.add_argument("--activity-outputs-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
     parser.add_argument("--compile-jobs", type=int, default=1)
