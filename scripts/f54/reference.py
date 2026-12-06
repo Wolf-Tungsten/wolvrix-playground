@@ -18,7 +18,7 @@ from f54 import stage1, stage3
 ROOT = stage3.ROOT
 FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
-            "array-reads",
+            "array-reads", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
             "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
             "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
             "shared-write-guards", "shared-write-guards-split", "round-register-chain", "round-event-chain")

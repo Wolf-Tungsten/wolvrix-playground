@@ -23,6 +23,7 @@ F54_ACTIVITY_WORD_REGISTERS ?=
 F54_ELIDE_PERF_COUNTERS ?=
 F54_TRACE_CASES ?= event pending
 F54_TRACE_CAPACITIES ?= 1 35
+F54_FROZEN_EVENT_BASELINE ?=
 F54_STAGE3_SKIP_BUILD ?= 0
 F54_STAGE3_BUILD_DEP = $(if $(filter 1,$(F54_STAGE3_SKIP_BUILD)),,build_f54_stage3)
 F54_ENTRY_DISPATCH = $(if $(strip $(F54_DISPATCH)),--event-staged-dispatch "$(F54_DISPATCH)")
@@ -52,6 +53,7 @@ F54_ENTRY_FLAGS = --simulation-model event-staged --flatten-threads "$(F54_THREA
 
 .PHONY: build_f54_stage3 run_f54_stage3 run_f54_stage3_hdlbits run_all_f54_stage3_hdlbits
 .PHONY: run_f54_event_hdlbits compare_f54_stage3_hdlbits run_f54_stage3_traces run_f54_event_traces test_f54_all
+.PHONY: _f54_use_frozen_event_baseline
 .PHONY: test_f54_stage3_entry
 .PHONY: probe_f54_xiangshan
 .PHONY: run_f54_medium _f54_medium_driver
@@ -192,7 +194,18 @@ run_f54_event_traces: _f54_stage3_work
 		--cases $(F54_TRACE_CASES) --capacities $(F54_TRACE_CAPACITIES) \
 		2>&1 | tee "$(F54_R03_WORK)/traces-event.log"
 
-run_f54_stage3_traces: _f54_stage3_work $(F54_STAGE3_BUILD_DEP) run_f54_event_traces
+_f54_use_frozen_event_baseline: _f54_stage3_work
+	@test -s "$(F54_FROZEN_EVENT_BASELINE)/hdlbits/event/summary.json"
+	@test -s "$(F54_FROZEN_EVENT_BASELINE)/traces/event/summary.json"
+	@mkdir -p "$(F54_R03_WORK)/hdlbits" "$(F54_R03_WORK)/traces"
+	@for suite in hdlbits traces; do \
+		source="$(abspath $(F54_FROZEN_EVENT_BASELINE))/$$suite/event"; \
+		target="$(F54_R03_WORK)/$$suite/event"; \
+		if [ -L "$$target" ] && [ "$$(readlink -- "$$target")" = "$$source" ]; then continue; fi; \
+		ln -sT -- "$$source" "$$target" || exit; \
+	done
+
+run_f54_stage3_traces: _f54_stage3_work $(F54_STAGE3_BUILD_DEP) $(if $(F54_FROZEN_EVENT_BASELINE),_f54_use_frozen_event_baseline,run_f54_event_traces)
 	@set -o pipefail; $(F54_RUN_STAGE3) traces --model event-staged --output "$(F54_R03_WORK)/traces" \
 		--cases $(F54_TRACE_CASES) --capacities $(F54_TRACE_CAPACITIES) \
 		2>&1 | tee "$(F54_R03_WORK)/traces-event-staged.log"
@@ -204,7 +217,7 @@ test_f54_all:
 	$(MAKE) --no-print-directory test_f54_stage3 || status=1; \
 	$(MAKE) --no-print-directory test_f54_stage3_entry || status=1; \
 	$(MAKE) --no-print-directory test_f54_stage3_runtime || status=1; \
-	$(MAKE) --no-print-directory -k run_f54_event_hdlbits run_all_f54_stage3_hdlbits || status=1; \
+	$(MAKE) --no-print-directory -k $(if $(F54_FROZEN_EVENT_BASELINE),_f54_use_frozen_event_baseline,run_f54_event_hdlbits) run_all_f54_stage3_hdlbits || status=1; \
 	$(MAKE) --no-print-directory compare_f54_stage3_hdlbits || status=1; \
 	$(MAKE) --no-print-directory run_f54_stage3_traces || status=1; \
 	exit $$status
