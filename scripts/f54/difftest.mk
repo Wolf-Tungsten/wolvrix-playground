@@ -17,6 +17,7 @@ generate_f54_difftest:
 test_f54_difftest: generate_f54_difftest
 	+$(if $(filter 1,$(F54_STAGE3_SKIP_BUILD)),:,$(MAKE) --no-print-directory build_f54_stage3 F54_R03_WORK="$(F54_DIFFTEST_WORK)")
 	$(MAKE) --no-print-directory run_f54_stage3 F54_STAGE3_SKIP_BUILD=1 \
+		F54_DYNAMIC_COUNTS=1 \
 		F54_R03_WORK="$(F54_DIFFTEST_WORK)" F54_INPUT="$(F54_DIFFTEST_WORK)/SimTop.sv" F54_TOP=SimTop \
 		F54_STAGE3_OUTPUT="$(F54_DIFFTEST_WORK)"
 	@set -o pipefail; $(F54_DIFFTEST_PYTHON) audit 2>&1 | tee "$(F54_DIFFTEST_WORK)/audit.log"

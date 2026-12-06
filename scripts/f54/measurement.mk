@@ -11,12 +11,26 @@ START ?= 8000
 END ?= 20000
 
 MEASURE = PYTHONDONTWRITEBYTECODE=1 LC_ALL=C "$(PYTHON)" "$(SCRIPTS)/measurement.py"
+SIDE_LABEL = $(word 1,$(subst =, ,$(1)))
 
-.PHONY: compare r33 summarize window-study history verify-traces
+.PHONY: compare compare-many frontend-preflight r33 summarize window-study history verify-traces
 compare:
 	@$(MEASURE) --out "$(COMPARE_OUT)" --start "$(START)" --end "$(END)" \
 	    --samples "$(SAMPLES)" --side baseline "$(BASELINE)" --side candidate "$(CANDIDATE)" \
 	    $(if $(strip $(REFERENCE)),--reference GSIM "$(REFERENCE)" --reference-samples "$(REFERENCE_SAMPLES)")
+
+compare-many:
+	$(if $(filter file,$(origin OUT)),$(error compare-many requires an explicit OUT))
+	@F54_MEASUREMENT_LOCK="$(abspath $(dir $(OUT)))/measurement.lock" \
+	    $(MEASURE) --out "$(OUT)" --start "$(START)" --end "$(END)" \
+	    --samples "$(SAMPLES)" --rotate --frontend-counters \
+	    $(foreach side,$(SIDES),--side "$(call SIDE_LABEL,$(side))" "$(patsubst $(call SIDE_LABEL,$(side))=%,%,$(side))") \
+	    $(if $(strip $(REFERENCE)),--reference GSIM "$(REFERENCE)" --reference-samples "$(or $(REFERENCE_SAMPLES),3)") \
+	    $(if $(strip $(PROGRESS)),--progress "$(PROGRESS)") \
+	    $(if $(strip $(DEADLINE_FILE)),--deadline-file "$(DEADLINE_FILE)" --deadline-minutes "$(or $(DEADLINE_MINUTES),64)")
+
+frontend-preflight:
+	@$(MEASURE) --frontend-preflight
 
 r33:
 	@$(MEASURE) --out "$(R33)/samples" --progress "$(R33)/progress.md" \

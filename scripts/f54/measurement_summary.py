@@ -11,6 +11,15 @@ from statistics import median
 
 EVENTS = ("cycles:u", "instructions:u")
 METRICS = ("cycles_per_sim_cycle", "instructions_per_sim_cycle", "wall_seconds")
+L1I_EVENT = "ic_tag_hit_miss.instruction_cache_miss:u"
+ITLB_EVENT = "bp_l1_tlb_miss_l2_tlb_miss.all:u"
+BRANCH_EVENT = "branch-misses:u"
+FRONTEND_EVENTS = (*EVENTS, L1I_EVENT, ITLB_EVENT, BRANCH_EVENT)
+FRONTEND_COLUMNS = (
+    ("l1i_misses_per_sim_cycle", "L1I 缺失/仿真周期（千）"),
+    ("itlb_misses_per_sim_cycle", "L1/L2 iTLB 均缺失/仿真周期（千）"),
+    ("branch_misses_per_sim_cycle", "分支预测失败/仿真周期（千）"),
+)
 STUDY_WINDOWS = ((8000, 12000), (12000, 14000), (12000, 16000), (8000, 20000))
 PROGRESS = re.compile(rb"\[EMU_PROGRESS\] host_cycles=(\d+)\b[^\n]*?\bhost_ms=(\d+)")
 CYCLE_LIMIT = re.compile(rb"\[CYCLE_LIMIT\] cycles=(\d+) max_cycles=(\d+)\b")
@@ -104,7 +113,7 @@ def stat_window(path, start_s, end_s, events=EVENTS):
     return totals, minimum_running
 
 
-def measure(directory, start_cycle, end_cycle):
+def measure(directory, start_cycle, end_cycle, events=EVENTS):
     directory = Path(directory)
     if not 0 < start_cycle < end_cycle:
         raise ValueError("expected 0 < start cycle < end cycle")
@@ -112,9 +121,9 @@ def measure(directory, start_cycle, end_cycle):
     if exit_status:
         raise ValueError(f"sample exited with status {exit_status}")
     start_s, end_s, end_source, clock_jitter = progress_times(directory, start_cycle, end_cycle)
-    totals, running = stat_window(directory / "perf-stat.csv", start_s, end_s)
+    totals, running = stat_window(directory / "perf-stat.csv", start_s, end_s, events)
     sim_cycles = end_cycle - start_cycle
-    return {
+    result = {
         "start_cycle": start_cycle,
         "end_cycle": end_cycle,
         "end_source": end_source,
@@ -126,6 +135,13 @@ def measure(directory, start_cycle, end_cycle):
         "instructions_per_sim_cycle": totals["instructions:u"] / sim_cycles,
         "wall_seconds": end_s - start_s,
     }
+    if events == FRONTEND_EVENTS:
+        result.update(
+            l1i_misses_per_sim_cycle=totals[L1I_EVENT] / sim_cycles,
+            itlb_misses_per_sim_cycle=totals[ITLB_EVENT] / sim_cycles,
+            branch_misses_per_sim_cycle=totals[BRANCH_EVENT] / sim_cycles,
+        )
+    return result
 
 
 def markdown_row(columns):
@@ -146,11 +162,22 @@ def render_summary(batch_dir, base_label=None):
     grouped = defaultdict(list)
     summaries = {}
     windows = set()
+    batch_dir = Path(batch_dir)
+    schedule_path = batch_dir / "schedule.json"
+    schedule = json.loads(schedule_path.read_text()) if schedule_path.is_file() else {}
+    frontend = tuple(schedule.get("events", [])) == FRONTEND_EVENTS
+    metric_keys = (*METRICS, *(key for key, _ in FRONTEND_COLUMNS)) if frontend else METRICS
+    headings = ("CPU 周期/仿真周期（百万）", "指令/仿真周期（百万）", "墙钟（秒）")
+    scales = (1e6, 1e6, 1)
+    if frontend:
+        headings += tuple(heading for _, heading in FRONTEND_COLUMNS)
+        scales += (1e3,) * len(FRONTEND_COLUMNS)
+    align = ("---:",) * len(headings)
     lines = [
-        markdown_row(("样本", "二进制", "CPU 周期/仿真周期（百万）", "指令/仿真周期（百万）", "墙钟（秒）", "拷贝路径")),
-        markdown_row(("---", "---", "---:", "---:", "---:", "---")),
+        markdown_row(("样本", "二进制", *headings, "拷贝路径")),
+        markdown_row(("---", "---", *align, "---")),
     ]
-    for metadata_path in sorted(Path(batch_dir).glob("*/metadata.json")):
+    for metadata_path in sorted(batch_dir.glob("*/metadata.json")):
         directory = metadata_path.parent
         metadata = json.loads(metadata_path.read_text())
         label = metadata["label"]
@@ -160,11 +187,11 @@ def render_summary(batch_dir, base_label=None):
             result = json.loads(metrics_path.read_text())
             grouped[label].append(result)
             windows.add((result["start_cycle"], result["end_cycle"]))
-            values = [f"{result[metric] / scale:.3f}" for metric, scale in zip(METRICS, (1e6, 1e6, 1))]
+            values = [f"{result[metric] / scale:.3f}" for metric, scale in zip(metric_keys, scales)]
         else:
             status_path = directory / "exit-status"
             status = f"状态 {status_path.read_text().strip()}" if status_path.is_file() else "待完成"
-            values = ("缺测", "缺测", status)
+            values = ("缺测", "缺测", status, *("缺测",) * (len(headings) - 3))
         lines.append(markdown_row((directory.name, label, *values, f"`{copy}`")))
     if len(windows) > 1:
         raise ValueError("cannot combine measurements with different windows")
@@ -176,17 +203,17 @@ def render_summary(batch_dir, base_label=None):
         "",
         f"窗口为 {start:,}–{end:,} 仿真周期。每格依次为最小值 / 中位数 / 最大值 / 极差占中位数。",
         "",
-        markdown_row(("二进制", "有效样本", "CPU 周期/仿真周期（百万）", "指令/仿真周期（百万）", "墙钟（秒）")),
-        markdown_row(("---", "---:", "---:", "---:", "---:")),
+        markdown_row(("二进制", "有效样本", *headings)),
+        markdown_row(("---", "---:", *align)),
     ]
     for label, results in grouped.items():
-        summary = [stats([result[metric] for result in results]) for metric in METRICS]
+        summary = [stats([result[metric] for result in results]) for metric in metric_keys]
         summaries[label] = summary
-        formatted = [format_stats(stat, scale) for stat, scale in zip(summary, (1e6, 1e6, 1))]
+        formatted = [format_stats(stat, scale) for stat, scale in zip(summary, scales)]
         lines.append(markdown_row((label, len(results), *formatted)))
 
     if base_label is None:
-        base_label = next(iter(summaries))
+        base_label = schedule.get("baseline", next(iter(summaries)))
     if base_label not in summaries or len(summaries) < 2:
         return "\n".join(lines) + "\n"
     lines += [
@@ -198,7 +225,7 @@ def render_summary(batch_dir, base_label=None):
     for label, summary in summaries.items():
         if label == base_label:
             continue
-        differences = [100 * (current[1] / reference[1] - 1) for current, reference in zip(summary, base)]
+        differences = [100 * (current[1] / reference[1] - 1) for current, reference in zip(summary[:3], base[:3])]
         judgments = []
         for index in (0, 2):
             current, reference = summary[index], base[index]

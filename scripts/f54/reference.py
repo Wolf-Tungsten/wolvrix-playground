@@ -6,7 +6,9 @@ from copy import copy
 import difflib
 import hashlib
 import json
+import os
 from pathlib import Path
+import struct
 import subprocess
 import time
 
@@ -60,10 +62,19 @@ def normalize(content):
     return b"".join(normalized)
 
 
-def write_reference(args, checkpoint, output, name):
+def write_reference(args, checkpoint, output, name, counters):
     with (output / "reference.log").open("w", encoding="utf-8") as log:
-        subprocess.run([args.oracle, "compare", checkpoint, output, name, args.round_continuation or "legacy"],
+        subprocess.run([args.oracle, "compare", checkpoint, output, name, args.round_continuation or "legacy",
+                        "counters" if counters else "no-counters"],
                        check=True, stdout=log, stderr=subprocess.STDOUT)
+
+
+def check_word_dispatch_counts(output):
+    executions = [int(line) for line in (output / "node-executions.txt").read_text().splitlines()]
+    snapshot = (output / "counts.latest.bin").read_bytes()
+    counts = struct.unpack(f"=7Q{len(executions)}Q{len(executions)}Q", snapshot)
+    if counts[:3] != (1, len(executions), 1) or list(counts[7:7 + len(executions)]) != executions:
+        raise ValueError(f"Per-node execution counts differ from the schedule interpreter in {output}")
 
 
 def run_reference(args):
@@ -74,6 +85,9 @@ def run_reference(args):
     cases += [(Path(path).stem, FIRRTL / path, "firrtl") for path in FIRRTL_FIXTURES]
     cases.append(("state-write-memory", FIRRTL / "memory/multi-clock.fir", "firrtl"))
     cases += [(name, source, "precise") for name, source, _ in cases if name in PRECISE_ROUND_FIXTURES]
+    cases += [("word-dispatch", fixtures / "word-dispatch.json", group) for group in ("switch", "switch-counts")]
+    if args.word_dispatch_counts_only:
+        cases = [case for case in cases if case[2] == "switch-counts"]
     rows = []
     for name, source, group in cases:
         if name == "shared-write-guards-split":
@@ -87,9 +101,16 @@ def run_reference(args):
             replay = name in ("exchange", "activity-words", "word-dispatch", "publish-masks", "local-rewrites",
                               "local-coverage", "round-register-chain", "round-event-chain")
             case_args = copy(args)
-            case_args.round_continuation = "precise" if group == "precise" else None
+            case_args.round_continuation = "precise" if group in ("precise", "switch") else None
+            case_args.dynamic_counts = name in PRECISE_ROUND_FIXTURES and group != "switch"
+            case_args.dispatch = None
+            if group == "switch":
+                if case_args.activity_word_registers is None:
+                    case_args.activity_word_registers = 1
+                if case_args.elide_perf_counters is None:
+                    case_args.elide_perf_counters = 1
             if name == "word-dispatch":
-                case_args.dispatch = "straight"
+                case_args.dispatch = "switch" if group in ("switch", "switch-counts") else "straight"
             if name in ("shared-write-guards", "shared-write-guards-split"):
                 case_args.capacity = 8 if name == "shared-write-guards-split" else 64
             stage3.generate_staged(source, "top", output, model, case_args, from_stage2=replay)
@@ -102,10 +123,11 @@ def run_reference(args):
                 if name == "shared-write-guards" and rewrites["guarded_values"] < 2:
                     raise ValueError(f"Missing guarded private computations in {output}")
             markers = {
-                "activity-words": ("switch (bit) {",),
-                "word-dispatch": ("compute_word_0_part_0(", "compute_word_0_part_1(", "if (active_[0] & 0xffULL) {"),
+                "activity-words": ("compute_word_0(", "switch ("),
                 "local-rewrites": ("const auto f54_load_", "const bool f54_condition_"),
             }.get(name)
+            if name == "word-dispatch" and case_args.dispatch == "straight":
+                markers = ("compute_word_0_part_0(", "compute_word_0_part_1(", "if (active_[0] & 0xffULL) {")
             if markers:
                 sources = "\n".join(file.read_text(encoding="utf-8") for file in model.glob("*.cpp"))
                 if any(marker not in sources for marker in markers):
@@ -121,11 +143,16 @@ def run_reference(args):
                 row["deterministic_threads"] = [args.threads, other.threads]
             stage3.compile_model(row, model, output, args)
             checkpoint = source if replay else output / "stage2/stage2.json"
-            write_reference(case_args, checkpoint, output, name)
+            counters = case_args.dynamic_counts or case_args.elide_perf_counters == 0
+            if case_args.elide_perf_counters is None and not case_args.dynamic_counts:
+                header = (model / "grhsim_top_internal.hpp").read_text(encoding="utf-8")
+                counters = "PerfCounters perf_{};" in header
+            write_reference(case_args, checkpoint, output, name, counters)
             if name == "round-trip":
                 baseline = output / "baseline"
                 baseline.mkdir(exist_ok=True)
-                write_reference(case_args, fixtures / "round-trip-baseline.json", baseline, "round-trip-baseline")
+                write_reference(case_args, fixtures / "round-trip-baseline.json", baseline, "round-trip-baseline",
+                                counters)
                 for file in ("inputs.txt", "expected.txt"):
                     if (baseline / file).read_bytes() != (output / file).read_bytes():
                         raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
@@ -135,9 +162,15 @@ def run_reference(args):
             stage3.require_command(row, "link", ["make", "--no-print-directory", "_f54_reference_driver", *variables],
                                    output, threads=1)
             actual = output / "actual.txt"
+            env = os.environ.copy()
+            if group == "switch-counts":
+                (output / "counts.latest.bin").unlink(missing_ok=True)
+                evals = len((output / "inputs.txt").read_text().splitlines())
+                env.update(WOLVRIX_F54_COUNTS_PATH=str(output / "counts"),
+                           WOLVRIX_F54_COUNTS_EVAL_OFFSET=str(evals - 1), WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE="1")
             with actual.open("wb") as stream, (output / "simulate.log").open("wb") as log:
                 subprocess.run(["make", "--no-print-directory", "-s", "_f54_reference_eval", *variables],
-                               check=True, stdout=stream, stderr=log)
+                               check=True, stdout=stream, stderr=log, env=env)
             expected = (output / "expected.txt").read_bytes()
             actual = normalize(actual.read_bytes())
             (output / "normalized.txt").write_bytes(actual)
@@ -146,6 +179,8 @@ def run_reference(args):
                                           actual.splitlines(keepends=True), b"stage2", b"event-staged")
                 (output / "trace.diff").write_bytes(b"".join(diff))
                 raise ValueError(f"Reference mismatch in {output / 'trace.diff'}")
+            if group == "switch-counts":
+                check_word_dispatch_counts(output)
             row["evals"] = actual.count(b"@eval ")
             row["success"] = True
         except Exception as error:
@@ -187,11 +222,14 @@ def main():
     parser.add_argument("command", choices=("compare", "determinism"))
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--oracle", type=Path)
+    parser.add_argument("--word-dispatch-counts-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
     parser.add_argument("--compile-jobs", type=int, default=1)
     parser.add_argument("--cxx", default="clang++")
     parser.add_argument("--cxxflags", default="-std=c++20 -O2 -Wno-psabi")
+    for switch in stage3.GENERATION_SWITCHES:
+        parser.add_argument(f"--{switch}", type=int, choices=(0, 1))
     parser.set_defaults(max_function_ops=64, max_tu_functions=32, max_eval_rounds=256)
     args = parser.parse_args()
     if args.capacity < 1:

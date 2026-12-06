@@ -26,6 +26,11 @@ F50_MAKEFILE = ROOT / "scripts/f50/semantics.mk"
 F50_FIXTURES = ROOT / "wolvrix/tests/emit/data/f50"
 MODELS = ("event", "event-staged")
 STEPS = ("local", "shape", "verify", "model", "skeleton", "emit")
+GENERATION_SWITCHES = {
+    "inline-limits": ("skeleton",),
+    "activity-word-registers": ("shape", "skeleton"),
+    "elide-perf-counters": ("shape", "skeleton"),
+}
 TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "cpp_lines",
                   "compile_wall_s", "compile_cpu_s", "test_driver_link_wall_s")
 
@@ -57,6 +62,11 @@ def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
             if getattr(args, "dynamic_counts", False):
                 for name in ("shape", "skeleton", "emit"):
                     options[name].append("-dynamic-counts=1")
+            for switch, steps in GENERATION_SWITCHES.items():
+                setting = getattr(args, switch.replace("-", "_"), None)
+                if setting is not None:
+                    for step in steps:
+                        options[step].append(f"-{switch}={int(setting)}")
             round_continuation = getattr(args, "round_continuation", None)
             if round_continuation is not None:
                 options["shape"].append(f"-round-continuation={round_continuation}")
@@ -334,9 +344,16 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
                "--threads", str(args.threads), "--capacity", str(capacity),
                "--max-function-ops", str(args.max_function_ops), "--max-tu-functions", str(args.max_tu_functions),
                "--max-eval-rounds", str(args.max_eval_rounds), "--cxx", args.cxx,
-               f"--cxxflags={args.cxxflags}", "--compile-jobs", str(args.compile_jobs),
-               "run", "--model", args.model, "--kind", kind, "--case", case,
-               "--input", str(source), "--top", top, "--output", str(output)]
+               f"--cxxflags={args.cxxflags}", "--compile-jobs", str(args.compile_jobs)]
+    if args.dynamic_counts:
+        command.append("--dynamic-counts")
+    if args.model == "event-staged":
+        for switch in GENERATION_SWITCHES:
+            setting = getattr(args, switch.replace("-", "_"))
+            if setting is not None:
+                command.append(f"--{switch}={setting}")
+    command.extend(["run", "--model", args.model, "--kind", kind, "--case", case,
+                    "--input", str(source), "--top", top, "--output", str(output)])
     environment = {key: value for key, value in os.environ.items()
                    if key not in {"MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}}
     log = output / "run.log"
@@ -475,6 +492,8 @@ def run_traces(args):
     path.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
     args.cxxflags += " -DWOLVRIX_GRHSIM_PERF=1"
+    if args.model == "event-staged":
+        args.dynamic_counts = True
     rows = [run_worker(args, case, F50_FIXTURES / f"{case}.sv", path / case / str(capacity), capacity,
                        kind="trace", top="top")
             for case in args.cases for capacity in args.capacities]
@@ -530,6 +549,8 @@ def main():
                         help="event-staged continuation rule (default: legacy)")
     parser.add_argument("--dynamic-counts", action="store_true",
                         help="emit an event-staged model with runtime operation counts")
+    for switch in GENERATION_SWITCHES:
+        parser.add_argument(f"--{switch}", type=int, choices=(0, 1))
     parser.add_argument("--cxx", default="clang++")
     parser.add_argument("--cxxflags", default="-std=c++20 -O2 -Wno-psabi")
     parser.add_argument("--compile-jobs", type=int, default=1)

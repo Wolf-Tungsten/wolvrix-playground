@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+import csv
 from datetime import datetime
 import fcntl
 import hashlib
@@ -27,6 +28,7 @@ PROGRESS = re.compile(rb"\[EMU_PROGRESS\] host_cycles=(\d+)[^\n]*? host_ms=(\d+)
 CYCLE_LIMIT = re.compile(rb"\[CYCLE_LIMIT\] cycles=(\d+) max_cycles=(\d+)")
 sys.path.insert(0, str(ROOT / "scripts/f49"))
 from load_metadata import observe_load, text_section
+from measurement_summary import EVENTS, FRONTEND_EVENTS, measure, render_summary
 
 
 def write_json(path, value):
@@ -88,7 +90,23 @@ def preflight(sources):
     return ready
 
 
-def run_sample(directory, label, source, sha, section, start, end, progress):
+def frontend_preflight():
+    result = subprocess.run(
+        ["perf", "stat", "-x", ";", "-e", ",".join(FRONTEND_EVENTS), "--",
+         "taskset", "-c", str(CPU), "setarch", "-R", "bash", "-c",
+         "for ((i=0;i<150000;i++)); do :; done"],
+        check=True, stderr=subprocess.PIPE, text=True,
+    )
+    print(result.stderr, end="")
+    running = {}
+    for row in csv.reader(result.stderr.splitlines(), delimiter=";"):
+        if len(row) >= 5 and row[2] in FRONTEND_EVENTS and not row[0].startswith("<"):
+            running[row[2]] = float(row[4])
+    if any(running.get(event, 0) < 99 for event in FRONTEND_EVENTS):
+        raise ValueError(f"PMU preflight requires at least 99% occupancy for every event: {running}")
+
+
+def run_sample(directory, label, source, sha, section, start, end, progress, events):
     directory.mkdir()
     copy = directory / "emu"
     if source.stat().st_dev != directory.stat().st_dev:
@@ -105,7 +123,7 @@ def run_sample(directory, label, source, sha, section, start, end, progress):
         note(progress, f"{directory.name} start, copy `{copy}`")
         command = [sys.executable, str(CAP), "--memory-max-bytes", str(16 * 1024**3),
                    "--runtime-max-seconds", str(TIMEOUT), "--output", str(directory / "resources.json"),
-                   "--", "perf", "stat", "-I", "1000", "-x", ";", "-e", "cycles:u,instructions:u",
+                   "--", "perf", "stat", "-I", "1000", "-x", ";", "-e", ",".join(events),
                    "-o", str(directory / "perf-stat.csv"), "--",
                    sys.executable, __file__, "--mark", str(directory / "clock.tsv"),
                    "taskset", "-c", str(CPU), "prlimit", "--stack=8388608:", "setarch", "-R",
@@ -132,22 +150,24 @@ def run_sample(directory, label, source, sha, section, start, end, progress):
         metadata["load"] = loading
         write_json(directory / "metadata.json", metadata)
         try:
-            result = sample_metrics(directory, metadata)
+            result = sample_metrics(directory, metadata, events)
         except (ValueError, OSError, StopIteration) as error:
             note(progress, f"{directory.name} invalid: {error}")
             return False
         write_json(directory / "metrics.json", result)
+        counters = (f", {result['l1i_misses_per_sim_cycle']/1e3:.3f} k L1I misses/cycle, "
+                    f"{result['itlb_misses_per_sim_cycle']/1e3:.3f} k iTLB misses/cycle, "
+                    f"{result['branch_misses_per_sim_cycle']/1e3:.3f} k branch misses/cycle"
+                    if events == FRONTEND_EVENTS else "")
         note(progress, f"{directory.name} {result['cycles_per_sim_cycle']/1e6:.3f} M cycles/cycle, "
                        f"{result['instructions_per_sim_cycle']/1e6:.3f} M instructions/cycle, "
-                       f"{result['wall_seconds']:.3f} s")
+                       f"{result['wall_seconds']:.3f} s{counters}")
         return True
     finally:
         copy.unlink(missing_ok=True)
 
 
-def sample_metrics(directory, metadata):
-    from measurement_summary import measure
-
+def sample_metrics(directory, metadata, events):
     load = metadata["load"]
     if load["error"] or load["aslr_enabled"] is not False or load["stack_soft_kib"] != 8192:
         raise ValueError(load["error"] or "F51 launch settings could not be verified")
@@ -156,15 +176,13 @@ def sample_metrics(directory, metadata):
             or resources["memory_max_bytes"] != 16 * 1024**3 or resources["swap_max_bytes"] != 0
             or resources["runtime_max_seconds"] != TIMEOUT):
         raise ValueError("sample resource enforcement or exit was invalid")
-    result = measure(directory, metadata["start_cycle"], metadata["end_cycle"])
+    result = measure(directory, metadata["start_cycle"], metadata["end_cycle"], events)
     if min(result["perf_min_running_pct"].values()) < 99:
         raise ValueError("perf event occupancy is below 99%")
     return result
 
 
 def summarize(output):
-    from measurement_summary import render_summary
-
     report = render_summary(output)
     (output / "comparison.md").write_text(report)
     print(report, end="")
@@ -172,7 +190,7 @@ def summarize(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--side", nargs=2, action="append", default=[])
     parser.add_argument("--reference", nargs=2, action="append", default=[])
     parser.add_argument("--samples", type=int, default=5)
@@ -181,8 +199,16 @@ def main():
     parser.add_argument("--end", type=int, default=20000)
     parser.add_argument("--progress", type=Path)
     parser.add_argument("--deadline-file", type=Path)
+    parser.add_argument("--deadline-minutes", type=int, default=39)
+    parser.add_argument("--rotate", action="store_true")
+    parser.add_argument("--frontend-counters", action="store_true")
+    parser.add_argument("--frontend-preflight", action="store_true")
     parser.add_argument("--summarize", action="store_true")
     args = parser.parse_args()
+    if args.frontend_preflight:
+        return frontend_preflight()
+    if args.out is None:
+        parser.error("--out is required")
     output = args.out.resolve()
     if not output.is_relative_to(ROUNDS) or output == ROUNDS:
         parser.error("--out must be inside the F54 rounds archive")
@@ -202,10 +228,28 @@ def main():
     if filesystem.strip() != "ext4":
         raise ValueError(f"Sample directory must be on ext4: {output}")
     prepared = preflight(sources)
-    deadline = int(args.deadline_file.read_text()) + 39 * 60 if args.deadline_file else float("inf")
-    schedule = [label for _ in range(args.samples) for label, _ in args.side]
-    schedule += [label for _ in range(args.reference_samples) for label, _ in args.reference]
-    write_json(output / "schedule.json", {"order": schedule, "samples": dict(Counter(schedule))})
+    deadline = (int(args.deadline_file.read_text()) + args.deadline_minutes * 60
+                if args.deadline_file else float("inf"))
+    events = FRONTEND_EVENTS if args.frontend_counters else EVENTS
+    if args.rotate:
+        schedule = []
+        candidates = [label for label, _ in args.side]
+        references = [label for label, _ in args.reference]
+        for index in range(max(args.samples, args.reference_samples)):
+            shift = index % len(candidates)
+            round_labels = candidates[shift:] + candidates[:shift] if index < args.samples else []
+            if index < args.reference_samples:
+                position = min(index + 1, len(round_labels))
+                round_labels[position:position] = references
+            schedule.extend(round_labels)
+    else:
+        schedule = [label for _ in range(args.samples) for label, _ in args.side]
+        schedule += [label for _ in range(args.reference_samples) for label, _ in args.reference]
+    schedule_record = {"order": schedule, "samples": dict(Counter(schedule))}
+    if args.frontend_counters:
+        schedule_record["events"] = events
+        schedule_record["baseline"] = args.side[0][0]
+    write_json(output / "schedule.json", schedule_record)
     complete = True
     lock_path = Path(os.environ.get("F54_MEASUREMENT_LOCK", ROUNDS / "R33/measurement.lock"))
     with lock_path.open("a") as lock:
@@ -218,10 +262,10 @@ def main():
             directory = output / f"{ordinal:03}-{label}"
             source = sources[label]
             sha, section = prepared[source]
-            valid = run_sample(directory, label, source, sha, section, args.start, args.end, args.progress)
+            valid = run_sample(directory, label, source, sha, section, args.start, args.end, args.progress, events)
             complete &= valid
-            if ordinal == 1 and not valid:
-                note(args.progress, "First launch failed validation")
+            if not valid and (args.rotate or ordinal == 1):
+                note(args.progress, "Batch stopped after a sample failed validation")
                 break
     summarize(output)
     return int(not complete)
