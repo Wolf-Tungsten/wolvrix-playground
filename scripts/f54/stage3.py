@@ -57,6 +57,9 @@ def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
             if getattr(args, "dynamic_counts", False):
                 for name in ("shape", "skeleton", "emit"):
                     options[name].append("-dynamic-counts=1")
+            round_continuation = getattr(args, "round_continuation", None)
+            if round_continuation is not None:
+                options["shape"].append(f"-round-continuation={round_continuation}")
             dispatch = getattr(args, "dispatch", None)
             if dispatch is not None:
                 options["skeleton"].append(f"-dispatch={dispatch}")
@@ -523,6 +526,8 @@ def main():
     parser.add_argument("--max-eval-rounds", type=int, default=256)
     parser.add_argument("--dispatch", choices=("switch", "straight"),
                         help="event-staged activity-word dispatch (default: switch)")
+    parser.add_argument("--round-continuation", choices=("legacy", "precise"),
+                        help="event-staged continuation rule (default: legacy)")
     parser.add_argument("--dynamic-counts", action="store_true",
                         help="emit an event-staged model with runtime operation counts")
     parser.add_argument("--cxx", default="clang++")

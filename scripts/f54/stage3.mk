@@ -17,6 +17,7 @@ F54_MAX_TU_FUNCTIONS ?= 32
 F54_MAX_EVAL_ROUNDS ?= 256
 F54_DISPATCH ?=
 F54_DYNAMIC_COUNTS ?= 0
+F54_ROUND_CONTINUATION ?=
 F54_TRACE_CASES ?= event pending
 F54_TRACE_CAPACITIES ?= 1 35
 F54_STAGE3_SKIP_BUILD ?= 0
@@ -28,6 +29,7 @@ F54_RUN_STAGE3 = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECODE
 	--threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)" \
 	--max-function-ops "$(F54_MAX_FUNCTION_OPS)" --max-tu-functions "$(F54_MAX_TU_FUNCTIONS)" \
 	$(if $(strip $(F54_DISPATCH)),--dispatch "$(F54_DISPATCH)") \
+	$(if $(strip $(F54_ROUND_CONTINUATION)),--round-continuation "$(F54_ROUND_CONTINUATION)") \
 	$(if $(filter 1,$(F54_DYNAMIC_COUNTS)),--dynamic-counts) \
 	--max-eval-rounds "$(F54_MAX_EVAL_ROUNDS)" --cxx "$(F54_STAGE3_CXX)" --cxxflags="$(F54_STAGE3_CXXFLAGS)" \
 	--compile-jobs "$(F54_STAGE3_COMPILE_JOBS)"
@@ -36,6 +38,7 @@ F54_ENTRY_PYTHON = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECO
 F54_ENTRY_FLAGS = --simulation-model event-staged --flatten-threads "$(F54_THREADS)" \
 	--event-staged-max-function-ops "$(F54_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(F54_MAX_TU_FUNCTIONS)" \
 	$(F54_ENTRY_DISPATCH) \
+	$(if $(strip $(F54_ROUND_CONTINUATION)),--event-staged-round-continuation "$(F54_ROUND_CONTINUATION)") \
 	$(if $(filter 1,$(F54_DYNAMIC_COUNTS)),--event-staged-dynamic-counts)
 
 .PHONY: build_f54_stage3 run_f54_stage3 run_f54_stage3_hdlbits run_all_f54_stage3_hdlbits

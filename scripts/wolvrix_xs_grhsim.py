@@ -184,6 +184,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="fraction of stage-one C_op available for duplication")
     parser.add_argument("--event-staged-dispatch", choices=("switch", "straight"),
                         help="event-staged activity-word dispatch (default: switch)")
+    parser.add_argument("--event-staged-round-continuation", choices=("legacy", "precise"),
+                        help="event-staged continuation rule (default: legacy)")
     parser.add_argument("--event-staged-dynamic-counts", action="store_true",
                         help="emit an event-staged model with runtime operation counts")
     parser.add_argument("--clock-port", default="clock")
@@ -239,6 +241,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--event-staged-duplicate-epsilon requires --simulation-model=event-staged")
     elif args.event_staged_dispatch is not None:
         parser.error("--event-staged-dispatch requires --simulation-model=event-staged")
+    elif args.event_staged_round_continuation is not None:
+        parser.error("--event-staged-round-continuation requires --simulation-model=event-staged")
     elif any(hasattr(args, name) for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions")):
         parser.error("--event-staged-max-* switches require --simulation-model=event-staged")
     if args.sources_manifest and args.dump_pre_simplify_json:
@@ -371,6 +375,7 @@ def run_event_staged(args) -> int:
         fixed_cost=getattr(args, "event_staged_fixed_cost", 0),
         duplicate_epsilon=args.event_staged_duplicate_epsilon,
         dispatch=args.event_staged_dispatch,
+        round_continuation=args.event_staged_round_continuation,
         max_function_ops=getattr(args, "event_staged_max_function_ops", 64),
         max_tu_functions=getattr(args, "event_staged_max_tu_functions", 32),
         max_eval_rounds=args.max_round,

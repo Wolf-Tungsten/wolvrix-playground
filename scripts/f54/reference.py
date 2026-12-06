@@ -17,12 +17,14 @@ ROOT = stage3.ROOT
 FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
             "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
-            "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites",
-            "shared-write-guards", "shared-write-guards-split")
+            "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
+            "shared-write-guards", "shared-write-guards-split", "round-register-chain", "round-event-chain")
 FIRRTL_FIXTURES = ("comb/basic.fir", "state/priority.fir", "memory/multi-clock.fir", "effects/ordered.fir")
+PRECISE_ROUND_FIXTURES = ("fixed-point", "word-dispatch", "round-register-chain", "round-event-chain",
+                          "state-write-change", "state-write-memory")
 THREAD_COMPARISON_FIXTURES = ("round-trip", "guarded-construction", "state-write-change", "state-write-memory",
-                              "publish-masks", "word-dispatch", "local-rewrites", "shared-write-guards",
-                              "shared-write-guards-split")
+                              "publish-masks", "word-dispatch", "local-rewrites", "local-coverage", "shared-write-guards",
+                              "shared-write-guards-split", "round-register-chain", "round-event-chain")
 
 
 def normalize(content):
@@ -60,7 +62,7 @@ def normalize(content):
 
 def write_reference(args, checkpoint, output, name):
     with (output / "reference.log").open("w", encoding="utf-8") as log:
-        subprocess.run([args.oracle, "compare", checkpoint, output, name],
+        subprocess.run([args.oracle, "compare", checkpoint, output, name, args.round_continuation or "legacy"],
                        check=True, stdout=log, stderr=subprocess.STDOUT)
 
 
@@ -71,6 +73,7 @@ def run_reference(args):
     cases = [(name, fixtures / f"{name}.json", "directed") for name in DIRECTED]
     cases += [(Path(path).stem, FIRRTL / path, "firrtl") for path in FIRRTL_FIXTURES]
     cases.append(("state-write-memory", FIRRTL / "memory/multi-clock.fir", "firrtl"))
+    cases += [(name, source, "precise") for name, source, _ in cases if name in PRECISE_ROUND_FIXTURES]
     rows = []
     for name, source, group in cases:
         if name == "shared-write-guards-split":
@@ -81,8 +84,10 @@ def run_reference(args):
         row = {"name": name, "group": group, "input": str(source), "success": False}
         started = time.perf_counter()
         try:
-            replay = name in ("exchange", "activity-words", "word-dispatch", "publish-masks", "local-rewrites")
+            replay = name in ("exchange", "activity-words", "word-dispatch", "publish-masks", "local-rewrites",
+                              "local-coverage", "round-register-chain", "round-event-chain")
             case_args = copy(args)
+            case_args.round_continuation = "precise" if group == "precise" else None
             if name == "word-dispatch":
                 case_args.dispatch = "straight"
             if name in ("shared-write-guards", "shared-write-guards-split"):
@@ -116,11 +121,11 @@ def run_reference(args):
                 row["deterministic_threads"] = [args.threads, other.threads]
             stage3.compile_model(row, model, output, args)
             checkpoint = source if replay else output / "stage2/stage2.json"
-            write_reference(args, checkpoint, output, name)
+            write_reference(case_args, checkpoint, output, name)
             if name == "round-trip":
                 baseline = output / "baseline"
                 baseline.mkdir(exist_ok=True)
-                write_reference(args, fixtures / "round-trip-baseline.json", baseline, "round-trip-baseline")
+                write_reference(case_args, fixtures / "round-trip-baseline.json", baseline, "round-trip-baseline")
                 for file in ("inputs.txt", "expected.txt"):
                     if (baseline / file).read_bytes() != (output / file).read_bytes():
                         raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
