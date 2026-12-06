@@ -18,7 +18,7 @@ from f54 import stage1, stage3
 ROOT = stage3.ROOT
 FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
-            "array-reads", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
+            "array-reads", "decoder-families", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
             "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
             "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
             "shared-write-guards", "shared-write-guards-split", "round-register-chain", "round-event-chain")
@@ -27,7 +27,8 @@ PRECISE_ROUND_FIXTURES = ("fixed-point", "word-dispatch", "round-register-chain"
                           "state-write-change", "state-write-memory")
 THREAD_COMPARISON_FIXTURES = ("round-trip", "guarded-construction", "state-write-change", "state-write-memory",
                               "publish-masks", "word-dispatch", "local-rewrites", "local-coverage", "shared-write-guards",
-                              "shared-write-guards-split", "round-register-chain", "round-event-chain", "array-reads")
+                              "shared-write-guards-split", "round-register-chain", "round-event-chain", "array-reads",
+                              "decoder-families")
 
 
 def normalize(content):
@@ -70,7 +71,7 @@ def write_reference(args, checkpoint, output, name, counters):
                        check=True, stdout=log, stderr=subprocess.STDOUT)
 
 
-def check_word_dispatch_counts(output):
+def check_execution_counts(output):
     executions = [int(line) for line in (output / "node-executions.txt").read_text().splitlines()]
     snapshot = (output / "counts.latest.bin").read_bytes()
     counts = struct.unpack(f"=7Q{len(executions)}Q{len(executions)}Q", snapshot)
@@ -87,12 +88,17 @@ def run_reference(args):
     cases.append(("state-write-memory", FIRRTL / "memory/multi-clock.fir", "firrtl"))
     cases += [(name, source, "precise") for name, source, _ in cases if name in PRECISE_ROUND_FIXTURES]
     cases += [("word-dispatch", fixtures / "word-dispatch.json", group) for group in ("switch", "switch-counts")]
+    cases.append(("decoder-families", fixtures / "decoder-families.json", "decoder-counts"))
     if args.word_dispatch_counts_only:
         cases = [case for case in cases if case[2] == "switch-counts"]
+    if args.decoder_families_only:
+        cases = [case for case in cases if case[0] == "decoder-families"]
     rows = []
     for name, source, group in cases:
         if name == "shared-write-guards-split":
             source = fixtures / "shared-write-guards.json"
+        if group == "decoder-counts":
+            source = args.work / "directed/decoder-families/stage2/stage2.json"
         output = args.work / group / name
         output.mkdir(parents=True, exist_ok=True)
         model = output / "model"
@@ -100,10 +106,10 @@ def run_reference(args):
         started = time.perf_counter()
         try:
             replay = name in ("exchange", "activity-words", "word-dispatch", "publish-masks", "local-rewrites",
-                              "local-coverage", "round-register-chain", "round-event-chain")
+                              "local-coverage", "round-register-chain", "round-event-chain") or group == "decoder-counts"
             case_args = copy(args)
             case_args.round_continuation = "precise" if group in ("precise", "switch") else None
-            case_args.dynamic_counts = name in PRECISE_ROUND_FIXTURES and group != "switch"
+            case_args.dynamic_counts = (name in PRECISE_ROUND_FIXTURES and group != "switch") or group == "decoder-counts"
             case_args.dispatch = None
             if group == "switch":
                 if case_args.activity_word_registers is None:
@@ -114,9 +120,15 @@ def run_reference(args):
                 case_args.dispatch = "switch" if group in ("switch", "switch-counts") else "straight"
             if name in ("shared-write-guards", "shared-write-guards-split"):
                 case_args.capacity = 8 if name == "shared-write-guards-split" else 64
+            if name == "decoder-families":
+                case_args.capacity = 1
             stage3.generate_staged(source, "top", output, model, case_args, from_stage2=replay)
             row["generate_wall_s"] = time.perf_counter() - started
             row["generated"] = stage3.emitted_sources(model)
+            if name == "decoder-families":
+                rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
+                if rewrites["decode_families"] != 2 or rewrites["decode_comparisons"] != 16:
+                    raise ValueError(f"Expected two emitted eight-row decoder families in {output}")
             if name in ("shared-write-guards", "shared-write-guards-split"):
                 rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
                 if rewrites["write_groups"] != 2 or rewrites["grouped_writes"] != 16:
@@ -149,7 +161,7 @@ def run_reference(args):
                 header = (model / "grhsim_top_internal.hpp").read_text(encoding="utf-8")
                 counters = "PerfCounters perf_{};" in header
             write_reference(case_args, checkpoint, output, name, counters)
-            if name in ("round-trip", "array-reads"):
+            if name in ("round-trip", "array-reads", "decoder-families"):
                 baseline = output / "baseline"
                 baseline.mkdir(exist_ok=True)
                 baseline_name = f"{name}-baseline"
@@ -164,11 +176,12 @@ def run_reference(args):
                                    output, threads=1)
             actual = output / "actual.txt"
             env = os.environ.copy()
-            if group == "switch-counts":
+            if group in ("switch-counts", "decoder-counts"):
                 (output / "counts.latest.bin").unlink(missing_ok=True)
                 evals = len((output / "inputs.txt").read_text().splitlines())
+                offset = evals - 1 if group == "switch-counts" else 15
                 env.update(WOLVRIX_F54_COUNTS_PATH=str(output / "counts"),
-                           WOLVRIX_F54_COUNTS_EVAL_OFFSET=str(evals - 1), WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE="1")
+                           WOLVRIX_F54_COUNTS_EVAL_OFFSET=str(offset), WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE="1")
             with actual.open("wb") as stream, (output / "simulate.log").open("wb") as log:
                 subprocess.run(["make", "--no-print-directory", "-s", "_f54_reference_eval", *variables],
                                check=True, stdout=stream, stderr=log, env=env)
@@ -180,8 +193,8 @@ def run_reference(args):
                                           actual.splitlines(keepends=True), b"stage2", b"event-staged")
                 (output / "trace.diff").write_bytes(b"".join(diff))
                 raise ValueError(f"Reference mismatch in {output / 'trace.diff'}")
-            if group == "switch-counts":
-                check_word_dispatch_counts(output)
+            if group in ("switch-counts", "decoder-counts"):
+                check_execution_counts(output)
             row["evals"] = actual.count(b"@eval ")
             row["success"] = True
         except Exception as error:
@@ -224,6 +237,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--oracle", type=Path)
     parser.add_argument("--word-dispatch-counts-only", action="store_true")
+    parser.add_argument("--decoder-families-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
     parser.add_argument("--compile-jobs", type=int, default=1)

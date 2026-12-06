@@ -209,6 +209,7 @@ def run_stage1(source, top, output, threads, *, frontend=None, ingest_threads=No
                 timing["normalized_model"] = normalized_model
                 timing["optimization_iterations"] = iterations
                 timing["optimization_stop_reason"] = stop_reason
+                stage_pass("decode")
                 stage_pass("verify", args=[f"-checkpoint={checkpoint_path}"] if checkpoint else [])
                 stage_pass("model", args=[f"-model-output={model}"], role="final")
             finally:
