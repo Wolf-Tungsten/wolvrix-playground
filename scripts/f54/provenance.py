@@ -19,6 +19,7 @@ import re
 from struct import Struct
 import subprocess
 import sys
+from time import monotonic
 
 
 DWARF_FILE = re.compile(r"^file_names\[\s*(\d+)\]:")
@@ -495,18 +496,23 @@ class ProvenanceMap:
     def shared_dispatch_nodes(self, function):
         matching = self.dispatch.get(function)
         if not matching and function.startswith("p_compute_batch_") and function in self.function_files:
-            path = self.sources_dir / self.function_files[function]
-            text = path.read_text()
-            start = re.search(rf"::Impl::{re.escape(function)}\(", text)
-            if start:
-                stop = text.find("\n}", start.end())
-                words = set(re.findall(r"\bcompute_word_\d+", text[start.end():stop]))
-                matching = {node: line for word in sorted(words)
-                            for node, line in self.dispatch.get(word, {}).items()}
+            words = self.compute_batch_words(self.function_files[function]).get(function, ())
+            matching = {node: line for word in words for node, line in self.dispatch.get(word, {}).items()}
         if not matching:
             return ()
         return tuple((node, line, origin) for node, line in matching.items()
                      if (origin := self.at(VIRTUAL_SOURCE, line)) and origin.line)
+
+    @lru_cache(maxsize=32)
+    def compute_batch_words(self, filename):
+        """Share the wrapper scan across the functions in one translation unit."""
+        text = (self.sources_dir / filename).read_text()
+        batches = {}
+        for start in re.finditer(r"::Impl::(p_compute_batch_\w+)\(", text):
+            stop = text.find("\n}", start.end())
+            words = re.findall(r"\bcompute_word_\d+", text[start.end():stop])
+            batches.setdefault(start[1], tuple(sorted(set(words))))
+        return batches
 
     def shared_dispatch_allocations(self, function):
         nodes = self.shared_dispatch_nodes(function)
@@ -1344,13 +1350,17 @@ class SampleRun:
     elf: str = ""
     running: dict | None = None
     digest: str = ""
+    fraction: float = 1.0
 
     def samples(self):
+        window = self.window
+        if self.fraction < 1 and window:
+            window = (window[0], window[0] + (window[1] - window[0]) * self.fraction)
         if self.path.suffix == ".tsv":
             for row in tsv_rows(self.path):
-                if self.window and "time" in row:
+                if window and "time" in row:
                     timestamp = float(row["time"])
-                    if not self.window[0] <= timestamp < self.window[1]:
+                    if not window[0] <= timestamp < window[1]:
                         continue
                 yield row["event"], int(row["period"]), row["ip"], row.get("sym", ""), row["dso"]
             return
@@ -1366,7 +1376,7 @@ class SampleRun:
                         lost += 1
                     continue
                 timestamp, period, event, ip, symbol, dso = match.groups()
-                if self.window and not self.window[0] <= float(timestamp) < self.window[1]:
+                if window and not window[0] <= float(timestamp) < window[1]:
                     continue
                 yield event, int(period), ip, symbol, dso
             if process.wait():
@@ -1434,6 +1444,10 @@ def collected_samples(args, segments):
     details = []
     digest = ""
     for run in runs:
+        if getattr(args, "pilot_fraction", None):
+            if not run.window:
+                raise ValueError("--pilot-fraction requires a saved PMU time window")
+            run.fraction = args.pilot_fraction
         if run.digest:
             if not digest:
                 with args.elf.open("rb") as binary:
@@ -1458,9 +1472,12 @@ def collected_samples(args, segments):
                 else:
                     address = int(ip, 16)
                 key = (address, "main_elf") if address is not None else (None, "sample_no_elf_address")
+            elif name.startswith(("riscv64-nemu-", "nemu-", "libnemu")):
+                key = (None, "nemu")
+            elif name.endswith(".so") or ".so." in name:
+                key = (None, "runtime_library")
             else:
-                key = (None, "runtime_library" if file.endswith(".so") or ".so." in file
-                       else "external_dso")
+                key = (None, "external_dso")
             by_event[metric][key] += period
             totals[metric] += period
         if not totals:
@@ -1476,6 +1493,8 @@ def collected_samples(args, segments):
         details.append({"path": str(run.path), "sim_cycles": run.sim_cycles, "window": run.window,
                         "pmu_totals": run.totals, "sample_period_sum": dict(totals),
                         "running_percent": run.running, "elf_sha256": run.digest})
+        if run.fraction < 1:
+            details[-1]["pilot_window_fraction"] = run.fraction
     addresses = defaultdict(lambda: [0.0, 0.0])
     for index, event in enumerate(("instructions", "cycles")):
         for key, weight in weights[event].items():
@@ -1712,16 +1731,23 @@ def unresolved_samples(analysis, samples):
 
 def execute_analysis(args, mapper, firrtl=None):
     args.out.mkdir(parents=True, exist_ok=True)
+    started = monotonic()
     segments = executable_segments(args.elf)
     addresses, tasks = collected_samples(args, segments)
     line_samples = {address: value for (address, _), value in addresses.items() if address is not None}
     other_samples = [(role, value) for (address, role), value in addresses.items() if address is None]
     del addresses
     lines = LineTable(args.elf)
+    if getattr(args, "profile_top_only", False):
+        print(f"provenance: indexed {len(lines.starts):,} DWARF line ranges in {monotonic() - started:.1f}s",
+              file=sys.stderr, flush=True)
     inline = (InlineCallSites(inline_call_ranges(args.elf, mapper.entries))
               if isinstance(mapper, ProvenanceMap) else None)
     workers = getattr(args, "workers", 0)
     symbols, symbol_files = text_symbol_ends(args.elf, mapper.function_files if workers else None)
+    if getattr(args, "profile_top_only", False):
+        print(f"provenance: indexed inline calls and {len(symbols):,} text symbols in "
+              f"{monotonic() - started:.1f}s total", file=sys.stderr, flush=True)
     if workers:
         execute_parallel(args, mapper, firrtl, tasks, lines, inline, symbols, segments,
                          symbol_files, line_samples, other_samples)
@@ -1803,6 +1829,19 @@ def execute_parallel(args, mapper, firrtl, tasks, lines, inline, symbols, segmen
                      samples, other_samples):
     global _scan_context
     bounds = disassembly_bounds(segments, symbols, symbol_files, args.workers)
+    if args.pilot_fraction:
+        addresses = sorted(symbols)
+        prefixes = []
+        for start, end in bounds:
+            target = start + int((end - start) * args.pilot_fraction)
+            after = bisect_right(addresses, target)
+            stop = min(end, addresses[after]) if after < len(addresses) else end
+            if stop > start:
+                prefixes.append((start, stop))
+        bounds = prefixes
+        write_json(args.out / "pilot-scope.json", {"sample_window_fraction": args.pilot_fraction,
+                   "executable_ranges": bounds,
+                   "scanned_bytes": sum(end - start for start, end in bounds)})
     partitions = [{} for _ in bounds]
     starts = [start for start, end in bounds]
     for address, values in samples.items():
@@ -1842,6 +1881,7 @@ def execute_parallel(args, mapper, firrtl, tasks, lines, inline, symbols, segmen
     grouped, split = analysis.grouped, analysis.split
     analysis.grouped, analysis.split = metric_map(), metric_map()
     write_shared_dispatch(args, mapper, analysis)
+    sides = []
     for suffix, target, source, locations, sampled in (
             ("", grouped, analysis.grouped, analysis.locations, analysis.sampled_modules),
             ("-split", split, analysis.split, analysis.split_locations, analysis.sampled_split_modules)):
@@ -1850,32 +1890,43 @@ def execute_parallel(args, mapper, firrtl, tasks, lines, inline, symbols, segmen
         merge_metrics(target, aggregate_partition(source))
         paths = [args.out / f"partition-{index}{suffix}.tsv" for index in range(len(bounds))]
         paths.append(path)
-        attributed_lines = write_partitioned_statements(args.out, paths, suffix)
+        attributed_lines = write_partitioned_statements(args.out, paths, suffix, args.profile_top_only)
         write_tables(args, mapper, firrtl, target, {}, suffix, attributed_lines)
         write_tsv(args.out / f"module-sampled-static{suffix}.tsv",
                   ("module", "sampled_static_instructions"), sorted(sampled.items()))
+        sides.append((suffix, paths))
+    if args.profile_top_only:
+        selected = {(row["module"], row["fir_file"], int(row["fir_line"]))
+                    for suffix, _ in sides for metric in ("instructions", "cycles")
+                    for row in tsv_rows(args.out / f"top100-statements-{metric}{suffix}.tsv")}
+        for suffix, paths in sides:
+            write_partitioned_statements(args.out, paths, suffix, True, selected)
+    for _, paths in sides:
         for path in paths:
             path.unlink()
     write_paired_tables(args.out)
     write_analysis_evidence(args, mapper, firrtl, analysis, tasks)
 
 
-def partition_rows(path):
+def partition_rows(path, selected=None):
     with path.open(newline="") as stream:
         rows = csv.reader(stream, delimiter="\t")
         next(rows)
         for module, file, line, purpose, *fields in rows:
+            key = (module, file, int(line))
+            if selected is not None and key not in selected:
+                continue
             values = tuple(map(float, fields[:4]))
             weight = float(fields[4])
-            yield (module, file, int(line), purpose), values, weight, fields[5:]
+            yield (*key, purpose), values, weight, fields[5:]
 
 
 STATEMENT_SITE_COLUMNS = ("generated_file", "generated_line", "scala", "sources", "truncated", "nodes",
                           "node_executions_per_cycle")
 
 
-def write_partitioned_statements(out, paths, suffix):
-    tables = merge(*(partition_rows(path) for path in paths), key=lambda row: row[0])
+def write_partitioned_statements(out, paths, suffix, top_only=False, selected=None):
+    tables = merge(*(partition_rows(path, selected) for path in paths), key=lambda row: row[0])
     attributed_lines = Counter()
     top_candidates = {2: [], 3: []}
 
@@ -1899,6 +1950,7 @@ def write_partitioned_statements(out, paths, suffix):
     purpose_temp = purpose_path.with_suffix(".tsv.partial")
     columns = ("module", "fir_file", "fir_line")
     header = (*columns, *METRICS, *STATEMENT_SITE_COLUMNS)
+    publish = not top_only or selected is not None
     with statement_temp.open("w", newline="") as statement_stream, purpose_temp.open("w", newline="") as purpose_stream:
         statements = csv.writer(statement_stream, delimiter="\t", lineterminator="\n")
         purpose = csv.writer(purpose_stream, delimiter="\t", lineterminator="\n")
@@ -1907,20 +1959,24 @@ def write_partitioned_statements(out, paths, suffix):
         for key, contributions in groupby(purposes(), key=lambda row: row[0][:3]):
             def purpose_rows():
                 for row in contributions:
-                    purpose.writerow((*row[0], *row[1], *row[3], "", ""))
+                    if publish:
+                        purpose.writerow((*row[0], *row[1], *row[3], "", ""))
                     yield row
 
             values, (_, site) = combine(purpose_rows())
             row = (*key, *values, *site, "", "")
-            statements.writerow(row)
+            if publish:
+                statements.writerow(row)
             attributed_lines[key[0]] += 1
-            for metric, candidates in top_candidates.items():
+            for metric, candidates in top_candidates.items() if selected is None else ():
                 if values[metric] > 0 and not key[0].startswith("<"):
                     candidates.append((-values[metric], key, row))
                     if len(candidates) == 1024:
                         top_candidates[metric] = nsmallest(100, candidates)
     statement_temp.replace(statement_path)
     purpose_temp.replace(purpose_path)
+    if selected is not None:
+        return attributed_lines
     for metric, name in ((2, "instructions"), (3, "cycles")):
         rows = [row for _, _, row in nsmallest(100, top_candidates[metric])]
         for limit in (30, 100):
@@ -2153,6 +2209,443 @@ def comparison(before, after, out, compare, limit):
                 write_tsv(out / f"{scope}-{name}.tsv", header, ranked_rows(index)[:limit])
 
 
+WHOLE_VIEWS = (("primary", ""), ("split", "-split"))
+WHOLE_TOTAL = ""
+WHOLE_STATEMENT = ("module", "fir_file", "fir_line")
+WHOLE_PURPOSE_LABELS = {
+    "operation": "运算", "persistent_load": "持久装载", "boundary": "边界",
+    "activity": "活动位", "state_guard": "写守卫", "state_write": "状态写",
+    "array_memory": "存储访问", "dispatch": "调度", "call": "调用",
+}
+WHOLE_SHAPES = {
+    "static_instructions_per_fir_statement": "每语句静态指令",
+    "cpu_cycles_per_instruction": "CPI",
+    "overhead_instruction_fraction": "非运算指令占比",
+    "overhead_cycle_fraction": "非运算周期占比",
+    "instructions_per_static_instruction_per_sim_cycle": "活跃度",
+}
+
+
+def whole_amounts(row):
+    return [float(row[metric]) for metric in METRICS]
+
+
+def whole_accumulate(table, key, purpose, values):
+    add_metrics(table[key, WHOLE_TOTAL], values)
+    add_metrics(table[key, purpose], values)
+
+
+def whole_columns(purposes):
+    return [f"{purpose or 'total'}_{view}_{metric}" for purpose in (WHOLE_TOTAL, *purposes)
+            for metric in METRICS for view, _ in WHOLE_VIEWS]
+
+
+def whole_values(tables, key, purposes):
+    return [f"{tables[view].get((key, purpose), (0, 0, 0, 0))[index]:.12g}"
+            for purpose in (WHOLE_TOTAL, *purposes) for index in range(len(METRICS))
+            for view, _ in WHOLE_VIEWS]
+
+
+def whole_path(parts):
+    return ".".join(re.sub(r"([.\\\[\]])", r"\\\1", part) for part in parts)
+
+
+def whole_subsystem(parts):
+    if "core_with_l2" not in parts:
+        return whole_path(parts[:4])
+    tile = parts.index("core_with_l2") + 1
+    if parts[tile:tile + 1] != ("core",):
+        return whole_path(parts[:tile + 1])
+    depth = tile + 2
+    if parts[tile + 1:depth] in (("backend",), ("frontend",), ("memBlock",)):
+        if parts[depth:depth + 1] == ("inner",):
+            depth += 1
+        depth += 1
+        if parts[depth - 1:depth] == ("ctrlBlock",):
+            depth += 1
+    return whole_path(parts[:depth])
+
+
+def whole_family(parts):
+    pairs = set(zip(parts, parts[1:]))
+    if ("ctrlBlock", "rob") in pairs:
+        return "ROB"
+    if ("ctrlBlock", "rat") in pairs:
+        return "RAT"
+    if any(part.lower().startswith("issuequeue") for part in parts):
+        return "IQ"
+    if any(part.lower() in {"lsq", "loadqueue", "storequeue"} for part in parts):
+        return "LSQ"
+    return ""
+
+
+def whole_inventory(fir, baseline):
+    firrtl = Firrtl(fir, declarations=False)
+    paths = {}
+    buckets = defaultdict(Counter)
+    definitions = {module: 0 for module in firrtl.modules}
+    pending = [((firrtl.top,), firrtl.top)]
+    while pending:
+        parts, module = pending.pop()
+        bucket = whole_subsystem(parts)
+        paths[whole_path(parts)] = bucket, whole_family(parts)
+        buckets[bucket][module] += 1
+        definitions[module] += 1
+        pending.extend(((*parts, child), definition) for child, definition in firrtl.modules[module].items())
+    inventory = {module: (count, firrtl.statement_counts[module]) for module, count in definitions.items()}
+    if baseline:
+        expected = {row["module"]: (int(row["instances"]), int(row["firrtl_statements"]))
+                    for row in tsv_rows(baseline)}
+        if expected != inventory:
+            raise ValueError(f"FIRRTL definitions, instance counts or statement counts differ from {baseline}")
+    subsystem_counts = {bucket: (sum(modules.values()), len(modules),
+                                 sum(firrtl.statement_counts[module] * count for module, count in modules.items()),
+                                 sum(firrtl.statement_counts[module] for module in modules))
+                        for bucket, modules in buckets.items()}
+    return inventory, paths, subsystem_counts
+
+
+def whole_close(actual, expected):
+    return abs(actual - expected) <= max(1e-4, abs(expected) * 1e-8)
+
+
+def whole_groups(raw, paths, subsystem_counts, coverage):
+    modules = {view: defaultdict(empty_metrics) for view, _ in WHOLE_VIEWS}
+    subsystems = {view: defaultdict(empty_metrics) for view, _ in WHOLE_VIEWS}
+    families = {view: defaultdict(empty_metrics) for view, _ in WHOLE_VIEWS}
+    unfamiliar = set()
+    all_purposes = set(WHOLE_PURPOSE_LABELS)
+    total = [sum(row[metric] for row in coverage["categories"].values()) for metric in METRICS]
+    for view, suffix in WHOLE_VIEWS:
+        total_by_modules = empty_metrics()
+        model_by_purpose = defaultdict(empty_metrics)
+        model_by_instance = defaultdict(empty_metrics)
+        for row in tsv_rows(raw / f"module-purpose{suffix}.tsv"):
+            module, purpose = row["module"], row["purpose"]
+            values = whole_amounts(row)
+            whole_accumulate(modules[view], module, purpose, values)
+            all_purposes.add(purpose)
+            add_metrics(total_by_modules, values)
+            if not module.startswith("<") or module[1:-1] in MODEL_CATEGORIES:
+                add_metrics(model_by_purpose[purpose], values)
+        if any(not whole_close(actual, expected) for actual, expected in zip(total_by_modules, total)):
+            raise ValueError(f"{view} module totals differ from coverage: {total_by_modules} vs {total}")
+        for row in tsv_rows(raw / f"instance-purpose{suffix}.tsv"):
+            instance, purpose = row["instance"], row["purpose"]
+            values = whole_amounts(row)
+            if instance not in paths:
+                unfamiliar.add(instance)
+            bucket, family = paths.get(instance, ("<unrecognized FIRRTL path>", ""))
+            whole_accumulate(subsystems[view], bucket, purpose, values)
+            add_metrics(model_by_instance[purpose], values)
+            if family:
+                add_metrics(families[view][family], values)
+        for purpose in model_by_purpose.keys() | model_by_instance.keys():
+            expected, actual = model_by_purpose[purpose], model_by_instance[purpose]
+            remainder = [0.0 if whole_close(have, want) else want - have for have, want in zip(actual, expected)]
+            if any(value < 0 for value in remainder):
+                raise ValueError(f"{view} instance {purpose} metrics exceed module metrics: {remainder}")
+            if any(remainder):
+                whole_accumulate(subsystems[view], "<missing FIRRTL path>", purpose, remainder)
+        model_total = [sum(values[index] for values in model_by_purpose.values()) for index in range(len(METRICS))]
+        expected = [coverage["model"][metric] for metric in METRICS]
+        if any(not whole_close(actual, want) for actual, want in zip(model_total, expected)):
+            raise ValueError(f"{view} model totals differ from model coverage: {model_total} vs {expected}")
+        for key, _ in subsystems[view]:
+            subsystem_counts.setdefault(key, (0, 0, 0, 0))
+    return modules, subsystems, families, sorted(all_purposes), unfamiliar, total
+
+
+def whole_rank(table, keys, index=3):
+    return sorted(keys, key=lambda key: (-table[key, WHOLE_TOTAL][index], key))
+
+
+def whole_statement_tables(raw, out, fir, purposes):
+    ranks = {}
+    annotations = {}
+    ranked_totals = {}
+    for view, suffix in WHOLE_VIEWS:
+        for measure in ("cycles", "instructions"):
+            ranked = {}
+            for index, row in enumerate(tsv_rows(raw / f"top100-statements-{measure}{suffix}.tsv"), 1):
+                key = tuple(row[field] for field in WHOLE_STATEMENT)
+                ranked[key] = index
+                ranked_totals[view, key] = whole_amounts(row)
+                if row.get("scala"):
+                    annotations.setdefault(key, row["scala"])
+            ranks[view, measure] = ranked
+    wanted = set().union(*ranks.values())
+    statements = {view: defaultdict(empty_metrics) for view, _ in WHOLE_VIEWS}
+    for view, suffix in WHOLE_VIEWS:
+        selected = raw / f"top-statement-purpose{suffix}.tsv"
+        if not selected.is_file():
+            selected = raw / f"statement-purpose{suffix}.tsv"
+        for row in tsv_rows(selected):
+            key = tuple(row[field] for field in WHOLE_STATEMENT)
+            if key in wanted:
+                whole_accumulate(statements[view], key, row["purpose"], whole_amounts(row))
+    for (view, key), expected in ranked_totals.items():
+        actual = statements[view][key, WHOLE_TOTAL]
+        if any(not whole_close(have, want) for have, want in zip(actual, expected)):
+            raise ValueError(f"{view} statement-purpose totals differ from ranked row {key}: {actual} vs {expected}")
+    # A split contributor can inherit a different source's representative Scala position.
+    by_file = defaultdict(set)
+    for _, file, line in wanted:
+        by_file[file].add(int(line))
+    for file, lines in by_file.items():
+        path = Path(file)
+        if not path.is_file() and path.name == fir.name:
+            path = fir
+        exact_annotations = {}
+        for line, content in fir_lines(path, lines).items():
+            match = re.search(r"@\[.*\]\s*$", content)
+            exact_annotations[str(line)] = match[0] if match else ""
+        for key in wanted:
+            if key[1] == file and key[2] in exact_annotations:
+                annotations[key] = exact_annotations[key[2]]
+    header = (*WHOLE_STATEMENT, "scala", *(f"rank_{view}_{measure}" for view, measure in ranks),
+              *whole_columns(purposes))
+    for (view, measure), ranked in ranks.items():
+        write_tsv(out / f"top100-statements-{measure}-{view}.tsv", header,
+                  ((*key, annotations.get(key, ""), *(other.get(key, "") for other in ranks.values()),
+                    *whole_values(statements, key, purposes)) for key in ranked))
+    return ranks, statements, annotations
+
+
+def whole_ratio(part, total):
+    return part / total if total else None
+
+
+def whole_shape_tables(out, modules, inventory, total):
+    shapes = {view: {} for view, _ in WHOLE_VIEWS}
+    ranks = {}
+    overhead = OVERHEAD | {"state_guard"}
+    for view, _ in WHOLE_VIEWS:
+        table = modules[view]
+        for module, (_, count) in inventory.items():
+            static, _, instructions, cycles = table[module, WHOLE_TOTAL]
+            overhead_amounts = [table.get((module, purpose), (0, 0, 0, 0)) for purpose in overhead]
+            shapes[view][module] = (whole_ratio(static, count), whole_ratio(cycles, instructions),
+                                    whole_ratio(sum(row[2] for row in overhead_amounts), instructions),
+                                    whole_ratio(sum(row[3] for row in overhead_amounts), cycles),
+                                    whole_ratio(instructions, static), whole_ratio(instructions, total[2]),
+                                    whole_ratio(cycles, total[3]))
+        eligible = [module for module, values in shapes[view].items()
+                    if max(values[-2] or 0, values[-1] or 0) >= 0.002]
+        for index, name in enumerate(WHOLE_SHAPES):
+            rows = [(module, shapes[view][module][index]) for module in eligible if shapes[view][module][index] is not None]
+            ranks[view, name] = sorted(rows, key=lambda row: (-row[1], row[0]))[:10]
+    fields = (*WHOLE_SHAPES, "whole_instruction_fraction", "whole_cycle_fraction")
+    write_tsv(out / "shape.tsv", ("module", *(f"{name}_{view}" for name in fields for view, _ in WHOLE_VIEWS)),
+              ((module, *(shapes[view][module][index] for index in range(len(fields)) for view, _ in WHOLE_VIEWS))
+               for module in sorted(inventory)))
+    write_tsv(out / "shape-top10.tsv", ("view", "metric", "rank", "module", "value",
+                                      "whole_instruction_fraction", "whole_cycle_fraction"),
+              ((view, name, rank, module, value, *shapes[view][module][-2:])
+               for (view, name), rows in ranks.items() for rank, (module, value) in enumerate(rows, 1)))
+    return shapes, ranks
+
+
+def whole_markdown_table(stream, header, rows):
+    for row in (header, ("---",) * len(header), *rows):
+        stream.write("| " + " | ".join(str(cell).replace("|", r"\|") for cell in row) + " |\n")
+    stream.write("\n")
+
+
+def whole_percent(part, total):
+    return f"{part / total:.2%}" if total else "—"
+
+
+def whole_pair(tables, key, metric, scale=1000):
+    return " / ".join(f"{tables[view][key, WHOLE_TOTAL][metric] / scale:,.2f}" for view, _ in WHOLE_VIEWS)
+
+
+def whole_coverage(out, coverage, total):
+    model = coverage["model"]
+    source_less = coverage["synthetic_without_fir_source"]
+    categories = {
+        "model_unmapped": coverage["model_unmapped_fraction"],
+        "synthetic_only": {metric: whole_ratio(source_less[metric], model[metric]) for metric in METRICS},
+        "multi_source": coverage["model_multi_source_fraction"],
+    }
+    outside = {category: values for category, values in coverage["categories"].items()
+               if category not in MODEL_CATEGORIES}
+    rows = []
+    for category, row in categories.items():
+        amounts = [(row[metric] or 0.0) * model[metric] for metric in METRICS]
+        rows.append((category, "model", *amounts, *(row[metric] for metric in METRICS)))
+    for category, row in outside.items():
+        amounts = [row[metric] for metric in METRICS]
+        fractions = [whole_ratio(part, whole) for part, whole in zip(amounts, total)]
+        rows.append((category, "whole_attempt", *amounts, *fractions))
+    write_tsv(out / "coverage.tsv", ("category", "denominator", *METRICS,
+                                    *(f"{metric}_fraction" for metric in METRICS)), rows)
+    write_json(out / "coverage.json", coverage)
+    labels = ("未映射", "仅合成标记", "多来源")
+    return [(label, *(f"{row[metric]:.4%}" if row[metric] is not None else "—" for metric in METRICS))
+            for label, row in zip(labels, categories.values())], outside
+
+
+def whole_fragment(out, inventory, subsystem_counts, group_tables, statements, shape, coverage_tables):
+    modules, subsystems, families, purposes, unfamiliar, total = group_tables
+    statement_ranks, statement_tables, annotations = statements
+    shapes, shape_ranks = shape
+    coverage_rows, external = coverage_tables
+    temporary = out / "report-tables.md.partial"
+    with temporary.open("w") as stream:
+        stream.write("## 覆盖率\n\n")
+        whole_markdown_table(stream, ("模型内部", "静态指令", "静态字节", "动态指令", "CPU 周期"), coverage_rows)
+        labels = {"driver": "difftest 驱动及主 ELF 其他代码", "nemu": "NEMU", "runtime_library": "运行时库",
+                  "external_dso": "其他 DSO", "compiler_glue": "通用编译器胶合代码",
+                  "compiler_padding": "链接填充", "sample_no_elf_address": "样本地址未解析",
+                  "sample_address_unresolved": "主 ELF 样本未定位到指令"}
+        whole_markdown_table(stream, ("独立分类", "静态指令", "静态字节", "千指令/仿真周期",
+                                      "千 CPU 周期/仿真周期", "整机周期份额"),
+                             [(labels.get(name, name), f"{row[METRICS[0]]:,}", f"{row[METRICS[1]]:,}",
+                               f"{row[METRICS[2]] / 1000:,.2f}", f"{row[METRICS[3]] / 1000:,.2f}",
+                               whole_percent(row[METRICS[3]], total[3])) for name, row in external.items()])
+        stream.write("外部 DSO 的静态开销不在主 ELF 计数范围内。 [覆盖率明细](tables/coverage.tsv)\n\n")
+        stream.write("## 全模块与子系统\n\n")
+        stream.write(f"覆盖 {len(inventory):,} 个定义和 {sum(row[0] for row in inventory.values()):,} 个实例，"
+                     "成对读数为主来源 / 均分，静态和动态计数均按用途列出。 "
+                     "[全模块](tables/modules.tsv) · [全子系统](tables/subsystems.tsv)\n\n")
+        if unfamiliar:
+            stream.write(f"有 {len(unfamiliar):,} 个来源路径无法对应冻结层次，保留在子系统表汇总行。\n\n")
+        top_modules = {view: {module: rank for rank, module in enumerate(whole_rank(modules[view], inventory)[:20], 1)}
+                       for view, _ in WHOLE_VIEWS}
+        stream.write("### 动态 CPU 周期最多的模块\n\n")
+        whole_markdown_table(stream, ("名次", "模块", "实例", "FIRRTL 语句", "千指令/仿真周期", "千 CPU 周期/仿真周期"),
+                             [(" / ".join(str(top_modules[view].get(module, "—")) for view, _ in WHOLE_VIEWS),
+                               module, *inventory[module], whole_pair(modules, module, 2), whole_pair(modules, module, 3))
+                              for module in dict.fromkeys((*top_modules["primary"], *top_modules["split"]))])
+        stream.write("### 主要子系统\n\n")
+        significant = [key for key in whole_rank(subsystems["primary"], subsystem_counts)
+                       if total[3] and any(subsystems[view][key, WHOLE_TOTAL][3] >= 0.002 * total[3]
+                                           for view, _ in WHOLE_VIEWS)]
+        prefix = "SimTop.cpu.l_soc.core_with_l2."
+        whole_markdown_table(stream, ("实例路径分组", "实例", "千指令/仿真周期", "千 CPU 周期/仿真周期", "整机周期份额"),
+                             [(key.removeprefix(prefix), subsystem_counts[key][0],
+                               whole_pair(subsystems, key, 2), whole_pair(subsystems, key, 3),
+                               " / ".join(whole_percent(subsystems[view][key, WHOLE_TOTAL][3], total[3])
+                                          for view, _ in WHOLE_VIEWS)) for key in significant])
+        stream.write("## 热点语句\n\n")
+        for measure, index, label in (("cycles", 3, "CPU 周期"), ("instructions", 2, "退休指令")):
+            selected = dict.fromkeys(key for view, _ in WHOLE_VIEWS
+                                     for key in list(statement_ranks[view, measure])[:15])
+            rows = []
+            for key in selected:
+                by_purpose = []
+                for purpose in purposes:
+                    values = [statement_tables[view].get((key, purpose), (0, 0, 0, 0))[index] / 1000
+                              for view, _ in WHOLE_VIEWS]
+                    if any(values):
+                        by_purpose.append(f"{WHOLE_PURPOSE_LABELS.get(purpose, purpose)} {values[0]:.2f}/{values[1]:.2f}")
+                scala = re.sub(r"[^\s\[]*/([^/\s]+\.scala)", r"\1", annotations.get(key, ""))
+                ranks = " / ".join(str(statement_ranks[view, measure].get(key, "—")) for view, _ in WHOLE_VIEWS)
+                rows.append((ranks, key[0], f"{Path(key[1]).name}:{key[2]}", scala or "—",
+                             whole_pair(statement_tables, key, index), " · ".join(by_purpose)))
+            whole_markdown_table(stream, ("名次", "模块", "FIRRTL", "Scala", f"千{label}/仿真周期", "用途分解"), rows)
+        stream.write("[周期前 100（主来源）](tables/top100-statements-cycles-primary.tsv) · "
+                     "[周期前 100（均分）](tables/top100-statements-cycles-split.tsv) · "
+                     "[指令前 100（主来源）](tables/top100-statements-instructions-primary.tsv) · "
+                     "[指令前 100（均分）](tables/top100-statements-instructions-split.tsv)\n\n")
+        stream.write("## 形态指标\n\n")
+        stream.write("每种口径仅从整机动态指令或 CPU 周期份额至少为 0.2% 的模块中排名。"
+                     "非运算包括调度、调用、边界、活动位和写守卫。 "
+                     "[全模块形态](tables/shape.tsv) · [各项排名](tables/shape-top10.tsv)\n\n")
+        whole_markdown_table(stream, ("指标", "主来源最高 10 个", "均分最高 10 个"),
+                             [(label, *("、".join(f"{module} {value:.3g}" for module, value in shape_ranks[view, metric])
+                                        for view, _ in WHOLE_VIEWS)) for metric, label in WHOLE_SHAPES.items()])
+        whole_observations(stream, inventory, subsystem_counts, group_tables, statements, shape)
+    temporary.replace(out / "report-tables.md")
+
+
+def whole_observations(stream, inventory, subsystem_counts, group_tables, statements, shape):
+    modules, subsystems, families, _, _, total = group_tables
+    statement_ranks, statement_tables, _ = statements
+    shapes, shape_ranks = shape
+    if not total[2] or not total[3]:
+        return
+    stream.write("## 发现\n\n")
+    major = {view: Counter() for view, _ in WHOLE_VIEWS}
+    for view, _ in WHOLE_VIEWS:
+        for path in subsystem_counts:
+            tail = path.partition(".core_with_l2.")[2]
+            key = ".".join(tail.split(".")[:2]) if tail.startswith("core.") else tail
+            key = key or (path if path.startswith("<") else "SoC/仿真顶层")
+            major[view][key] += subsystems[view][path, WHOLE_TOTAL][3]
+    stream.write("- 整机周期主要分布在 " + "、".join(
+        f"{key} " + " / ".join(whole_percent(major[view][key], total[3]) for view, _ in WHOLE_VIEWS)
+        for key, _ in major["primary"].most_common(6)) + "。\n")
+    top5 = {view: whole_rank(modules[view], inventory)[:5] for view, _ in WHOLE_VIEWS}
+    top5_share = " / ".join(whole_percent(sum(modules[view][module, WHOLE_TOTAL][3] for module in top5[view]), total[3])
+                            for view, _ in WHOLE_VIEWS)
+    stream.write(f"- 各口径前五个模块合计占整机周期 {top5_share}。\n")
+    cpi = total[3] / total[2]
+    high_cpi = shape_ranks["primary", "cpu_cycles_per_instruction"][:5]
+    stream.write(f"- 整机 CPI 为 {cpi:.2f}。合格模块中主来源 CPI 最高的是 " + "、".join(
+        f"{module} {value:.2f}" for module, value in high_cpi) + "。\n")
+    high_overhead = shape_ranks["primary", "overhead_cycle_fraction"][:5]
+    stream.write("- 主来源非运算周期份额最高的模块是 " + "、".join(
+        f"{module} {value:.1%}（指令 {shapes['primary'][module][2] or 0:.1%}）"
+        for module, value in high_overhead) + "。\n")
+    groups = ("ROB", "IQ", "LSQ", "RAT")
+    group_shares = "、".join(f"{group} " + " / ".join(whole_percent(families[view][group][3], total[3])
+                                                       for view, _ in WHOLE_VIEWS) for group in groups)
+    combined = [sum(families[view][group][3] for group in groups) / total[3] for view, _ in WHOLE_VIEWS]
+    comparison = "两种口径均落在历史区间内" if all(0.258 <= value <= 0.316 for value in combined) else \
+        "存在落在历史区间外的口径"
+    stream.write(f"- 四类实例整机周期份额为 {group_shares}，合计 {combined[0]:.2%} / {combined[1]:.2%}。"
+                 f"R45 根据 R38 估计约 25.8%–31.6%，本轮{comparison}。模型版本和归因方法不同。\n")
+    for measure, index, label in (("cycles", 3, "周期"), ("instructions", 2, "指令")):
+        if not statement_ranks["primary", measure]:
+            continue
+        key = next(iter(statement_ranks["primary", measure]))
+        paired = " / ".join(whole_percent(statement_tables[view][key, WHOLE_TOTAL][index],
+                                           modules[view][key[0], WHOLE_TOTAL][index]) for view, _ in WHOLE_VIEWS)
+        top_share = " / ".join(whole_percent(sum(statement_tables[view][statement, WHOLE_TOTAL][index]
+                                                 for statement in list(statement_ranks[view, measure])[:15]),
+                                             total[index]) for view, _ in WHOLE_VIEWS)
+        stream.write(f"- 主来源{label}首位 {key[0]} 的 {Path(key[1]).name}:{key[2]} 占该模块动态{label} {paired}。"
+                     f"各口径前 15 条语句合计占整机动态{label} {top_share}。\n")
+    purpose_groups = (({"operation", "persistent_load"}, "运算及持久装载", 14.456),
+                      ({"dispatch", "schedule", "scheduler", "dispatch_schedule", "call", "function",
+                        "function_prologue_call"}, "调度及调用", 7.812),
+                      ({"boundary", "boundary_compare_store", "activity", "activation", "active_bit",
+                        "state_guard", "state_write"}, "边界及状态写", 2.580))
+    for names, label, prior in purpose_groups:
+        paired = " / ".join(whole_percent(sum(row[3] for (module, purpose), row in modules[view].items()
+                                            if purpose in names and (module in inventory or module in {"[synthetic]", "<synthetic>"})),
+                                         total[3]) for view, _ in WHOLE_VIEWS)
+        stream.write(f"- {label}占整机周期 {paired}，R38 对 R37 同类的估计为 {prior / 26.416:.1%}。\n")
+
+
+def write_whole_report(args):
+    args.out.mkdir(parents=True, exist_ok=True)
+    inventory, paths, subsystem_counts = whole_inventory(args.fir, args.inventory)
+    coverage = json.loads((args.raw / "coverage.json").read_text())
+    groups = whole_groups(args.raw, paths, subsystem_counts, coverage)
+    modules, subsystems, families, purposes, unfamiliar, total = groups
+    module_keys = set(inventory)
+    module_keys.update(key for view, _ in WHOLE_VIEWS for key, _ in modules[view])
+    columns = whole_columns(purposes)
+    write_tsv(args.out / "modules.tsv", ("module", "fir_instances", "fir_statements", *columns),
+              ((key, *inventory.get(key, (0, 0)), *whole_values(modules, key, purposes))
+               for key in whole_rank(modules["primary"], module_keys)))
+    write_tsv(args.out / "subsystems.tsv", ("instance_path", "fir_instances", "distinct_definitions",
+                                          "instantiated_fir_statements", "distinct_definition_fir_statements", *columns),
+              ((key, *subsystem_counts[key], *whole_values(subsystems, key, purposes))
+               for key in whole_rank(subsystems["primary"], subsystem_counts)))
+    write_json(args.out / "inventory.json", {"firrtl_definitions": len(inventory), "firrtl_instances": len(paths),
+                                            "unrecognized_instance_paths": sorted(unfamiliar), "purpose_order": purposes,
+                                            "family_metrics": {view: dict(rows) for view, rows in families.items()}})
+    statements = whole_statement_tables(args.raw, args.out, args.fir, purposes)
+    shape = whole_shape_tables(args.out, modules, inventory, total)
+    coverage_tables = whole_coverage(args.out, coverage, total)
+    whole_fragment(args.out, inventory, subsystem_counts, groups, statements, shape, coverage_tables)
+    print(f"{len(inventory)} FIRRTL definitions, {len(paths)} FIRRTL instances, {len(subsystem_counts)} path buckets")
+
+
 def main():
     csv.field_size_limit(sys.maxsize)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2163,6 +2656,10 @@ def main():
                          help="legacy site TSV or compact site directory for per-statement node counts")
     analyze.add_argument("--workers", type=int, choices=range(1, 17),
                          help="analyze a generated model in bounded parallel ranges")
+    analyze.add_argument("--profile-top-only", action="store_true",
+                         help="retain statements and purposes for the union of top 100 rankings")
+    analyze.add_argument("--pilot-fraction", type=float,
+                         help="scan prefixes of one sample window and each executable range")
     gsim = subparsers.add_parser("gsim", help="analyze GSIM assignments by FIRRTL instance")
     gsim.add_argument("--source-dir", type=Path, required=True)
     gsim.add_argument("--top")
@@ -2181,6 +2678,10 @@ def main():
         command.add_argument("--audit-size", type=int, default=30)
         command.add_argument("--audit-seed", type=int, action="append", help="seed for weighted IP audit draws")
         command.add_argument("--ips", action="store_true", help="write per-sampled-IP evidence")
+    report = subparsers.add_parser("whole-report", help="join comparable attribution tables with FIRRTL hierarchy")
+    for option in ("raw", "fir", "out"):
+        report.add_argument(f"--{option}", type=Path, required=True)
+    report.add_argument("--inventory", type=Path, help="frozen definition, instance and statement counts to verify")
     diff = subparsers.add_parser("diff", help="compare two staged attribution directories")
     compare = subparsers.add_parser("compare", help="compare staged and GSIM by module definition")
     for command, sides in ((diff, ("before", "after")), (compare, ("gsim", "staged"))):
@@ -2189,9 +2690,16 @@ def main():
         command.add_argument("--out", type=Path, required=True)
         command.add_argument("--limit", type=int, default=40)
     args = parser.parse_args()
-    if args.command == "analyze":
+    if args.command == "whole-report":
+        write_whole_report(args)
+    elif args.command == "analyze":
         if args.workers and args.node_counts:
             parser.error("--workers does not produce per-statement node execution counts")
+        if args.profile_top_only and not args.workers:
+            parser.error("--profile-top-only requires --workers")
+        if args.pilot_fraction is not None and (not 0 < args.pilot_fraction < 1 or not args.workers
+                                                or len(args.run) != 1 or args.sample):
+            parser.error("--pilot-fraction requires --workers and exactly one --run")
         execute_analysis(args, ProvenanceMap(args.map, args.sites, args.node_counts, indexed=bool(args.workers)),
                          Firrtl(args.fir, declarations=False) if args.fir else None)
     elif args.command == "gsim":
