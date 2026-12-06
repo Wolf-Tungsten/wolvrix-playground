@@ -21,14 +21,15 @@ DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-
             "array-reads", "decoder-families", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
             "activity-outputs", "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
             "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
-            "shared-write-guards", "shared-write-guards-split", "round-register-chain", "round-event-chain")
+            "shared-write-guards", "shared-write-guards-split", "segmented-nodes",
+            "round-register-chain", "round-event-chain")
 FIRRTL_FIXTURES = ("comb/basic.fir", "state/priority.fir", "memory/multi-clock.fir", "effects/ordered.fir")
 PRECISE_ROUND_FIXTURES = ("fixed-point", "word-dispatch", "round-register-chain", "round-event-chain",
-                          "state-write-change", "state-write-memory", "activity-outputs")
+                          "state-write-change", "state-write-memory", "activity-outputs", "segmented-nodes")
 THREAD_COMPARISON_FIXTURES = ("round-trip", "guarded-construction", "state-write-change", "state-write-memory",
                               "publish-masks", "word-dispatch", "local-rewrites", "local-coverage", "shared-write-guards",
                               "shared-write-guards-split", "round-register-chain", "round-event-chain", "array-reads",
-                              "decoder-families", "activity-outputs")
+                              "decoder-families", "activity-outputs", "segmented-nodes")
 
 
 def normalize(content):
@@ -88,6 +89,7 @@ def run_reference(args):
     cases.append(("state-write-memory", FIRRTL / "memory/multi-clock.fir", "firrtl"))
     cases += [(name, source, "precise") for name, source, _ in cases if name in PRECISE_ROUND_FIXTURES]
     cases += [("word-dispatch", fixtures / "word-dispatch.json", group) for group in ("switch", "switch-counts")]
+    cases.append(("segmented-nodes", fixtures / "segmented-nodes.json", "switch"))
     cases.append(("decoder-families", fixtures / "decoder-families.json", "decoder-counts"))
     if args.word_dispatch_counts_only:
         cases = [case for case in cases if case[2] == "switch-counts"]
@@ -126,6 +128,13 @@ def run_reference(args):
                 case_args.capacity = 1
             if name == "activity-outputs":
                 case_args.activity_driven_outputs = 1
+            if name == "segmented-nodes":
+                case_args.partition_mode = "equal"
+                case_args.unbounded_same_source = True
+                case_args.unbounded_writes = True
+                case_args.segment_large_supernodes = 1
+                case_args.max_function_ops = 4
+                case_args.activity_driven_outputs = 1
             stage3.generate_staged(source, "top", output, model, case_args, from_stage2=replay)
             row["generate_wall_s"] = time.perf_counter() - started
             row["generated"] = stage3.emitted_sources(model)
@@ -142,6 +151,7 @@ def run_reference(args):
             markers = {
                 "activity-words": ("compute_word_0(", "switch ("),
                 "local-rewrites": ("const auto f54_load_", "const bool f54_condition_"),
+                "segmented-nodes": ("_segment_0(", "frame.f54_l_", "frame.f54_write_enabled_"),
             }.get(name)
             if name == "word-dispatch" and case_args.dispatch == "straight":
                 markers = ("compute_word_0_part_0(", "compute_word_0_part_1(", "if (active_[0] & 0xffULL) {")
@@ -257,6 +267,7 @@ def main():
     parser.add_argument("--activity-outputs-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
+    stage3.add_partition_options(parser)
     parser.add_argument("--compile-jobs", type=int, default=1)
     parser.add_argument("--cxx", default="clang++")
     parser.add_argument("--cxxflags", default="-std=c++20 -O2 -Wno-psabi")

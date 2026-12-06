@@ -1,11 +1,22 @@
 F54_R02_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02
 F54_STAGE2_OUTPUT ?= $(F54_R02_WORK)/stage2
 F54_CAPACITY ?= 64
+F54_UNBOUNDED_SAME_SOURCE ?= 0
+F54_UNBOUNDED_WRITES ?= 0
+F54_PARTITION_MODE ?=
+F54_PARTITION_PROFILE ?=
+F54_BOUNDARY_COST ?=
+F54_PARTITION_SWITCHES = \
+	$(if $(filter 1,$(F54_UNBOUNDED_SAME_SOURCE)),--$(1)unbounded-same-source) \
+	$(if $(filter 1,$(F54_UNBOUNDED_WRITES)),--$(1)unbounded-writes) \
+	$(if $(strip $(F54_BOUNDARY_COST)),--$(1)boundary-cost "$(F54_BOUNDARY_COST)") \
+	$(if $(strip $(F54_PARTITION_MODE)),--$(1)partition-mode "$(F54_PARTITION_MODE)") \
+	$(if $(strip $(F54_PARTITION_PROFILE)),--$(1)partition-profile "$(F54_PARTITION_PROFILE)")
 F54_STAGE2_TEST_TARGETS := grhsim-stage2-pass-tests grhsim-stage2-order-test grhsim-stage2-verify-test grhsim-stage2-interpreter-test
 F54_STAGE2_ORACLE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-stage2-interpreter-test
 F54_RUN_STAGE2 = TMPDIR="$(abspath $(F54_R02_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/stage2.py" \
-	--threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)"
+	--threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)" $(call F54_PARTITION_SWITCHES)
 
 .PHONY: build_f54_stage2 run_f54_stage2 test_f54_stage2 test_f54_stage2_passes test_f54_stage2_determinism
 .PHONY: test_f54_stage2_hdlbits test_f54_stage2_firrtl

@@ -30,6 +30,7 @@ GENERATION_SWITCHES = {
     "inline-limits": ("skeleton",),
     "activity-word-registers": ("shape", "skeleton"),
     "elide-perf-counters": ("shape", "skeleton"),
+    "segment-large-supernodes": ("shape",),
 }
 TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "cpp_lines",
                   "compile_wall_s", "compile_cpu_s", "test_driver_link_wall_s")
@@ -106,6 +107,11 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
             stage2.run_stage2(source, top, second, args.threads, args.capacity,
                               session=session, checkpoint=checkpoints,
                               fixed_cost=getattr(args, "fixed_cost", 0),
+                              boundary_cost=getattr(args, "boundary_cost", None),
+                              partition_mode=getattr(args, "partition_mode", None),
+                              partition_profile=getattr(args, "partition_profile", None),
+                              unbounded_same_source=getattr(args, "unbounded_same_source", False),
+                              unbounded_writes=getattr(args, "unbounded_writes", False),
                               duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
                               activity_driven_outputs=getattr(args, "activity_driven_outputs", None),
                               cross_node_values=os.environ.get("WOLVRIX_F54_CROSS_NODE_VALUES") == "1")
@@ -349,6 +355,13 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
     if args.dynamic_counts:
         command.append("--dynamic-counts")
     if args.model == "event-staged":
+        command.extend(stage2.partition_arguments(
+            capacity, fixed_cost=args.fixed_cost, boundary_cost=args.boundary_cost,
+            partition_mode=args.partition_mode, partition_profile=args.partition_profile,
+            unbounded_same_source=args.unbounded_same_source, unbounded_writes=args.unbounded_writes,
+            prefix="--")[1:])
+        if args.duplicate_epsilon is not None:
+            command.append(f"--duplicate-epsilon={args.duplicate_epsilon}")
         for switch in GENERATION_SWITCHES:
             setting = getattr(args, switch.replace("-", "_"))
             if setting is not None:
@@ -537,10 +550,21 @@ def check_entry_frontend(output):
     return 0
 
 
+def add_partition_options(parser):
+    parser.add_argument("--fixed-cost", type=int, default=0)
+    parser.add_argument("--boundary-cost", type=int)
+    parser.add_argument("--partition-mode", choices=stage2.PARTITION_MODES)
+    parser.add_argument("--partition-profile", type=Path)
+    parser.add_argument("--unbounded-same-source", action="store_true")
+    parser.add_argument("--unbounded-writes", action="store_true")
+    parser.add_argument("--duplicate-epsilon", type=float)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
+    add_partition_options(parser)
     parser.add_argument("--max-function-ops", type=int, default=64)
     parser.add_argument("--max-tu-functions", type=int, default=32)
     parser.add_argument("--max-eval-rounds", type=int, default=256)

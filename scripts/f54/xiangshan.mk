@@ -20,6 +20,6 @@ generate_f54_xiangshan:
 		"$(F54_XS_SOURCES)" info --sources-manifest "$(F54_XS_SOURCES)" $(F54_ENTRY_FLAGS) \
 		$(if $(filter-out 0,$(F54_FIXED_COST)),--event-staged-fixed-cost "$(F54_FIXED_COST)") \
 		$(if $(F54_DUPLICATE_EPSILON),--event-staged-duplicate-epsilon "$(F54_DUPLICATE_EPSILON)") \
-		--max-supernode-nodes "$(F54_CAPACITY)" --max-round "$(F54_MAX_EVAL_ROUNDS)" \
+		$(if $(strip $(F54_CAPACITY)),--max-supernode-nodes "$(F54_CAPACITY)") --max-round "$(F54_MAX_EVAL_ROUNDS)" \
 		--no-store-grh-checkpoints --checkpoint-dir "$(F54_XS_GENERATION)" \
 		--emit-cpp-dir "$(F54_XS_GENERATION)/model" >"$(F54_XS_GENERATION)/run.log" 2>&1

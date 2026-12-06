@@ -180,6 +180,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--event-staged-max-tu-functions", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--event-staged-fixed-cost", type=int, default=argparse.SUPPRESS,
                         help="fixed cost per event-staged supernode execution (default: 0)")
+    parser.add_argument("--event-staged-boundary-cost", type=int,
+                        help="stage-two partition publication cost in member execution units")
+    parser.add_argument("--event-staged-partition-mode", choices=("legacy", "equal", "adjacent", "graph"),
+                        help="stage-two supernode partition strategy")
+    parser.add_argument("--event-staged-partition-profile", type=Path,
+                        help="measured stage-two execution frequencies for partition experiments")
+    parser.add_argument("--event-staged-unbounded-same-source", action="store_true",
+                        help="remove the capacity limit on same-source combinational merges")
+    parser.add_argument("--event-staged-unbounded-writes", action="store_true",
+                        help="keep write groups intact regardless of capacity")
     parser.add_argument("--event-staged-duplicate-epsilon", type=float,
                         help="fraction of stage-one C_op available for duplication")
     parser.add_argument("--event-staged-dispatch", choices=("switch", "straight"),
@@ -189,7 +199,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--event-staged-dynamic-counts", action="store_true",
                         help="emit an event-staged model with runtime operation counts")
     parser.add_argument("--event-staged-activity-driven-outputs", type=int, choices=(0, 1))
-    for switch in ("inline-limits", "activity-word-registers", "elide-perf-counters"):
+    for switch in ("inline-limits", "activity-word-registers", "elide-perf-counters", "segment-large-supernodes"):
         parser.add_argument(f"--event-staged-{switch}", type=int, choices=(0, 1))
     parser.add_argument("--clock-port", default="clock")
     parser.add_argument("--reset-port", default="reset")
@@ -234,6 +244,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                 parser.error(f"--{name.replace('_', '-')} must be a positive int32")
         if getattr(args, "event_staged_fixed_cost", 0) < 0:
             parser.error("--event-staged-fixed-cost must be nonnegative")
+        if args.event_staged_boundary_cost is not None and args.event_staged_boundary_cost < 1:
+            parser.error("--event-staged-boundary-cost must be positive")
         if args.event_staged_duplicate_epsilon is not None and not 0 <= args.event_staged_duplicate_epsilon <= 1:
             parser.error("--event-staged-duplicate-epsilon must be in [0, 1]")
     elif args.event_staged_dynamic_counts:
@@ -241,10 +253,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     elif args.event_staged_activity_driven_outputs is not None:
         parser.error("--event-staged-activity-driven-outputs requires --simulation-model=event-staged")
     elif any(getattr(args, f"event_staged_{switch}") is not None
-             for switch in ("inline_limits", "activity_word_registers", "elide_perf_counters")):
+             for switch in ("inline_limits", "activity_word_registers", "elide_perf_counters",
+                            "segment_large_supernodes")):
         parser.error("Stage-three generation switches require --simulation-model=event-staged")
     elif hasattr(args, "event_staged_fixed_cost"):
         parser.error("--event-staged-fixed-cost requires --simulation-model=event-staged")
+    elif args.event_staged_boundary_cost is not None:
+        parser.error("--event-staged-boundary-cost requires --simulation-model=event-staged")
+    elif args.event_staged_partition_mode is not None or args.event_staged_partition_profile is not None:
+        parser.error("--event-staged-partition-* switches require --simulation-model=event-staged")
+    elif args.event_staged_unbounded_same_source or args.event_staged_unbounded_writes:
+        parser.error("--event-staged-unbounded-* switches require --simulation-model=event-staged")
     elif args.event_staged_duplicate_epsilon is not None:
         parser.error("--event-staged-duplicate-epsilon requires --simulation-model=event-staged")
     elif args.event_staged_dispatch is not None:
@@ -381,6 +400,11 @@ def run_event_staged(args) -> int:
         threads=args.flatten_threads or 4,
         capacity=args.max_supernode_nodes or 64,
         fixed_cost=getattr(args, "event_staged_fixed_cost", 0),
+        boundary_cost=args.event_staged_boundary_cost,
+        partition_mode=args.event_staged_partition_mode,
+        partition_profile=args.event_staged_partition_profile,
+        unbounded_same_source=args.event_staged_unbounded_same_source,
+        unbounded_writes=args.event_staged_unbounded_writes,
         duplicate_epsilon=args.event_staged_duplicate_epsilon,
         dispatch=args.event_staged_dispatch,
         round_continuation=args.event_staged_round_continuation,
@@ -392,6 +416,7 @@ def run_event_staged(args) -> int:
         inline_limits=args.event_staged_inline_limits,
         activity_word_registers=args.event_staged_activity_word_registers,
         elide_perf_counters=args.event_staged_elide_perf_counters,
+        segment_large_supernodes=args.event_staged_segment_large_supernodes,
     )
     generate_from_existing_entry(
         source, args.top, output, model, options, frontend=frontend,

@@ -186,6 +186,7 @@ def main():
     parser.add_argument("mode", choices=("replay", "measure"))
     for name in ("root", "out", "trace", "mask"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--work", type=Path, default=WORK)
     parser.add_argument("--progress", type=Path)
     parser.add_argument("--limit", type=int, required=True)
     parser.add_argument("--elf", nargs=3, action="append", metavar=("MODEL", "ORDER", "PATH"),
@@ -193,13 +194,15 @@ def main():
     args = parser.parse_args()
     started = time.monotonic()
     args.root = args.root.resolve()
+    args.work = args.work.resolve()
     args.out = args.out.resolve()
     args.trace = args.trace.resolve(strict=True)
     args.mask = args.mask.resolve(strict=True)
     if args.limit < 1 or not args.root.is_relative_to(WORK) or not (
-            args.out.is_relative_to(WORK) or args.out.is_relative_to(ROUND)
+            args.out.is_relative_to(WORK) or args.out.is_relative_to(ROUND) or
+            args.out.is_relative_to(args.work)
     ):
-        raise ValueError("work and sample directories must stay within R48 and F54/rob")
+        raise ValueError("sample directories must stay within F54/rob, R48 or the requested ROB work directory")
     measured = args.mode == "measure"
     sources = {}
     for model, order, filename in args.elf:
@@ -207,7 +210,7 @@ def main():
         if key in sources or order not in ORDERS or not model.replace("-", "").isalnum():
             raise ValueError(f"invalid or duplicate ELF key {key}")
         source = Path(filename).resolve(strict=True)
-        if not source.is_relative_to(WORK) or not os.access(source, os.X_OK):
+        if not (source.is_relative_to(WORK) or source.is_relative_to(args.work)) or not os.access(source, os.X_OK):
             raise ValueError(f"expected a ROB executable: {source}")
         sources[key] = (source, sha256(source))
     models = tuple(dict.fromkeys(model for model, _ in sources))

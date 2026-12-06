@@ -21,11 +21,32 @@ TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "partition", "duplicate", "order", "verify", "model")
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
+PARTITION_MODES = ("legacy", "equal", "adjacent", "graph")
 
 
-def run_stage2(source, top, output, threads, capacity, *, session=None, checkpoint=True, in_memory=True,
-               cross_node_values=False, fixed_cost=0, duplicate_epsilon=None, duplicate_decisions=False,
-               activity_driven_outputs=None):
+def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
+                        partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
+                        prefix="-"):
+    args = [f"{prefix}capacity={capacity}"]
+    if fixed_cost:
+        args.append(f"{prefix}fixed-cost={fixed_cost}")
+    if boundary_cost is not None:
+        args.append(f"{prefix}boundary-cost={boundary_cost}")
+    if partition_mode is not None:
+        args.append(f"{prefix}partition-mode={partition_mode}")
+    if partition_profile is not None:
+        args.append(f"{prefix}partition-profile={partition_profile.resolve()}")
+    if unbounded_same_source:
+        args.append(f"{prefix}unbounded-same-source")
+    if unbounded_writes:
+        args.append(f"{prefix}unbounded-writes")
+    return args
+
+
+def run_stage2(source, top, output, threads, capacity=64, *, session=None, checkpoint=True, in_memory=True,
+               cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
+               partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
+               duplicate_decisions=False, activity_driven_outputs=None):
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     source = source.resolve()
@@ -53,9 +74,10 @@ def run_stage2(source, top, output, threads, capacity, *, session=None, checkpoi
                     if name == "cones" and activity_driven_outputs:
                         args.append("-activity-driven-outputs=1")
                     elif name == "partition":
-                        args.append(f"-capacity={capacity}")
-                        if fixed_cost:
-                            args.append(f"-fixed-cost={fixed_cost}")
+                        args.extend(partition_arguments(
+                            capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
+                            partition_mode=partition_mode, partition_profile=partition_profile,
+                            unbounded_same_source=unbounded_same_source, unbounded_writes=unbounded_writes))
                     elif name == "duplicate":
                         if duplicate_epsilon is not None:
                             args.append(f"-epsilon={duplicate_epsilon}")
@@ -88,7 +110,7 @@ def run_stage2(source, top, output, threads, capacity, *, session=None, checkpoi
     return timing
 
 
-def run_case(source, top, output, threads, capacity, oracle):
+def run_case(source, top, output, threads, capacity, oracle, **partition_options):
     first = output / "stage1"
     second = output / "stage2"
     second.mkdir(parents=True, exist_ok=True)
@@ -102,7 +124,7 @@ def run_case(source, top, output, threads, capacity, oracle):
     options = ["run", "--input", row["stage1_checkpoint"], "--output", str(second)]
     options.extend(("--top", row["stage1"]["top"]))
     command = [sys.executable, "-S", str(Path(__file__).resolve()),
-               "--threads", str(threads), "--capacity", str(capacity), *options]
+               "--threads", str(threads), *partition_arguments(capacity, prefix="--", **partition_options), *options]
     log_path = second / "run.log"
     with log_path.open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
@@ -127,7 +149,8 @@ def run_suite(sources, args):
     wall = time.perf_counter()
     rows = []
     for source in sources:
-        row = run_case(source, args.top, args.output / source.stem, args.threads, args.capacity, args.oracle)
+        row = run_case(source, args.top, args.output / source.stem, args.threads, args.capacity, args.oracle,
+                       **args.partition_options)
         rows.append(row)
         status = row.get("differential", {}).get("status", "not-run")
         print(f"{source.stem}: verify={'pass' if row['success'] else 'fail'} differential={status}", flush=True)
@@ -157,7 +180,8 @@ def check_determinism(sources, args):
     results = []
     for source in sources:
         output = args.output / source.stem
-        runs = [run_case(source, args.top, output / f"threads-{threads}", threads, args.capacity, None)
+        runs = [run_case(source, args.top, output / f"threads-{threads}", threads, args.capacity, None,
+                         **args.partition_options)
                 for threads in (1, args.threads)]
         identical = False
         if all(row["success"] for row in runs):
@@ -186,6 +210,12 @@ def main():
     parser = argparse.ArgumentParser(description="Run and verify the F54 stage-two compiler")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
+    parser.add_argument("--fixed-cost", type=int, default=0)
+    parser.add_argument("--boundary-cost", type=int)
+    parser.add_argument("--partition-mode", choices=PARTITION_MODES)
+    parser.add_argument("--partition-profile", type=Path)
+    parser.add_argument("--unbounded-same-source", action="store_true")
+    parser.add_argument("--unbounded-writes", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "suite", "determinism"):
         command = commands.add_parser(name)
@@ -206,10 +236,18 @@ def main():
     args = parser.parse_args()
     if args.threads < 1 or args.capacity < 1:
         parser.error("--threads and --capacity must be positive")
+    args.partition_options = {
+        "fixed_cost": args.fixed_cost,
+        "boundary_cost": args.boundary_cost,
+        "partition_mode": args.partition_mode,
+        "partition_profile": args.partition_profile,
+        "unbounded_same_source": args.unbounded_same_source,
+        "unbounded_writes": args.unbounded_writes,
+    }
     if args.command == "run":
         run_stage2(args.input, args.top, args.output, args.threads, args.capacity,
                    duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions,
-                   activity_driven_outputs=args.activity_driven_outputs)
+                   activity_driven_outputs=args.activity_driven_outputs, **args.partition_options)
         return 0
     sources = args.inputs or sorted(args.dut_dir.glob("dut_*.v"))
     if not sources:

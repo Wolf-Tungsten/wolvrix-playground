@@ -22,6 +22,7 @@ F54_ROUND_CONTINUATION ?=
 F54_INLINE_LIMITS ?=
 F54_ACTIVITY_WORD_REGISTERS ?=
 F54_ELIDE_PERF_COUNTERS ?=
+F54_SEGMENT_LARGE_SUPERNODES ?=
 F54_TRACE_CASES ?= event pending
 F54_TRACE_CAPACITIES ?= 1 35
 F54_FROZEN_EVENT_BASELINE ?=
@@ -31,7 +32,8 @@ F54_ENTRY_DISPATCH = $(if $(strip $(F54_DISPATCH)),--event-staged-dispatch "$(F5
 F54_GENERATION_SWITCHES = \
 	$(if $(strip $(F54_INLINE_LIMITS)),--$(1)inline-limits "$(F54_INLINE_LIMITS)") \
 	$(if $(strip $(F54_ACTIVITY_WORD_REGISTERS)),--$(1)activity-word-registers "$(F54_ACTIVITY_WORD_REGISTERS)") \
-	$(if $(strip $(F54_ELIDE_PERF_COUNTERS)),--$(1)elide-perf-counters "$(F54_ELIDE_PERF_COUNTERS)")
+	$(if $(strip $(F54_ELIDE_PERF_COUNTERS)),--$(1)elide-perf-counters "$(F54_ELIDE_PERF_COUNTERS)") \
+	$(if $(strip $(F54_SEGMENT_LARGE_SUPERNODES)),--$(1)segment-large-supernodes "$(F54_SEGMENT_LARGE_SUPERNODES)")
 
 F54_RUN_STAGE3 = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python:$(REPO_ROOT)/scripts" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/stage3.py" \
@@ -41,6 +43,7 @@ F54_RUN_STAGE3 = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECODE
 	$(if $(strip $(F54_ROUND_CONTINUATION)),--round-continuation "$(F54_ROUND_CONTINUATION)") \
 	$(if $(filter 1,$(F54_DYNAMIC_COUNTS)),--dynamic-counts) \
 	$(if $(strip $(F54_ACTIVITY_DRIVEN_OUTPUTS)),--activity-driven-outputs "$(F54_ACTIVITY_DRIVEN_OUTPUTS)") \
+	$(call F54_PARTITION_SWITCHES) \
 	$(call F54_GENERATION_SWITCHES) \
 	--max-eval-rounds "$(F54_MAX_EVAL_ROUNDS)" --cxx "$(F54_STAGE3_CXX)" --cxxflags="$(F54_STAGE3_CXXFLAGS)" \
 	--compile-jobs "$(F54_STAGE3_COMPILE_JOBS)"
@@ -48,6 +51,7 @@ F54_ENTRY_PYTHON = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECO
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S
 F54_ENTRY_FLAGS = --simulation-model event-staged --flatten-threads "$(F54_THREADS)" \
 	--event-staged-max-function-ops "$(F54_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(F54_MAX_TU_FUNCTIONS)" \
+	$(call F54_PARTITION_SWITCHES,event-staged-) \
 	$(F54_ENTRY_DISPATCH) \
 	$(if $(strip $(F54_ROUND_CONTINUATION)),--event-staged-round-continuation "$(F54_ROUND_CONTINUATION)") \
 	$(call F54_GENERATION_SWITCHES,event-staged-) \

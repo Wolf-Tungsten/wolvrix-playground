@@ -18,14 +18,14 @@ f54_stage3_reference: _f54_stage3_work $(if $(filter 1,$(F54_STAGE3_SKIP_BUILD))
 		--oracle "$(F54_REFERENCE_EXECUTABLE)" --threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)" \
 		--cxx "$(F54_STAGE3_CXX)" \
 		--cxxflags="$(F54_STAGE3_CXXFLAGS)" --compile-jobs "$(F54_STAGE3_COMPILE_JOBS)" \
-		$(call F54_GENERATION_SWITCHES) $(F54_REFERENCE_ARGS) \
+		$(call F54_PARTITION_SWITCHES) $(call F54_GENERATION_SWITCHES) $(F54_REFERENCE_ARGS) \
 		2>&1 | tee "$(F54_R03_WORK)/test-f54-stage3-reference.log"
 
 test_f54_stage3_determinism: _f54_stage3_work $(F54_STAGE3_BUILD_DEP)
 	@set -o pipefail; $(F54_REFERENCE_RUN) determinism --work "$(F54_R03_WORK)/determinism" \
 		--threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)" \
 		--cxx "$(F54_STAGE3_CXX)" --cxxflags="$(F54_STAGE3_CXXFLAGS)" \
-		$(call F54_GENERATION_SWITCHES) \
+		$(call F54_PARTITION_SWITCHES) $(call F54_GENERATION_SWITCHES) \
 		2>&1 | tee "$(F54_R03_WORK)/test-f54-stage3-determinism.log"
 
 test_f54_stage3: f54_stage3_reference test_f54_stage3_determinism

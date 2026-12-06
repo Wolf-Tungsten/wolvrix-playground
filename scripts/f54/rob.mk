@@ -33,7 +33,7 @@ rob_replay:
 	+@flock -n "$(ROB_WORK_LOCK)" timeout --kill-after=5s "$(ROB_MEASURE_LIMIT)s" \
 	    bash -ec '"$$1" --no-print-directory rob_check_replay ROB_READY_MODELS="$$2"; shift 2; exec "$$@"' \
 	    bash "$(MAKE)" "$(ROB_COMPARE_MODELS)" \
-	    env $(ROB_RUN) replay --root "$(ROB_ROOT)" --out "$(ROB_REPLAY_OUT)" --trace "$(ROB_TRACE)" \
+	    env $(ROB_RUN) replay --root "$(ROB_ROOT)" --work "$(ROB_WORK)" --out "$(ROB_REPLAY_OUT)" --trace "$(ROB_TRACE)" \
 	    --mask "$(ROB_TRACE_MASK)" --limit "$(ROB_REPLAY_LIMIT)" $(ROB_PROGRESS_ARG) \
 	    $(call ROB_ELF_ARGS,$(ROB_COMPARE_MODELS),original)
 
@@ -42,7 +42,7 @@ rob_measure:
 	+@flock -n "$(ROB_WORK_LOCK)" timeout --kill-after=5s "$(ROB_MEASURE_LIMIT)s" \
 	    bash -ec '"$$1" --no-print-directory rob_check_replay ROB_READY_MODELS="$$2"; shift 2; exec "$$@"' \
 	    bash "$(MAKE)" "$(ROB_COMPARE_MODELS) empty" \
-	    env $(ROB_RUN) measure --root "$(ROB_ROOT)" --out "$(ROB_MEASURE_OUT)" --trace "$(ROB_TRACE)" \
+	    env $(ROB_RUN) measure --root "$(ROB_ROOT)" --work "$(ROB_WORK)" --out "$(ROB_MEASURE_OUT)" --trace "$(ROB_TRACE)" \
 	    --mask "$(ROB_TRACE_MASK)" --limit "$(ROB_SAMPLE_LIMIT)" $(ROB_PROGRESS_ARG) \
 	    $(call ROB_ELF_ARGS,$(ROB_COMPARE_MODELS),$(ROB_ORDERS)) \
 	    $(call ROB_ELF_ARGS,empty,original)
