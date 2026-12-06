@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Generate, compile, and compare F54 event-staged simulation models."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+import csv
+import difflib
+import filecmp
+import json
+import os
+from pathlib import Path
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from f54 import stage1, stage2
+
+
+ROOT = Path(__file__).resolve().parents[2]
+HDLBITS = ROOT / "testcase/hdlbits"
+F50_MAKEFILE = ROOT / "scripts/f50/semantics.mk"
+F50_FIXTURES = ROOT / "wolvrix/tests/emit/data/f50"
+MODELS = ("event", "event-staged")
+STEPS = ("local", "shape", "verify", "model", "skeleton", "emit")
+TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "cpp_lines",
+                  "compile_wall_s", "compile_cpu_s", "test_driver_link_wall_s")
+
+
+def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
+               session=None, checkpoint=True):
+    passes = []
+    wall, cpu = time.perf_counter(), time.process_time()
+    timing = {"schema": "wolvrix.f54.stage3-timing.v1", "input": str(source),
+              "passes": passes, "success": False}
+    try:
+        replay = session is None
+        with (stage1.wolvrix.Session() if replay else nullcontext(session)) as session:
+            if replay:
+                stage1.measure(passes, "read-stage2", 1, lambda: stage1.read_input(session, source, top))
+            if replay or not top:
+                top = session.graph_metadata(design=stage1.DESIGN, top=top)["symbol"]
+            timing["top"] = top
+            common = [f"-top={top}", f"-threads={args.threads}"]
+            options = {
+                "shape": [f"-max-function-ops={args.max_function_ops}"],
+                "verify": [f"-checkpoint={output / 'stage3.json'}"] if checkpoint else [],
+                "model": [f"-model-output={output / 'model.json'}"],
+                "skeleton": [f"-max-function-ops={args.max_function_ops}",
+                             f"-max-tu-functions={args.max_tu_functions}",
+                             f"-max-eval-rounds={args.max_eval_rounds}"],
+                "emit": [f"-output={model_dir}"],
+            }
+            if getattr(args, "dynamic_counts", False):
+                for name in ("shape", "skeleton", "emit"):
+                    options[name].append("-dynamic-counts=1")
+            dispatch = getattr(args, "dispatch", None)
+            if dispatch is not None:
+                options["skeleton"].append(f"-dispatch={dispatch}")
+            for name in (STEPS[:3] if verify_only else STEPS):
+                stage1.run_pass(session, passes, f"grhsim-stage3-{name}", stage1.DESIGN,
+                                args.threads, [*common, *options.get(name, [])])
+        timing["success"] = True
+    except Exception as error:
+        timing["error"] = str(error)
+        raise
+    finally:
+        timing["pipeline"] = stage1.elapsed_metrics(passes, wall, cpu, args.threads)
+        stage1.write_json(output / "stage3-timing.json", timing)
+
+
+def generate_staged(source, top, output, model_dir, args, *, frontend=None, ingest_threads=None, flat_output=None,
+                    overwrite=True, from_stage2=False, hdlbits_alias=False, checkpoints=True):
+    if model_dir == output or model_dir in output.parents:
+        raise ValueError(f"Model output overlaps the checkpoint directory: {model_dir}")
+    output.mkdir(parents=True, exist_ok=True)
+    model_dir.parent.mkdir(parents=True, exist_ok=True)
+    if model_dir.is_symlink() or (model_dir.exists() and not model_dir.is_dir()):
+        raise ValueError(f"Model output must be a directory: {model_dir}")
+    if model_dir.exists() and any(model_dir.iterdir()) and not overwrite:
+        raise ValueError(f"Model output directory is not empty: {model_dir}")
+    with (nullcontext() if from_stage2 else stage1.wolvrix.Session()) as session, \
+            tempfile.TemporaryDirectory(dir=model_dir.parent, prefix=f".{model_dir.name}-") as work:
+        if session is not None:
+            first, second = output / "stage1", output / "stage2"
+            result = stage1.run_stage1(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
+                                       project_two_state=True, flat_output=flat_output,
+                                       session=session, checkpoint=checkpoints)
+            top = result["top"]
+            stage2.run_stage2(source, top, second, args.threads, args.capacity,
+                              session=session, checkpoint=checkpoints,
+                              fixed_cost=getattr(args, "fixed_cost", 0),
+                              duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
+                              cross_node_values=os.environ.get("WOLVRIX_F54_CROSS_NODE_VALUES") == "1")
+        candidate = Path(work) / "generated"
+        candidate.mkdir()
+        run_stage3(source, top, output, candidate, args, session=session, checkpoint=checkpoints)
+        if hdlbits_alias:
+            write_hdlbits_alias(candidate)
+        publish_model(candidate, model_dir)
+
+
+def publish_model(candidate, model_dir):
+    previous = candidate.with_name("previous")
+    if model_dir.exists():
+        model_dir.replace(previous)
+    try:
+        candidate.replace(model_dir)
+    except BaseException:
+        if previous.exists():
+            previous.replace(model_dir)
+        raise
+
+
+def generate_from_existing_entry(source, top, output, model_dir, args, *, frontend=None, ingest_threads=None,
+                                 flat_output=None, final_output=None, roundtrip_output=None,
+                                 overwrite=True, checkpoints=True):
+    output.mkdir(parents=True, exist_ok=True)
+    wall, cpu = time.perf_counter(), time.process_time()
+    row = {"schema": "wolvrix.f54.end-to-end.v1", "source": str(source), "model": "event-staged",
+           "threads": args.threads, "capacity": args.capacity, "success": False,
+           "compile": {"status": "not-requested"}}
+    checkpoint = output / "stage3.json"
+    try:
+        with measure_staged_generation(row, output, wall, cpu):
+            generate_staged(source, top, output, model_dir, args, frontend=frontend, ingest_threads=ingest_threads,
+                            flat_output=flat_output, overwrite=overwrite, checkpoints=checkpoints)
+        row["generated"] = emitted_sources(model_dir)
+        if final_output is not None:
+            copy_checkpoint(checkpoint, final_output)
+        if roundtrip_output is not None:
+            replay = output / "roundtrip"
+            replay.mkdir(exist_ok=True)
+            run_stage3(checkpoint, None, replay, model_dir, args, verify_only=True)
+            if not filecmp.cmp(checkpoint, replay / checkpoint.name, shallow=False):
+                raise ValueError("Stage-three checkpoint round trip changed stable GRH JSON bytes")
+            copy_checkpoint(replay / checkpoint.name, roundtrip_output)
+        row["success"] = True
+    except Exception as error:
+        row["error"] = str(error)
+        raise
+    finally:
+        stage1.write_json(output / "timing.json", row)
+
+
+def copy_checkpoint(source, destination):
+    if source == destination:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream,
+          source.open("rb") as original):
+        shutil.copyfileobj(original, stream)
+        temporary = Path(stream.name)
+    temporary.replace(destination)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_hdlbits_alias(model):
+    header = model / "grhsim_top_module.hpp"
+    if header.exists():
+        return
+    manifest = read_json(model / "manifest.json")
+    header.write_text(f'#pragma once\n#include "{manifest["header"]}"\n'
+                      f'using GrhSIM_top_module = {manifest["class"]};\n', encoding="ascii")
+
+
+def emitted_sources(model):
+    files = sorted(path for path in model.rglob("*")
+                   if path.suffix in {".cpp", ".hpp", ".c", ".h", ".cc", ".inc"})
+    lines = 0
+    for path in files:
+        with path.open("rb") as stream:
+            lines += sum(1 for _ in stream)
+    return {"cpp_files": len(files), "cpp_lines": lines,
+            "cpp_bytes": sum(path.stat().st_size for path in files)}
+
+
+def model_archive(model):
+    manifest_path = model / "manifest.json"
+    if manifest_path.is_file():
+        archive = read_json(manifest_path).get("archive")
+        if isinstance(archive, str) and (model / archive).is_file():
+            return model / archive
+    for line in (model / "Makefile").read_text(encoding="utf-8").splitlines():
+        name, separator, archive = line.partition(":=")
+        if separator and name.strip() == "LIB":
+            path = model / archive.strip()
+            if path.is_file():
+                return path
+    archives = sorted(model.glob("libgrhsim_*.a"))
+    if len(archives) != 1:
+        raise ValueError(f"Expected one generated GRHSIM archive under {model}")
+    return archives[0]
+
+
+def compile_command(args, *target):
+    return ["make", "--no-print-directory", *target, f"CXX={args.cxx}",
+            f"CXXFLAGS={args.cxxflags}"]
+
+
+def subprocess_metrics(command, log_path, *, threads, cwd=ROOT):
+    usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.perf_counter()
+    with log_path.open("w", encoding="utf-8") as log:
+        status = subprocess.run(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    wall = time.perf_counter() - start
+    cpu = usage.ru_utime + usage.ru_stime - usage_before.ru_utime - usage_before.ru_stime
+    return {**stage1.cpu_metrics(wall, cpu, threads), "peak_rss_kib": usage.ru_maxrss,
+            "peak_rss_scope": "child-process-high-water", "exit_status": status, "log": str(log_path)}
+
+
+def require_command(row, name, command, output, *, threads, cwd=ROOT):
+    result = subprocess_metrics(command, output / f"{name}.log", threads=threads, cwd=cwd)
+    row[name] = result
+    if result["exit_status"]:
+        raise RuntimeError(f"{name} exited with status {result['exit_status']}; see {result['log']}")
+
+
+def compile_model(row, model, output, args):
+    require_command(row, "compile", compile_command(args, "-C", str(model), f"-j{args.compile_jobs}"),
+                    output, threads=args.compile_jobs)
+
+
+def run_hdlbits_driver(row, case, model, output, args):
+    variables = [f"DUT={case}", f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={model_archive(model)}",
+                 f"F54_DRIVER={output / 'driver'}", f"F54_STAGE3_CXX={args.cxx}",
+                 f"F54_STAGE3_CXXFLAGS={args.cxxflags}"]
+    for phase, make_target in (("link", "_f54_stage3_hdlbits_driver"), ("simulate", "_f54_stage3_hdlbits_run")):
+        command = ["make", "--no-print-directory", make_target, *variables]
+        require_command(row, phase, command, output, threads=1)
+
+
+def staged_timings(output, from_stage2):
+    files = ("stage3-timing.json",) if from_stage2 else (
+        "stage1/timing.json", "stage2/timing.json", "stage3-timing.json")
+    return {path: path.stat().st_mtime_ns for file in files if (path := output / file).is_file()}
+
+
+@contextmanager
+def measure_staged_generation(row, output, wall, cpu, *, from_stage2=False):
+    previous = staged_timings(output, from_stage2)
+    try:
+        yield
+    finally:
+        paths = [path for path, stamp in staged_timings(output, from_stage2).items()
+                 if previous.get(path) != stamp]
+        row["pass_timings"] = [str(path) for path in paths]
+        passes = []
+        for path in paths:
+            timing = read_json(path)
+            passes.extend(step for group in ("prefix", "read", "passes") for step in timing.get(group, []))
+        row["generation"] = stage1.elapsed_metrics(passes, wall, cpu, None)
+
+
+def begin_generation(row, source, output, model, args):
+    started = time.perf_counter()
+    cpu = time.process_time()
+    if args.model == "event-staged":
+        with measure_staged_generation(row, output, started, cpu, from_stage2=args.from_stage2):
+            generate_staged(source, args.top, output, model, args, from_stage2=args.from_stage2,
+                            hdlbits_alias=args.kind == "hdlbits", checkpoints=not args.no_checkpoints)
+        return
+    from f54.profile import profile_actions
+
+    passes = row["passes"] = []
+    try:
+        with profile_actions(passes):
+            if args.kind == "hdlbits":
+                from wolvrix_hdlbits_grhsim import run_pipeline as run_event_hdlbits
+
+                # The event emitter expects an empty destination.
+                with tempfile.TemporaryDirectory(dir=output, prefix="event-") as work:
+                    work = Path(work)
+                    candidate = work / "generated"
+                    candidate.mkdir()
+                    run_event_hdlbits(source, candidate, None, None)
+                    (work / f"{source.stem}_flat.grh.json").replace(output / f"{source.stem}_flat.grh.json")
+                    publish_model(candidate, model)
+            else:
+                from f50.emit_semantics import emit_fixture
+
+                emit_fixture(source, model, args.capacity, "split-compute-nba")
+    finally:
+        row["generation"] = stage1.elapsed_metrics(passes, started, cpu, None)
+
+
+def run_case(args):
+    source, output = args.input.resolve(), args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    model = output / "model"
+    row = {"schema": "wolvrix.f54.end-to-end.v1", "case": args.case or source.stem, "source": str(source),
+           "model": args.model, "capacity": args.capacity, "threads": args.threads, "success": False,
+           "cxx": args.cxx, "cxxflags": args.cxxflags, "compile_jobs": args.compile_jobs}
+    try:
+        if args.kind == "trace":
+            for name in ("trace.txt", "trace.txt.tmp"):
+                (output / name).unlink(missing_ok=True)
+        begin_generation(row, source, output, model, args)
+        row["generated"] = emitted_sources(model)
+        if not args.generate_only:
+            compile_model(row, model, output, args)
+            if args.kind == "hdlbits":
+                run_hdlbits_driver(row, args.case, model, output, args)
+            elif args.kind == "trace":
+                command = ["make", "--no-print-directory", "-f", str(F50_MAKEFILE),
+                           f"MODEL={args.case}", f"DRIVER_CXX={args.cxx}", f"DRIVER_FLAGS={args.cxxflags}"]
+                require_command(row, "link", [*command, "driver"], output, threads=1, cwd=output)
+                require_command(row, "trace", [*command, "--assume-old=driver", "run-model"],
+                                output, threads=1, cwd=output)
+        else:
+            row["compile"] = {"status": "not-requested"}
+        row["success"] = True
+    except Exception as error:
+        row["error"] = str(error)
+        print(f"{row['case']} {args.model}: {error}", file=sys.stderr, flush=True)
+    finally:
+        stage1.write_json(output / "timing.json", row)
+    return 0 if row["success"] else 1
+
+
+def run_worker(args, case, source, output, capacity, *, kind, top):
+    output.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-S", str(Path(__file__).resolve()),
+               "--threads", str(args.threads), "--capacity", str(capacity),
+               "--max-function-ops", str(args.max_function_ops), "--max-tu-functions", str(args.max_tu_functions),
+               "--max-eval-rounds", str(args.max_eval_rounds), "--cxx", args.cxx,
+               f"--cxxflags={args.cxxflags}", "--compile-jobs", str(args.compile_jobs),
+               "run", "--model", args.model, "--kind", kind, "--case", case,
+               "--input", str(source), "--top", top, "--output", str(output)]
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in {"MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}}
+    log = output / "run.log"
+    timing = output / "timing.json"
+    timing.unlink(missing_ok=True)
+    with log.open("w", encoding="utf-8") as stream:
+        status = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
+                                env=environment, check=False).returncode
+    row = read_json(timing) if timing.is_file() else {"case": case, "source": str(source),
+                                                    "success": False, "error": f"Worker exited with status {status}"}
+    row["success"] = row["success"] and status == 0
+    row["exit_status"] = status
+    row["run_log"] = str(log)
+    print(f"{'PASS' if row['success'] else 'FAIL'} {args.model} {case} "
+          f"{capacity if kind == 'trace' else ''} {log}", flush=True)
+    return row
+
+
+def summarize(path, args, rows, elapsed):
+    passed = [row for row in rows if row["success"]]
+    measured_passes = []
+    for row in rows:
+        steps = list(row.get("passes", []))
+        for timing in row.get("pass_timings", []):
+            data = read_json(Path(timing))
+            steps.extend(step for group in ("prefix", "read", "passes") for step in data.get(group, []))
+        measured_passes.append({"passes": steps})
+    result = {"schema": "wolvrix.f54.end-to-end-suite.v1", "model": args.model,
+              "total": len(rows), "passed": len(passed), "failed": len(rows) - len(passed),
+              "wall_s": elapsed, "pass_totals": stage1.totals_by_pass(measured_passes, "passes"),
+              "generation_total": stage1.total_metrics([row["generation"] for row in rows
+                                                        if "generation" in row], None),
+              "archive_compile_total": stage1.total_metrics([row["compile"] for row in rows
+                                                             if "compile" in row], args.compile_jobs),
+              "driver_compile_total": stage1.total_metrics([row["link"] for row in rows if "link" in row], 1),
+              "generated_total": {name: sum(row.get("generated", {}).get(name, 0) for row in rows)
+                                  for name in ("cpp_files", "cpp_lines")},
+              "cases": rows}
+    stage1.write_json(path, result)
+    write_case_timings(path.parent / "case-timings.tsv", rows)
+    print(f"{args.model}: {len(passed)}/{len(rows)} passed", flush=True)
+    return 0 if len(passed) == len(rows) else 1
+
+
+def run_hdlbits(args):
+    path = args.output.resolve() / args.model
+    path.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+
+    def job(dut):
+        return run_worker(args, dut, HDLBITS / f"dut/dut_{dut}.v", path / dut, args.capacity,
+                          kind="hdlbits", top="top_module")
+
+    with ThreadPoolExecutor(max_workers=args.case_jobs) as executor:
+        rows = list(executor.map(job, args.duts))
+    return summarize(path / "summary.json", args, rows, time.perf_counter() - start)
+
+
+def case_timing(row):
+    values = []
+    for group, fields in (("generation", ("wall_s", "cpu_s")), ("generated", ("cpp_files", "cpp_lines")),
+                          ("compile", ("wall_s", "cpu_s")), ("link", ("wall_s",))):
+        values.extend(row.get(group, {}).get(field) for field in fields)
+    return ["pass" if row["success"] else "fail", *values]
+
+
+def write_case_timings(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t")
+        writer.writerow(["case", "capacity", *TIMING_COLUMNS])
+        for row in rows:
+            writer.writerow([row["case"], row.get("capacity"), *case_timing(row)])
+
+
+def compare_hdlbits(path):
+    indexes = {name: {row["case"]: row for row in read_json(path / name / "summary.json")["cases"]}
+               for name in MODELS}
+    rows = []
+    for case in sorted(set().union(*(set(index) for index in indexes.values()))):
+        sides = {name: index.get(case) for name, index in indexes.items()}
+        statuses = {name: "missing" if row is None else "pass" if row["success"] else "fail"
+                    for name, row in sides.items()}
+        rows.append({"case": case, "status": statuses, **sides})
+    result = {"schema": "wolvrix.f54.hdlbits-comparison.v1", "total": len(rows),
+              "passed": {name: sum(row["status"][name] == "pass" for row in rows) for name in MODELS},
+              "differences": [row["case"] for row in rows if len(set(row["status"].values())) > 1],
+              "cases": rows}
+    stage1.write_json(path / "comparison.json", result)
+    with (path / "comparison.tsv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t")
+        writer.writerow(["case", *(f"{model}_{column}" for model in MODELS for column in TIMING_COLUMNS)])
+        for row in rows:
+            values = [row["case"]]
+            for model in MODELS:
+                values.extend(case_timing(row[model]) if row[model]
+                              else ["missing", *([None] * (len(TIMING_COLUMNS) - 1))])
+            writer.writerow(values)
+    print(f"HDLBits: {result['passed']} of {len(rows)}, different statuses {result['differences']}", flush=True)
+    return 0 if all(count == len(rows) for count in result["passed"].values()) else 1
+
+
+def trace_file(output):
+    complete = output / "trace.txt"
+    return complete if complete.is_file() else output / "trace.txt.tmp"
+
+
+def compare_traces(output, rows):
+    compared = []
+    for row in rows:
+        case, capacity = row["case"], str(row["capacity"])
+        baseline = trace_file(output / "event" / case / capacity)
+        staged = trace_file(output / "event-staged" / case / capacity)
+        if baseline.is_file() and staged.is_file():
+            old = baseline.read_bytes()
+            new = staged.read_bytes()
+            diff_path = staged.parent / "trace.diff"
+            diff_path.write_bytes(b"".join(difflib.diff_bytes(
+                difflib.unified_diff, old.splitlines(keepends=True), new.splitlines(keepends=True),
+                fromfile=os.fsencode(baseline), tofile=os.fsencode(staged))))
+            complete = baseline.name == staged.name == "trace.txt"
+            status = "pass" if old == new and complete else "incomplete" if old == new else "different"
+            compared.append({"case": case, "capacity": row["capacity"], "status": status,
+                             "event": str(baseline), "event-staged": str(staged), "diff": str(diff_path)})
+        else:
+            compared.append({"case": case, "capacity": row["capacity"], "status": "unavailable",
+                             "event": str(baseline), "event-staged": str(staged)})
+    stage1.write_json(output / "comparison.json", {"schema": "wolvrix.f54.trace-comparison.v1",
+                                                  "passed": sum(row["status"] == "pass" for row in compared),
+                                                  "total": len(compared), "cases": compared})
+    return 0 if all(row["status"] == "pass" for row in compared) else 1
+
+
+def run_traces(args):
+    output = args.output.resolve()
+    path = output / args.model
+    path.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+    args.cxxflags += " -DWOLVRIX_GRHSIM_PERF=1"
+    rows = [run_worker(args, case, F50_FIXTURES / f"{case}.sv", path / case / str(capacity), capacity,
+                       kind="trace", top="top")
+            for case in args.cases for capacity in args.capacities]
+    status = summarize(path / "summary.json", args, rows, time.perf_counter() - start)
+    if args.model == "event-staged" and (output / "event/summary.json").is_file():
+        return max(status, compare_traces(output, rows))
+    return status
+
+
+def check_entry_frontend(output):
+    expected = {
+        "SV filelist": ("event-staged", ("ingest", "xmr-resolve", "hier-flatten", "store-flat-grh")),
+        "sources manifest": ("firrtl/event-staged", ("ingest", "xmr-resolve", "hier-flatten", "store-flat-grh")),
+        "flattened checkpoint": ("resume/event-staged", ("read-grh",)),
+    }
+    for entry, (directory, prefix) in expected.items():
+        timing = read_json(output / directory / "stage1/timing.json")
+        actual = tuple(step["pass"] for step in timing["prefix"])
+        if actual != prefix or timing["passes"][0]["pass"] != "grhsim-stage1-project-two-state":
+            raise ValueError(f"Unexpected {entry} frontend: {actual}")
+        print(f"{entry}: {', '.join(actual)}", flush=True)
+    original = output / "event-staged/stage1/stage1.json"
+    replay = output / "resume/event-staged/stage1/stage1.json"
+    if not filecmp.cmp(original, replay, shallow=False):
+        raise ValueError("Resuming the flat GRH changed the stage-one checkpoint")
+    if not filecmp.cmp(output / "final.json", output / "roundtrip.json", shallow=False):
+        raise ValueError("Replaying the final checkpoint changed its bytes")
+    without_checkpoints = output / "no-checkpoints"
+    for path in ("flat.json", "final.json", "roundtrip.json", "event-staged/stage1/stage1.json",
+                 "event-staged/stage2/stage2.json", "event-staged/stage3.json"):
+        if (without_checkpoints / path).exists():
+            raise ValueError(f"Unexpected checkpoint with persistence disabled: {path}")
+    original_model = output / "model"
+    replay_model = without_checkpoints / "model"
+    original_names = {path.name for path in original_model.iterdir()}
+    if original_names != {path.name for path in replay_model.iterdir()} or any(
+            not filecmp.cmp(original_model / name, replay_model / name, shallow=False) for name in original_names):
+        raise ValueError("Disabling checkpoints changed the emitted model")
+    print("Final GRH round trip and model with checkpoints disabled: identical", flush=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--capacity", type=int, default=64)
+    parser.add_argument("--max-function-ops", type=int, default=64)
+    parser.add_argument("--max-tu-functions", type=int, default=32)
+    parser.add_argument("--max-eval-rounds", type=int, default=256)
+    parser.add_argument("--dispatch", choices=("switch", "straight"),
+                        help="event-staged activity-word dispatch (default: switch)")
+    parser.add_argument("--dynamic-counts", action="store_true",
+                        help="emit an event-staged model with runtime operation counts")
+    parser.add_argument("--cxx", default="clang++")
+    parser.add_argument("--cxxflags", default="-std=c++20 -O2 -Wno-psabi")
+    parser.add_argument("--compile-jobs", type=int, default=1)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run")
+    run.add_argument("--input", type=Path, required=True)
+    run.add_argument("--top")
+    run.add_argument("--case")
+    run.add_argument("--kind", choices=("hdlbits", "trace", "fixture"))
+    run.add_argument("--generate-only", action="store_true")
+    run.add_argument("--from-stage2", action="store_true", help="load a checked stage-two GRH checkpoint")
+    run.add_argument("--no-checkpoints", action="store_true", help="skip writing stage boundary checkpoints")
+    hdlbits = commands.add_parser("hdlbits")
+    hdlbits.add_argument("--duts", nargs="+", required=True)
+    hdlbits.add_argument("--case-jobs", type=int, default=1)
+    traces = commands.add_parser("traces")
+    traces.add_argument("--cases", choices=("event", "pending"), nargs="+", required=True)
+    traces.add_argument("--capacities", type=int, nargs="+", required=True)
+    compare = commands.add_parser("compare-hdlbits")
+    entry = commands.add_parser("check-entry-frontend")
+    for command in (run, hdlbits, traces, compare, entry):
+        command.add_argument("--output", type=Path, required=True)
+    for command in (run, hdlbits, traces):
+        command.add_argument("--model", choices=MODELS, default="event-staged")
+    args = parser.parse_args()
+    for name in ("threads", "capacity", "max_function_ops", "max_tu_functions",
+                 "max_eval_rounds", "compile_jobs", "case_jobs"):
+        if getattr(args, name, 1) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.command == "hdlbits" and (len(set(args.duts)) != len(args.duts) or
+                                       any(len(dut) != 3 or not dut.isascii() or not dut.isdecimal()
+                                           for dut in args.duts)):
+        parser.error("Specify each three-digit DUT number once")
+    if args.command == "hdlbits":
+        missing = [dut for dut in args.duts if not (HDLBITS / f"dut/dut_{dut}.v").is_file() or
+                   not (HDLBITS / f"grhtb/grhtb_{dut}.cpp").is_file()]
+        if missing:
+            parser.error(f"HDLBits fixture or testbench missing for {', '.join(missing)}")
+    if args.command == "traces" and any(capacity < 1 for capacity in args.capacities):
+        parser.error("--capacities must be positive")
+    if args.command == "run":
+        if args.model == "event" and args.kind is None:
+            parser.error("event is the reference for an HDLBits or F50 fixture")
+        if args.model == "event" and args.dynamic_counts:
+            parser.error("--dynamic-counts requires --model=event-staged")
+        return run_case(args)
+    if args.command == "hdlbits":
+        return run_hdlbits(args)
+    if args.command == "traces":
+        return run_traces(args)
+    if args.command == "check-entry-frontend":
+        return check_entry_frontend(args.output.resolve())
+    return compare_hdlbits(args.output.resolve())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

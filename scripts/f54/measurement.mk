@@ -1,0 +1,43 @@
+SHELL := /bin/bash
+SCRIPTS := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+ROOT := $(abspath $(SCRIPTS)/../..)
+ROUNDS := $(ROOT)/ptmp/firrtl-ingest/F54/rounds
+R33 := $(ROUNDS)/R33
+PYTHON ?= $(ROOT)/.venv/bin/python
+COMPARE_OUT := $(or $(OUT),$(R33)/comparison-$(shell date +%Y%m%dT%H%M%S-%N))
+OUT ?= $(R33)/samples
+SAMPLES ?= 5
+START ?= 8000
+END ?= 20000
+
+MEASURE = PYTHONDONTWRITEBYTECODE=1 LC_ALL=C "$(PYTHON)" "$(SCRIPTS)/measurement.py"
+
+.PHONY: compare r33 summarize window-study history verify-traces
+compare:
+	@$(MEASURE) --out "$(COMPARE_OUT)" --start "$(START)" --end "$(END)" \
+	    --samples "$(SAMPLES)" --side baseline "$(BASELINE)" --side candidate "$(CANDIDATE)" \
+	    $(if $(strip $(REFERENCE)),--reference GSIM "$(REFERENCE)" --reference-samples "$(REFERENCE_SAMPLES)")
+
+r33:
+	@$(MEASURE) --out "$(R33)/samples" --progress "$(R33)/progress.md" \
+	    --deadline-file "$(R33)/start.epoch" --start 8000 --end 20000 --samples 5 \
+	    --side R25 "$(ROUNDS)/R25/attempt-1/emu/grhsim-compile/emu" \
+	    --side R32 "$(ROUNDS)/R32/attempt-1/emu/grhsim-compile/emu" \
+	    --side R30 "$(ROUNDS)/R30/attempt-1/emu/grhsim-compile/emu" \
+	    --reference GSIM "$(ROUNDS)/R12/run/gsim/emu/emu" \
+	    --reference frontier "$(ROUNDS)/R12/run/frontier/emu/emu"
+
+summarize:
+	@$(MEASURE) --out "$(OUT)" --summarize
+
+window-study:
+	@PYTHONDONTWRITEBYTECODE=1 LC_ALL=C "$(PYTHON)" "$(SCRIPTS)/measurement_summary.py" \
+	    window-study "$(R33)/samples"
+
+history:
+	@PYTHONDONTWRITEBYTECODE=1 LC_ALL=C "$(PYTHON)" "$(SCRIPTS)/measurement_summary.py" \
+	    history "$(ROUNDS)" --start "$(START)" --end "$(END)"
+
+verify-traces:
+	@PYTHONPATH="$(ROOT)/scripts/f47" PYTHONDONTWRITEBYTECODE=1 LC_ALL=C \
+	    "$(PYTHON)" "$(SCRIPTS)/verify_measurement_trace.py" "$(OUT)"

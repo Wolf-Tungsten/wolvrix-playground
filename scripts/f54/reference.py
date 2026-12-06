@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Compare generated F54 models against the stage-two schedule interpreter."""
+
+import argparse
+from copy import copy
+import difflib
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import time
+
+from f54 import stage1, stage3
+
+
+ROOT = stage3.ROOT
+FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
+DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
+            "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
+            "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites",
+            "shared-write-guards", "shared-write-guards-split")
+FIRRTL_FIXTURES = ("comb/basic.fir", "state/priority.fir", "memory/multi-clock.fir", "effects/ordered.fir")
+THREAD_COMPARISON_FIXTURES = ("round-trip", "guarded-construction", "state-write-change", "state-write-memory",
+                              "publish-masks", "word-dispatch", "local-rewrites", "shared-write-guards",
+                              "shared-write-guards-split")
+
+
+def normalize(content):
+    lines = content.splitlines(keepends=True)
+    normalized = []
+    state_lines = None
+    outputs = []
+    for line in lines:
+        if line.startswith(b"@output "):
+            outputs.append(line)
+            continue
+        if line == b"@state\n":
+            # Match the interpreter's lexicographic port-name order. Sorting
+            # whole records puts e.g. port_10 ahead of port_1.
+            normalized.extend(sorted(outputs, key=lambda record: record.split(b"=", 1)[0]))
+            outputs.clear()
+            normalized.append(line)
+            state_lines = []
+            continue
+        if line == b"@end\n":
+            normalized.extend(sorted(state_lines, key=lambda record: record.split(b"=", 1)[0]))
+            state_lines = None
+        if state_lines is not None:
+            name, value = line.rstrip(b"\n").split(b"=", 1)
+            state_lines.append(name + b"=" + (value.lstrip(b"0") or b"0") + b"\n")
+            continue
+        if line.lower().startswith(b"@error ") and b"fixed-point unit did not converge" in line.lower():
+            message = line.split(b"did not converge", 1)[1].strip()
+            if not message or len(message.strip(b": ()")) == 0:
+                raise ValueError("Fixed-point diagnostic does not identify a unit")
+            line = b"@error fixed-point unit did not converge\n"
+        normalized.append(line)
+    return b"".join(normalized)
+
+
+def write_reference(args, checkpoint, output, name):
+    with (output / "reference.log").open("w", encoding="utf-8") as log:
+        subprocess.run([args.oracle, "compare", checkpoint, output, name],
+                       check=True, stdout=log, stderr=subprocess.STDOUT)
+
+
+def run_reference(args):
+    fixtures = args.work / "fixtures"
+    with (args.work / "fixtures.log").open("w", encoding="utf-8") as log:
+        subprocess.run([args.oracle, "fixtures", fixtures], check=True, stdout=log, stderr=subprocess.STDOUT)
+    cases = [(name, fixtures / f"{name}.json", "directed") for name in DIRECTED]
+    cases += [(Path(path).stem, FIRRTL / path, "firrtl") for path in FIRRTL_FIXTURES]
+    cases.append(("state-write-memory", FIRRTL / "memory/multi-clock.fir", "firrtl"))
+    rows = []
+    for name, source, group in cases:
+        if name == "shared-write-guards-split":
+            source = fixtures / "shared-write-guards.json"
+        output = args.work / group / name
+        output.mkdir(parents=True, exist_ok=True)
+        model = output / "model"
+        row = {"name": name, "group": group, "input": str(source), "success": False}
+        started = time.perf_counter()
+        try:
+            replay = name in ("exchange", "activity-words", "word-dispatch", "publish-masks", "local-rewrites")
+            case_args = copy(args)
+            if name == "word-dispatch":
+                case_args.dispatch = "straight"
+            if name in ("shared-write-guards", "shared-write-guards-split"):
+                case_args.capacity = 8 if name == "shared-write-guards-split" else 64
+            stage3.generate_staged(source, "top", output, model, case_args, from_stage2=replay)
+            row["generate_wall_s"] = time.perf_counter() - started
+            row["generated"] = stage3.emitted_sources(model)
+            if name in ("shared-write-guards", "shared-write-guards-split"):
+                rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
+                if rewrites["write_groups"] != 2 or rewrites["grouped_writes"] != 16:
+                    raise ValueError(f"Missing shared write guards in {output}")
+                if name == "shared-write-guards" and rewrites["guarded_values"] < 2:
+                    raise ValueError(f"Missing guarded private computations in {output}")
+            markers = {
+                "activity-words": ("switch (bit) {",),
+                "word-dispatch": ("compute_word_0_part_0(", "compute_word_0_part_1(", "if (active_[0] & 0xffULL) {"),
+                "local-rewrites": ("const auto f54_load_", "const bool f54_condition_"),
+            }.get(name)
+            if markers:
+                sources = "\n".join(file.read_text(encoding="utf-8") for file in model.glob("*.cpp"))
+                if any(marker not in sources for marker in markers):
+                    raise ValueError(f"Missing expected generated statements in {output}")
+            if name in THREAD_COMPARISON_FIXTURES:
+                other = copy(case_args)
+                other.threads = 1 if args.threads > 1 else 4
+                comparison = output / "thread-comparison"
+                stage3.generate_staged(source, "top", comparison, comparison / "model", other,
+                                       from_stage2=replay)
+                if emit_hashes(model) != emit_hashes(comparison / "model"):
+                    raise ValueError(f"Thread count changed generated code in {output}")
+                row["deterministic_threads"] = [args.threads, other.threads]
+            stage3.compile_model(row, model, output, args)
+            checkpoint = source if replay else output / "stage2/stage2.json"
+            write_reference(args, checkpoint, output, name)
+            if name == "round-trip":
+                baseline = output / "baseline"
+                baseline.mkdir(exist_ok=True)
+                write_reference(args, fixtures / "round-trip-baseline.json", baseline, "round-trip-baseline")
+                for file in ("inputs.txt", "expected.txt"):
+                    if (baseline / file).read_bytes() != (output / file).read_bytes():
+                        raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
+            variables = [f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={stage3.model_archive(model)}",
+                         f"F54_DRIVER={output / 'driver'}", f"F54_STAGE3_CXX={args.cxx}",
+                         f"F54_STAGE3_CXXFLAGS={args.cxxflags}"]
+            stage3.require_command(row, "link", ["make", "--no-print-directory", "_f54_reference_driver", *variables],
+                                   output, threads=1)
+            actual = output / "actual.txt"
+            with actual.open("wb") as stream, (output / "simulate.log").open("wb") as log:
+                subprocess.run(["make", "--no-print-directory", "-s", "_f54_reference_eval", *variables],
+                               check=True, stdout=stream, stderr=log)
+            expected = (output / "expected.txt").read_bytes()
+            actual = normalize(actual.read_bytes())
+            (output / "normalized.txt").write_bytes(actual)
+            if actual != expected:
+                diff = difflib.diff_bytes(difflib.unified_diff, expected.splitlines(keepends=True),
+                                          actual.splitlines(keepends=True), b"stage2", b"event-staged")
+                (output / "trace.diff").write_bytes(b"".join(diff))
+                raise ValueError(f"Reference mismatch in {output / 'trace.diff'}")
+            row["evals"] = actual.count(b"@eval ")
+            row["success"] = True
+        except Exception as error:
+            row["error"] = str(error)
+        rows.append(row)
+        print(f"{'PASS' if row['success'] else 'FAIL'} {group}/{name} {row.get('error', '')}", flush=True)
+    result = {"cases": rows, "passed": sum(row["success"] for row in rows), "total": len(rows)}
+    stage1.write_json(args.work / "summary.json", result)
+    return 0 if result["passed"] == result["total"] else 1
+
+
+def emit_hashes(path):
+    return {str(file.relative_to(path)): hashlib.sha256(file.read_bytes()).hexdigest()
+            for file in sorted(path.rglob("*")) if file.is_file()}
+
+
+def run_determinism(args):
+    inputs = ((ROOT / "testcase/hdlbits/dut/dut_118.v", "top_module"),
+              (ROOT / "testcase/hdlbits/dut/dut_026.v", "top_module"),
+              (ROOT / "testcase/hdlbits/dut/dut_126.v", "top_module"),
+              (ROOT / "wolvrix/tests/transform/data/grhsim-stage1-feedback.sv", "top_module"),
+              (FIRRTL / "memory/multi-clock.fir", "top"))
+    rows = []
+    multiple = max(2, args.threads)
+    for source, top in inputs:
+        for threads in (1, multiple):
+            output = args.work / source.stem / str(threads)
+            args.threads = threads
+            stage3.generate_staged(source, top, output, output / "model", args)
+        hashes = [emit_hashes(args.work / source.stem / str(threads) / "model") for threads in (1, multiple)]
+        rows.append({"case": source.stem, "threads": [1, multiple], "pass": hashes[0] == hashes[1], "hashes": hashes})
+        print(f"{source.stem}: {'equal' if hashes[0] == hashes[1] else 'different'} with 1 and {multiple} threads")
+    stage1.write_json(args.work / "summary.json", {"cases": rows})
+    return 0 if all(row["pass"] for row in rows) else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("compare", "determinism"))
+    parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--oracle", type=Path)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--capacity", type=int, default=64)
+    parser.add_argument("--compile-jobs", type=int, default=1)
+    parser.add_argument("--cxx", default="clang++")
+    parser.add_argument("--cxxflags", default="-std=c++20 -O2 -Wno-psabi")
+    parser.set_defaults(max_function_ops=64, max_tu_functions=32, max_eval_rounds=256)
+    args = parser.parse_args()
+    if args.capacity < 1:
+        parser.error("--capacity must be positive")
+    args.work = args.work.resolve()
+    args.work.mkdir(parents=True, exist_ok=True)
+    return run_reference(args) if args.command == "compare" else run_determinism(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

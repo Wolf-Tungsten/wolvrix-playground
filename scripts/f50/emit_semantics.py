@@ -6,11 +6,13 @@ from pathlib import Path
 import wolvrix
 
 from grhsim_flow import checked, emit_cpp, run_pass
+from f54.profile import profile_session
 
 
 def emit_fixture(source, output, capacity, partition_pass):
     design = "design.main"
     with wolvrix.Session() as session:
+        session = profile_session(session)
         session.diagnostics_raise_min_level = "none"
         checked(session.read_sv(str(source), slang_args=["--top", "top"]), "read F50 fixture")
         for name, options in [

@@ -174,14 +174,24 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("log_level", nargs="?", default="info")
     parser.add_argument("--sources-manifest", type=Path,
                         help="mixed FIRRTL/SV read_sources request; bypass the SV filelist")
-    parser.add_argument("--simulation-model", choices=("single-clock", "event"),
+    parser.add_argument("--simulation-model", choices=("single-clock", "event", "event-staged"),
                         help="select the FIRRTL execution model; checkpoints retain their model")
+    parser.add_argument("--event-staged-max-function-ops", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--event-staged-max-tu-functions", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--event-staged-fixed-cost", type=int, default=argparse.SUPPRESS,
+                        help="fixed cost per event-staged supernode execution (default: 0)")
+    parser.add_argument("--event-staged-duplicate-epsilon", type=float,
+                        help="fraction of stage-one C_op available for duplication")
+    parser.add_argument("--event-staged-dispatch", choices=("switch", "straight"),
+                        help="event-staged activity-word dispatch (default: switch)")
+    parser.add_argument("--event-staged-dynamic-counts", action="store_true",
+                        help="emit an event-staged model with runtime operation counts")
     parser.add_argument("--clock-port", default="clock")
     parser.add_argument("--reset-port", default="reset")
     parser.add_argument("--flatten-threads", type=int,
                         help="worker count for FIRRTL hierarchy flattening (0 uses the pass default)")
     parser.add_argument("--resume-from-flat-grh", action="store_true")
-    parser.add_argument("--roundtrip-verify", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--roundtrip-verify", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--store-grh-checkpoints", action=argparse.BooleanOptionalAction, default=True,
                         help="write automatic flat/final GRH JSON checkpoints; explicit dumps remain independent")
     parser.add_argument("--emit-cpp-dir", type=Path)
@@ -205,8 +215,32 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--merge-when-size", type=int)
     parser.add_argument("--merge-trace", help="write the Compute partition decisions as TSV")
     args = parser.parse_args(argv)
+    if args.roundtrip_verify is None:
+        args.roundtrip_verify = args.simulation_model != "event-staged"
     if args.simulation_model == "single-clock" and not (args.sources_manifest or args.resume_from_flat_grh):
         parser.error("single-clock execution requires FIRRTL input")
+    if args.simulation_model == "event-staged":
+        if args.emit_waveform:
+            parser.error("--emit-waveform requires event or single-clock")
+        if args.dump_pre_simplify_json or args.dump_post_conversion_json or args.dump_pre_partition_json:
+            parser.error("Legacy pass checkpoint dump switches require event or single-clock")
+        for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions"):
+            if hasattr(args, name) and not 1 <= getattr(args, name) <= 2147483647:
+                parser.error(f"--{name.replace('_', '-')} must be a positive int32")
+        if getattr(args, "event_staged_fixed_cost", 0) < 0:
+            parser.error("--event-staged-fixed-cost must be nonnegative")
+        if args.event_staged_duplicate_epsilon is not None and not 0 <= args.event_staged_duplicate_epsilon <= 1:
+            parser.error("--event-staged-duplicate-epsilon must be in [0, 1]")
+    elif args.event_staged_dynamic_counts:
+        parser.error("--event-staged-dynamic-counts requires --simulation-model=event-staged")
+    elif hasattr(args, "event_staged_fixed_cost"):
+        parser.error("--event-staged-fixed-cost requires --simulation-model=event-staged")
+    elif args.event_staged_duplicate_epsilon is not None:
+        parser.error("--event-staged-duplicate-epsilon requires --simulation-model=event-staged")
+    elif args.event_staged_dispatch is not None:
+        parser.error("--event-staged-dispatch requires --simulation-model=event-staged")
+    elif any(hasattr(args, name) for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions")):
+        parser.error("--event-staged-max-* switches require --simulation-model=event-staged")
     if args.sources_manifest and args.dump_pre_simplify_json:
         parser.error("--dump-pre-simplify-json is only supported by the SV route; "
                      "canonical FIRRTL has no simplify stage")
@@ -306,8 +340,58 @@ def resolve_flat_prefix(path: Path, *, top: str) -> tuple[bool, dict]:
     return identity["stage"] == "post-opt", {**identity, "source": str(marker)}
 
 
+def run_event_staged(args) -> int:
+    from f54.stage3 import generate_from_existing_entry
+
+    flat = Path(args.flat_grh_json).resolve()
+    final = Path(args.grhsim_json).resolve()
+    output = args.checkpoint_dir.resolve() if args.checkpoint_dir else final.parent / "event-staged"
+    model = args.emit_cpp_dir.resolve() if args.emit_cpp_dir else output / "model"
+    frontend = None
+    ingest_threads = None
+    if args.resume_from_flat_grh:
+        source = flat
+    elif args.sources_manifest:
+        source = args.sources_manifest
+        request = read_source_manifest(source, args.top)
+        ingest_threads = request.get("firrtl_options", {}).get("lower_threads", 1)
+
+        def frontend(session, top):
+            session.read_sources(**request, out_design="design.main")
+    else:
+        source = Path(args.filelist)
+        slang_args = read_slang_args(source.resolve(), args.top, Path(args.read_args_file).resolve())
+
+        def frontend(session, top):
+            session.read_sv(None, out_design="design.main", slang_args=slang_args)
+
+    options = argparse.Namespace(
+        threads=args.flatten_threads or 4,
+        capacity=args.max_supernode_nodes or 64,
+        fixed_cost=getattr(args, "event_staged_fixed_cost", 0),
+        duplicate_epsilon=args.event_staged_duplicate_epsilon,
+        dispatch=args.event_staged_dispatch,
+        max_function_ops=getattr(args, "event_staged_max_function_ops", 64),
+        max_tu_functions=getattr(args, "event_staged_max_tu_functions", 32),
+        max_eval_rounds=args.max_round,
+        dynamic_counts=args.event_staged_dynamic_counts,
+    )
+    generate_from_existing_entry(
+        source, args.top, output, model, options, frontend=frontend,
+        ingest_threads=ingest_threads,
+        flat_output=flat if args.store_grh_checkpoints and not args.resume_from_flat_grh else None,
+        final_output=final if args.store_grh_checkpoints else None,
+        roundtrip_output=Path(args.roundtrip_json).resolve() if args.roundtrip_verify else None,
+        overwrite=args.overwrite_emit_cpp,
+        checkpoints=args.store_grh_checkpoints,
+    )
+    return 0
+
+
 def main() -> int:
     args = parse_args()
+    if args.simulation_model == "event-staged":
+        return run_event_staged(args)
     options = default_flow_options()
     if args.max_supernode_nodes is not None:
         options.max_supernode_nodes = args.max_supernode_nodes

@@ -4004,6 +4004,7 @@ xs_firrtl_grhsim: xs_firrtl_inputs xs_firrtl_pipeline_manifest $(XS_GRHSIM_DEPS)
 		"$(abspath $(XS_FIRRTL_MANIFEST))" "$(WOLF_LOG)" \
 		--sources-manifest "$(abspath $(XS_FIRRTL_MANIFEST))" \
 		--simulation-model "$(XS_FIRRTL_SIMULATION_MODEL)" \
+		$(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),--event-staged-max-function-ops "$(F54_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(F54_MAX_TU_FUNCTIONS)" $(F54_ENTRY_DISPATCH),) \
 		--clock-port "$(XS_FIRRTL_CLOCK_PORT)" --reset-port "$(XS_FIRRTL_RESET_PORT)" \
 		$(if $(strip $(XS_FIRRTL_FLATTEN_THREADS)),--flatten-threads "$(XS_FIRRTL_FLATTEN_THREADS)",) \
 		$(XS_GRHSIM_FLAGS) \
@@ -4564,3 +4565,12 @@ analyze_f29_name_collisions:
 		--classification "$(abspath $(F29_COLLISION_CLASSIFICATION))" \
 		--unmatched-reasons "$(abspath $(F29_COLLISION_REASONS))" \
 		--output "$(abspath $(F29_COLLISION_WORK))" 2>&1 | tee "$(abspath $(F29_COLLISION_WORK))/analysis.log"
+
+include $(REPO_ROOT)/scripts/f54/stage1.mk
+include $(REPO_ROOT)/scripts/f54/stage2.mk
+include $(REPO_ROOT)/scripts/f54/stage3.mk
+include $(REPO_ROOT)/scripts/f54/runtime.mk
+include $(REPO_ROOT)/scripts/f54/reference.mk
+include $(REPO_ROOT)/scripts/f54/difftest.mk
+include $(REPO_ROOT)/scripts/f54/xiangshan.mk
+include $(REPO_ROOT)/scripts/f54/xiangshan-build.mk

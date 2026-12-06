@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+
+import argparse
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+if __package__:
+    from . import stage1
+else:
+    import stage1
+
+
+CHECKPOINT = "stage2.json"
+MODEL = "model.json"
+TIMING = "timing.json"
+DUPLICATE_DECISIONS = "duplicate-decisions.csv"
+STEPS = ("cones", "coarsen", "partition", "duplicate", "order", "verify", "model")
+
+
+def run_stage2(source, top, output, threads, capacity, *, session=None, checkpoint=True, in_memory=True,
+               cross_node_values=False, fixed_cost=0, duplicate_epsilon=None, duplicate_decisions=False):
+    source = source.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    loads, passes = [], []
+    timing = {"schema": "wolvrix.f54.stage2-timing.v1", "input": str(source),
+              "read": loads, "passes": passes, "success": False}
+    wall, cpu = time.perf_counter(), time.process_time()
+    try:
+        replay = session is None
+        with (stage1.wolvrix.Session() if replay else nullcontext(session)) as session, \
+                tempfile.TemporaryDirectory(dir=output, prefix="stage2-") as work:
+            work = Path(work)
+            if replay:
+                stage1.measure(loads, "read-stage1", 1, lambda: stage1.read_input(session, source, top))
+            if replay or not top:
+                top = session.graph_metadata(design=stage1.DESIGN, top=top)["symbol"]
+            timing["top"] = top
+            stage_wall, stage_cpu = time.perf_counter(), time.process_time()
+            try:
+                for name in STEPS:
+                    args = [f"-top={top}", f"-threads={threads}"]
+                    if in_memory:
+                        args.append("-in-memory")
+                    if name == "partition":
+                        args.append(f"-capacity={capacity}")
+                        if fixed_cost:
+                            args.append(f"-fixed-cost={fixed_cost}")
+                    elif name == "duplicate":
+                        if duplicate_epsilon is not None:
+                            args.append(f"-epsilon={duplicate_epsilon}")
+                        if duplicate_decisions:
+                            args.append(f"-decisions-output={work / DUPLICATE_DECISIONS}")
+                    elif name == "verify" and checkpoint:
+                        args.append(f"-checkpoint={work / CHECKPOINT}")
+                    elif name == "model":
+                        args.append(f"-model-output={work / MODEL}")
+                        if cross_node_values:
+                            args.append("-cross-node-values")
+                    stage1.run_pass(session, passes, "grhsim-stage2-" + name, stage1.DESIGN, threads, args)
+            finally:
+                timing["stage2"] = stage1.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
+            timing["model"] = json.loads((work / MODEL).read_text(encoding="utf-8"))
+            if checkpoint:
+                (work / CHECKPOINT).replace(output / CHECKPOINT)
+                timing["checkpoint"] = str(output / CHECKPOINT)
+            (work / MODEL).replace(output / MODEL)
+            if duplicate_decisions:
+                (work / DUPLICATE_DECISIONS).replace(output / DUPLICATE_DECISIONS)
+            timing["success"] = True
+    except Exception as error:
+        timing["error"] = str(error)
+        raise
+    finally:
+        timing["pipeline"] = stage1.elapsed_metrics(loads + passes, wall, cpu, threads)
+        stage1.write_json(output / TIMING, timing)
+    print(f"Verified {top} with {timing['model']['node_count']} supernodes", flush=True)
+    return timing
+
+
+def run_case(source, top, output, threads, capacity, oracle):
+    first = output / "stage1"
+    second = output / "stage2"
+    second.mkdir(parents=True, exist_ok=True)
+    row = {"case": source.stem, "source": str(source), "success": False}
+    print(f"Running {source.name}", flush=True)
+    row["stage1"] = stage1.run_case(source, top, first, threads)
+    row["stage1_checkpoint"] = str(first / stage1.CHECKPOINT)
+    if not row["stage1"]["success"]:
+        row["error"] = "stage1 failed"
+        return row
+    options = ["run", "--input", row["stage1_checkpoint"], "--output", str(second)]
+    options.extend(("--top", row["stage1"]["top"]))
+    command = [sys.executable, "-S", str(Path(__file__).resolve()),
+               "--threads", str(threads), "--capacity", str(capacity), *options]
+    log_path = second / "run.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+    row["stage2_log"] = str(log_path)
+    if result.returncode:
+        row["error"] = f"stage2 exited with status {result.returncode}"
+        return row
+    row["stage2"] = json.loads((second / TIMING).read_text(encoding="utf-8"))
+    row["success"] = row["stage2"]["success"]
+    if oracle and row["success"]:
+        command = [str(oracle), "--checkpoint", str(second / CHECKPOINT), row["stage1_checkpoint"]]
+        log_path = output / "differential.log"
+        with log_path.open("w", encoding="utf-8") as log:
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+        status = {0: "pass", 77: "not-applicable"}.get(result.returncode, "fail")
+        row["differential"] = {"status": status, "exit_status": result.returncode,
+                               "log": str(log_path), "detail": log_path.read_text(encoding="utf-8").strip()}
+    return row
+
+
+def run_suite(sources, args):
+    wall = time.perf_counter()
+    rows = []
+    for source in sources:
+        row = run_case(source, args.top, args.output / source.stem, args.threads, args.capacity, args.oracle)
+        rows.append(row)
+        status = row.get("differential", {}).get("status", "not-run")
+        print(f"{source.stem}: verify={'pass' if row['success'] else 'fail'} differential={status}", flush=True)
+    verified = [row for row in rows if row["success"]]
+    differential = {key: 0 for key in ("pass", "not-applicable", "fail", "not-run")}
+    for row in rows:
+        differential[row.get("differential", {}).get("status", "not-run")] += 1
+    stage2 = [row["stage2"] for row in verified]
+    aggregate = {
+        "stage1_passes": stage1.totals_by_pass([row["stage1"] for row in verified], "passes"),
+        "stage1_total": stage1.total_metrics([row["stage1"]["stage1"] for row in verified], args.threads),
+        "stage2_passes": stage1.totals_by_pass(stage2, "passes"),
+        "stage2_total": stage1.total_metrics([row["stage2"] for row in stage2], args.threads),
+        "pipeline_total": stage1.total_metrics(
+            [p for row in verified for p in (row["stage1"]["pipeline"], row["stage2"]["pipeline"])], None),
+    }
+    stage1.write_json(args.output / "summary.json", {
+        "schema": "wolvrix.f54.stage2-suite.v1", "threads": args.threads, "capacity": args.capacity,
+        "wall_s": time.perf_counter() - wall, "total": len(rows), "verified": len(verified),
+        "differential": differential, "timing_totals": aggregate, "cases": rows,
+    })
+    print(f"Verify {len(verified)}/{len(rows)} | differential {differential}", flush=True)
+    return 0 if len(verified) == len(rows) and not differential["fail"] else 1
+
+
+def check_determinism(sources, args):
+    results = []
+    for source in sources:
+        output = args.output / source.stem
+        runs = [run_case(source, args.top, output / f"threads-{threads}", threads, args.capacity, None)
+                for threads in (1, args.threads)]
+        identical = False
+        if all(row["success"] for row in runs):
+            paths = [Path(row["stage2"]["checkpoint"]) for row in runs]
+            data = [path.read_bytes() for path in paths]
+            identical = data[0] == data[1]
+            for row, path, contents in zip(runs, paths, data):
+                row["checkpoint_identity"] = stage1.checkpoint_identity(path, contents)
+            with stage1.wolvrix.Session() as session:
+                replay = output / "replay.json"
+                stage1.read_input(session, paths[0], runs[0]["stage2"]["top"])
+                stage1.run_pass(session, [], "grhsim-stage2-verify", stage1.DESIGN, args.threads,
+                                [f"-threads={args.threads}", f"-checkpoint={replay}"])
+                replay_identical = replay.read_bytes() == data[0]
+            identical = identical and replay_identical
+        else:
+            replay_identical = False
+        print(f"{source.name}: {'identical' if identical else 'different or failed'}", flush=True)
+        results.append({"source": str(source), "identical": identical, "replay_identical": replay_identical,
+                        "runs": runs})
+    stage1.write_json(args.output / "summary.json", {"threads": [1, args.threads], "results": results})
+    return 0 if all(row["identical"] for row in results) else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run and verify the F54 stage-two compiler")
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--capacity", type=int, default=64)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "suite", "determinism"):
+        command = commands.add_parser(name)
+        command.add_argument("--output", type=Path, required=True)
+        command.add_argument("--top")
+        if name == "run":
+            command.add_argument("--input", type=Path, required=True)
+            command.add_argument("--duplicate-epsilon", type=float)
+            command.add_argument("--duplicate-decisions", action="store_true")
+        elif name == "suite":
+            inputs = command.add_mutually_exclusive_group(required=True)
+            inputs.add_argument("--inputs", type=Path, nargs="+")
+            inputs.add_argument("--dut-dir", type=Path)
+            command.add_argument("--oracle", type=Path, required=True)
+        else:
+            command.add_argument("--inputs", type=Path, nargs="+", required=True)
+    args = parser.parse_args()
+    if args.threads < 1 or args.capacity < 1:
+        parser.error("--threads and --capacity must be positive")
+    if args.command == "run":
+        run_stage2(args.input, args.top, args.output, args.threads, args.capacity,
+                   duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions)
+        return 0
+    sources = args.inputs or sorted(args.dut_dir.glob("dut_*.v"))
+    if not sources:
+        parser.error("No suite inputs found")
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.command == "suite":
+        return run_suite(sources, args)
+    if args.threads < 2:
+        parser.error("Determinism requires a multithreaded run")
+    return check_determinism(sources, args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,6 +7,7 @@ from pathlib import Path
 import wolvrix
 
 from grhsim_flow import checked, emit_cpp, finish_simulation_graph, store_checkpoint
+from f54.profile import profile_session
 from wolvrix_xs_grhsim import default_flow_options
 
 
@@ -46,6 +47,7 @@ def run_pipeline(dut_path: Path, out_dir: Path, waveform_mode: str | None, perf_
         raise ValueError(f"CPU emit output directory must be empty: {out_dir}")
 
     with wolvrix.Session() as sess:
+        sess = profile_session(sess)
         sess.log_level = "info"
         sess.read_sv(
             str(dut_path),
