@@ -37,7 +37,7 @@ TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "c
 
 
 def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
-               session=None, checkpoint=True):
+               session=None, checkpoint=True, provenance_passes=()):
     passes = []
     wall, cpu = time.perf_counter(), time.process_time()
     timing = {"schema": "wolvrix.f54.stage3-timing.v1", "input": str(source),
@@ -77,6 +77,18 @@ def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
             for name in (STEPS[:3] if verify_only else STEPS):
                 stage1.run_pass(session, passes, f"grhsim-stage3-{name}", stage1.DESIGN,
                                 args.threads, [*common, *options.get(name, [])])
+                if name == "verify" and os.environ.get("F54_PROVENANCE") == "1":
+                    coverage = passes[-1]["firrtl_provenance"]
+                    if coverage["missing"]:
+                        raise ValueError(f"FIRRTL provenance missing for {coverage['missing']} operations")
+            if os.environ.get("F54_PROVENANCE") == "1" and not verify_only:
+                path = output / "model.json"
+                model = json.loads(path.read_text(encoding="utf-8"))
+                model["firrtl_provenance"] = [
+                    {"pass": step["pass"], **step["firrtl_provenance"]}
+                    for step in (*provenance_passes, *passes) if "firrtl_provenance" in step
+                ]
+                stage1.write_json(path, model)
         timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)
@@ -98,13 +110,14 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
         raise ValueError(f"Model output directory is not empty: {model_dir}")
     with (nullcontext() if from_stage2 else stage1.wolvrix.Session()) as session, \
             tempfile.TemporaryDirectory(dir=model_dir.parent, prefix=f".{model_dir.name}-") as work:
+        provenance_passes = []
         if session is not None:
             first, second = output / "stage1", output / "stage2"
             result = stage1.run_stage1(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
                                        project_two_state=True, flat_output=flat_output,
                                        session=session, checkpoint=checkpoints)
             top = result["top"]
-            stage2.run_stage2(source, top, second, args.threads, args.capacity,
+            second_result = stage2.run_stage2(source, top, second, args.threads, args.capacity,
                               session=session, checkpoint=checkpoints,
                               fixed_cost=getattr(args, "fixed_cost", 0),
                               boundary_cost=getattr(args, "boundary_cost", None),
@@ -115,9 +128,12 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
                               activity_driven_outputs=getattr(args, "activity_driven_outputs", None),
                               cross_node_values=os.environ.get("WOLVRIX_F54_CROSS_NODE_VALUES") == "1")
+            if os.environ.get("F54_PROVENANCE") == "1":
+                provenance_passes = [*result["prefix"], *result["passes"], *second_result["passes"]]
         candidate = Path(work) / "generated"
         candidate.mkdir()
-        run_stage3(source, top, output, candidate, args, session=session, checkpoint=checkpoints)
+        run_stage3(source, top, output, candidate, args, session=session, checkpoint=checkpoints,
+                   provenance_passes=provenance_passes)
         if hdlbits_alias:
             write_hdlbits_alias(candidate)
         publish_model(candidate, model_dir)

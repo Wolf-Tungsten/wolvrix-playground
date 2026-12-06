@@ -4,6 +4,7 @@ import argparse
 from contextlib import nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
 import resource
 import subprocess
@@ -82,6 +83,9 @@ def run_pass(session, steps, name, design, threads, args, **details):
         require_success(session, name)
 
     measure(steps, name, threads, action, **details)
+    if os.environ.get("F54_PROVENANCE") == "1":
+        top = next((arg.removeprefix("-top=") for arg in args if arg.startswith("-top=")), None)
+        steps[-1]["firrtl_provenance"] = session.graph_metadata(design=design, top=top)["firrtl_provenance"]
 
 
 def require_success(session, name):
@@ -177,6 +181,9 @@ def run_stage1(source, top, output, threads, *, frontend=None, ingest_threads=No
 
             measure(prefix_steps, "read-grh" if is_checkpoint else "ingest", 1 if is_checkpoint else ingest_threads,
                     ingest)
+            if os.environ.get("F54_PROVENANCE") == "1":
+                prefix_steps[-1]["firrtl_provenance"] = session.graph_metadata(
+                    design=DESIGN, top=top)["firrtl_provenance"]
             if not is_checkpoint:
                 run_pass(session, prefix_steps, "xmr-resolve", DESIGN, 1, [])
                 run_pass(session, prefix_steps, "hier-flatten", DESIGN, threads,

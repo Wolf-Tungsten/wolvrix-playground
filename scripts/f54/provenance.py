@@ -1,0 +1,1680 @@
+"""Attribute linked instructions and PMU samples to generated FIRRTL provenance."""
+
+import argparse
+from array import array
+from bisect import bisect_right
+from collections import Counter, defaultdict
+import csv
+from dataclasses import dataclass, replace
+from functools import cache, lru_cache
+import hashlib
+from itertools import groupby
+import json
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+
+
+DWARF_FILE = re.compile(r"^file_names\[\s*(\d+)\]:")
+DWARF_NAME = re.compile(r'^\s+name:\s+"(.*)"$')
+DWARF_ROW = re.compile(rb"^0x([0-9a-f]+)\s+(\d+)\s+\d+\s+(\d+).*")
+DWARF_DIE = re.compile(rb"^0x[0-9a-f]+:\s+(\w+)")
+DWARF_INLINE_FILE = re.compile(rb'^DW_AT_call_file\s*\("(.*)"\)')
+DWARF_INLINE_LINE = re.compile(rb"^DW_AT_call_line\s*\((\d+)\)")
+DWARF_PC = re.compile(rb"^DW_AT_(low|high)_pc\s*\(0x([0-9a-f]+)\)")
+DWARF_INTERVAL = re.compile(rb"^\[0x([0-9a-f]+), 0x([0-9a-f]+)\)")
+INSTRUCTION = re.compile(rb"^\s*([0-9a-f]+): ((?:[0-9a-f]{2} )*[0-9a-f]{2})[ \t]+(.+)$")
+SYMBOL = re.compile(rb"^[0-9a-f]+ <(.+)>:$")
+SECTION = re.compile(rb"^Disassembly of section ([^:]+):")
+TEXT_SYMBOL = re.compile(r"^([0-9a-f]+) ([0-9a-f]+) [tTwWiI] ")
+PERF_ROW = re.compile(r"^\s*(\d+\.\d+):\s+(\d+)\s+(\S+):\s+([0-9a-f]+)\s+(.*?)\s+\((.*)\)\s*$")
+DSO_OFFSET = re.compile(r"^(.*)\+0x([0-9a-f]+)$")
+MODULE = re.compile(r"^\s*(?:public\s+)?(?:module|extmodule|intmodule)\s+([^\s:]+)\s*:")
+INSTANCE = re.compile(r"^\s*inst\s+([^\s:]+)\s+of\s+([^\s:]+)")
+FIR_STATEMENT = re.compile(
+    r"^(?:attach|assert|assume|cmem|connect|cover|define|force|force_initial|infer|inst|"
+    r"intrinsic|invalidate|layerblock|mem|node|printf|read|rdwr|reg|regreset|release|"
+    r"release_initial|skip|smem|stop|when|wire|write)\b|^[\w.$\[\]]+\s*(?:<=|<-| is invalid)"
+)
+FIR_DECLARATION = re.compile(r"^\s*(?:input|output|wire|reg|regreset|node|cmem|smem|mem)\s+([^\s:=]+)")
+GSIM_ASSIGNMENT = re.compile(r"(?<![!<>=])(?:[|&^+*/-])?=(?!=)")
+GSIM_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+GSIM_FILE = re.compile(r"^\w+\d+\.cpp$")
+OVERHEAD = {"schedule", "dispatch", "scheduler", "dispatch_schedule", "boundary",
+            "boundary_compare_store", "activation", "activity", "active_bit", "call",
+            "function", "function_prologue_call"}
+VIRTUAL_SOURCE = "f54_provenance.fir"
+METRICS = ("static_instructions", "static_bytes", "instructions_per_cycle", "cpu_cycles_per_cycle")
+MODEL_CATEGORIES = ("source", "module_source", "synthetic", "model_unmapped", "model_compiler_glue")
+MANGLED_FUNCTION = re.compile(r"4Impl(\d+)([A-Za-z_][A-Za-z0-9_]*)")
+CALL_TARGET = re.compile(rb"<([^>+]+)(?:\+0x[0-9a-f]+)?>")
+BRANCH_PC = re.compile(rb"^\S+\s+0x([0-9a-f]+)\s+<")
+REGISTER = re.compile(rb"%[a-z][a-z0-9]*")
+OPERAND = re.compile(rb",\s*(?![^()]*\))")
+STACK_OPERAND = re.compile(rb"(?:-?0x[0-9a-f]+)?\(%rsp\)$")
+STACK_ADJUST = re.compile(rb"(?:add|sub|and)q\s+\$[^,]+,\s*%rsp$")
+FIXED_MEMORY = re.compile(rb"(?P<offset>-?0x[0-9a-f]+)?\((?P<base>%r[a-z0-9]+)\)$")
+STORAGE_REFERENCE = re.compile(r"\b(f54_(?:storage|state)_\d+)\[(\d+)\](?:\[(\d+)\])?")
+CPP_MARK = re.compile(r'^#line (\d+) "f54_provenance\.fir"$')
+STORAGE_DECLARATION = re.compile(r"^\s*(\S.*) (\w+)(?:\{.*\})?;$")
+BITINT_TYPE = re.compile(r"(?:unsigned )?_BitInt\((\d+)\)$")
+FIXED_WIDTH_TYPE = re.compile(r"std::u?int(8|16|32|64)_t$")
+VECTOR_REGISTER = re.compile(rb"%(xmm|ymm|zmm)\d+(?:\s*\{.*\})?$")
+LOCAL_VALUE = re.compile(r"\bf54_l_\d+\b")
+ZERO_MASKED_VECTOR = re.compile(rb"(%(?:xmm|ymm|zmm)\d+)\s*\{(%k\d+)\}\s*\{z\}$")
+
+
+@lru_cache(maxsize=32768)
+def contributor_keys(sources):
+    result = []
+    for source in sources.split("|") if sources else ():
+        module, instance, location = source.split("@", 2)
+        file, line = location.rsplit("@", 1)
+        key = (sys.intern(module), sys.intern(instance), sys.intern(file), int(line))
+        if key not in result:
+            result.append(key)
+    return tuple(result)
+
+
+@lru_cache(maxsize=8192)
+def function_name(symbol):
+    match = MANGLED_FUNCTION.search(symbol)
+    return match[2][:int(match[1])] if match else ""
+
+
+@lru_cache(maxsize=256)
+def register_family(reg):
+    if not REGISTER.fullmatch(reg):
+        return None
+    name = reg[1:]
+    if name[:1] in (b"r", b"e") and name[1:3] in (b"ax", b"bx", b"cx", b"dx", b"si", b"di", b"bp", b"sp"):
+        return name[1:3]
+    if name in (b"al", b"ah", b"bl", b"bh", b"cl", b"ch", b"dl", b"dh"):
+        return name[:1] + b"x"
+    if name in (b"sil", b"dil", b"bpl", b"spl"):
+        return name[:2]
+    if name in (b"ax", b"bx", b"cx", b"dx", b"si", b"di", b"bp", b"sp"):
+        return name
+    return name.rstrip(b"bwd") if name.startswith(b"r") and name[1:2].isdigit() else name
+
+
+def align_up(size, alignment):
+    return (size + alignment - 1) // alignment * alignment
+
+
+def storage_type(code):
+    if code.startswith("std::array<"):
+        elements, count = code[len("std::array<"):-1].rsplit(",", 1)
+        size, alignment, strides = storage_type(elements)
+        return max(1, size * int(count)), alignment, (size, *strides)
+    if match := FIXED_WIDTH_TYPE.fullmatch(code):
+        size = int(match[1]) // 8
+        return size, size, ()
+    if match := BITINT_TYPE.fullmatch(code):
+        bits = int(match[1])
+        size = (bits + 7) // 8
+        if bits <= 64:
+            alignment = min(8, 1 << (size - 1).bit_length())
+        else:
+            alignment = 8
+        return align_up(size, alignment), alignment, ()
+    if code == "bool":
+        return 1, 1, ()
+    if code in ("std::size_t", "std::ptrdiff_t") or code.endswith(("&", "*")):
+        return 8, 8, ()
+    # Clang's generated x86-64 C++ model uses the libstdc++ C++11 ABI.
+    if code == "std::string":
+        return 32, 8, ()
+    raise ValueError(f"unrecognized generated layout type {code!r}")
+
+
+class StorageLayout:
+    """x86-64 model member offsets through the generated persistent arrays."""
+
+    def __init__(self, directory):
+        self.fields = {}
+        manifests = directory / "manifest.json"
+        if not manifests.is_file():
+            return
+        header = directory / json.loads(manifests.read_text())["internal_header"]
+        position = 0
+        in_impl = False
+        with header.open() as stream:
+            for line in stream:
+                if line.startswith("struct ") and line.strip().endswith("::Impl {"):
+                    in_impl = True
+                    continue
+                if not in_impl:
+                    continue
+                match = STORAGE_DECLARATION.fullmatch(line.strip())
+                if not match:
+                    break
+                code, field = match.groups()
+                try:
+                    size, alignment, strides = storage_type(code)
+                except ValueError:
+                    break
+                position = align_up(position, alignment)
+                if field.startswith(("f54_storage_", "f54_state_")):
+                    self.fields[field] = position, strides
+                position += size
+
+    def at(self, reference):
+        name, index, second = reference
+        if name not in self.fields:
+            return None
+        offset, strides = self.fields[name]
+        offset += int(index) * strides[0]
+        if second and len(strides) > 1:
+            offset += int(second) * strides[1]
+        width = strides[len(strides) - 1] if second else strides[0]
+        return offset, width
+
+
+def tsv_rows(path):
+    with path.open(newline="") as stream:
+        yield from csv.DictReader(stream, delimiter="\t")
+
+
+def write_tsv(path, header, rows):
+    temporary = path.with_suffix(path.suffix + ".partial")
+    with temporary.open("w", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(header)
+        writer.writerows(rows)
+    temporary.replace(path)
+
+
+def write_json(path, data):
+    temporary = path.with_suffix(path.suffix + ".partial")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.replace(path)
+
+
+@dataclass(frozen=True, slots=True)
+class Origin:
+    module: str
+    instance: str
+    file: str
+    line: int
+    purpose: str
+    generated_file: str = ""
+    generated_line: int = 0
+    sources: str = ""
+    synthetic: bool = False
+    node: str = ""
+    scala: str = ""
+    truncated: int = 0
+
+
+class ProvenanceMap:
+    def __init__(self, path, sites=None, node_counts=None):
+        self.entries = {}
+        for row in tsv_rows(path):
+            virtual_file = Path(row.get("virtual_file") or VIRTUAL_SOURCE).name
+            virtual_line = int(row.get("virtual_line") or row["line"])
+            entries = self.entries.setdefault(virtual_file, {})
+            if virtual_line in entries:
+                raise ValueError(f"duplicate virtual source location {virtual_file}:{virtual_line}")
+            entries[virtual_line] = Origin(
+                sys.intern(row.get("module", "")),
+                sys.intern(row.get("instance") or row.get("instance_path", "")),
+                sys.intern(row.get("fir_file", "")),
+                int(row.get("fir_line") or 0),
+                sys.intern(row["purpose"]),
+                sys.intern(row.get("generated_file") or row.get("cpp_file", "")),
+                int(row.get("generated_line") or row.get("cpp_line") or 0),
+                row.get("sources", ""),
+                row.get("synthetic", "").lower() in ("1", "true"),
+                row.get("node", ""),
+                row.get("scala", ""),
+                int(row.get("truncated") or 0),
+            )
+        if not self.entries:
+            raise ValueError(f"empty provenance map {path}")
+        candidate = path.with_name("provenance-sites.tsv")
+        self.sites = sites or (candidate if candidate.is_file() else None)
+        self.sources_dir = path.parent
+        self.functions = {}
+        self.function_files = {}
+        self.layout = StorageLayout(self.sources_dir)
+        if self.sites:
+            previous = None
+            for row in tsv_rows(self.sites):
+                function = row["function"]
+                if function == previous:
+                    continue
+                previous = function
+                self.function_files[function] = row["cpp_file"]
+                line = int(row["line"])
+                origin = self.at(VIRTUAL_SOURCE, line)
+                if function and origin and origin.purpose == "call":
+                    origin = replace(origin, generated_file=row["cpp_file"], generated_line=int(row["cpp_line"]))
+                    self.functions[function] = (origin, (VIRTUAL_SOURCE, line))
+        self.dispatch = defaultdict(dict)
+        dispatch = path.with_name("provenance-dispatch.tsv")
+        if dispatch.is_file():
+            for row in tsv_rows(dispatch):
+                self.dispatch[row["function"]][row["node"]] = int(row["line"])
+        self.node_counts = ({row["node"]: (int(row["members"]), int(row["executions"]))
+                             for row in tsv_rows(node_counts)} if node_counts else {})
+
+    def function_scope(self, symbol):
+        function = function_name(symbol)
+        entry = self.functions.get(function)
+        if entry and entry[0].line and not function.startswith("compute_word_"):
+            return entry
+        shared = self.shared_dispatch(function)
+        if shared[0]:
+            return shared
+        return None, ("", 0)
+
+    @cache
+    def shared_dispatch_nodes(self, function):
+        matching = self.dispatch.get(function)
+        if not matching and function.startswith("p_compute_batch_") and function in self.function_files:
+            path = self.sources_dir / self.function_files[function]
+            text = path.read_text()
+            start = re.search(rf"::Impl::{re.escape(function)}\(", text)
+            if start:
+                stop = text.find("\n}", start.end())
+                words = set(re.findall(r"\bcompute_word_\d+", text[start.end():stop]))
+                matching = {node: line for word in sorted(words)
+                            for node, line in self.dispatch.get(word, {}).items()}
+        if not matching:
+            return ()
+        return tuple((node, line, origin) for node, line in matching.items()
+                     if (origin := self.at(VIRTUAL_SOURCE, line)) and origin.line)
+
+    def shared_dispatch_allocations(self, function):
+        nodes = self.shared_dispatch_nodes(function)
+        if not nodes:
+            return ()
+        counts = [self.node_counts.get(node, (1, 0)) for node, _, _ in nodes]
+        members = sum(max(1, count[0]) for count in counts)
+        executions = sum(count[1] for count in counts)
+        return tuple((node, origin, max(1, member_count) / members,
+                      exec_count / executions if executions else max(1, member_count) / members)
+                     for (node, _, origin), (member_count, exec_count) in zip(nodes, counts))
+
+    @cache
+    def shared_dispatch(self, function):
+        nodes = self.shared_dispatch_nodes(function)
+        if not nodes:
+            return None, ("", 0)
+        _, line, origin = max(nodes, key=lambda row: self.node_counts.get(row[0], (1, 0))[::-1])
+        entry = self.functions.get(function)
+        # Keep a real C++ location when the word or wrapper has one.
+        if entry:
+            location, site = entry
+            origin = replace(origin, generated_file=location.generated_file, generated_line=location.generated_line,
+                             node="")
+            return origin, site
+        return replace(origin, node=""), (VIRTUAL_SOURCE, line)
+
+    @lru_cache(maxsize=2)
+    def storage_sites(self, file):
+        references = defaultdict(lambda: defaultdict(lambda: (defaultdict(set), defaultdict(set))))
+        reductions = defaultdict(dict)
+        function = ""
+        virtual_line = 0
+        pending_loads = {}
+        local_reductions = {}
+        path = self.sources_dir / file
+        with path.open() as stream:
+            for raw in stream:
+                code = raw.strip()
+                if mark := CPP_MARK.fullmatch(code):
+                    virtual_line = int(mark[1])
+                    continue
+                if not raw.startswith(" ") and (match := re.search(r"::Impl::(\w+)\(", code)):
+                    function = match[1]
+                    pending_loads.clear()
+                    local_reductions.clear()
+                    continue
+                origin = self.at(VIRTUAL_SOURCE, virtual_line)
+                if not origin or not origin.line or not function:
+                    continue
+                assignment = GSIM_ASSIGNMENT.search(code)
+                if assignment:
+                    local = code[:assignment.start()].strip().rsplit(" ", 1)[-1]
+                    reduction = None
+                    if origin.purpose == "operation" and " | " in code and " || " not in code:
+                        parents = LOCAL_VALUE.findall(code[assignment.end():])
+                        if not parents or all(parent in local_reductions for parent in parents):
+                            reduction = frozenset({virtual_line}).union(
+                                *(local_reductions[parent] for parent in parents))
+                            if len(reduction) >= 2:
+                                by_line = reductions[function]
+                                if virtual_line in by_line and by_line[virtual_line] != reduction:
+                                    by_line[virtual_line] = ()
+                                else:
+                                    by_line[virtual_line] = reduction
+                    if LOCAL_VALUE.fullmatch(local):
+                        if reduction:
+                            local_reductions[local] = reduction
+                        else:
+                            local_reductions.pop(local, None)
+                for reference in STORAGE_REFERENCE.finditer(code):
+                    location = self.layout.at(reference.groups())
+                    if location is None:
+                        continue
+                    offset, width = location
+                    # An aggregate without an explicit scalar subscript does
+                    # not identify individual lanes.
+                    if width not in (1, 2, 4, 8):
+                        continue
+                    write = assignment and reference.start() < assignment.start()
+                    if not write and origin.purpose == "persistent_load" and assignment:
+                        if local.startswith("f54_load_"):
+                            pending_loads[local] = (offset, width, virtual_line)
+                    target = references[function][offset][write is not None and bool(write)]
+                    target[width].add(virtual_line)
+                if origin.purpose in ("operation", "boundary", "array_memory") and "f54_load_" in code:
+                    for local in re.findall(r"\bf54_load_\d+", code):
+                        if local in pending_loads:
+                            offset, width, line = pending_loads[local]
+                            sources = references[function][offset][0][width]
+                            sources.discard(line)
+                            sources.add(virtual_line)
+        return references, reductions
+
+    def reduction_origins(self, function, line):
+        if function not in self.function_files:
+            return ()
+        _, reductions = self.storage_sites(self.function_files[function])
+        return tuple(self.at(VIRTUAL_SOURCE, contributor)
+                     for contributor in sorted(reductions.get(function, {}).get(line, ())))
+
+    def vector_storage_origins(self, symbol, origin, opcode, operands, model_base=b"%rdi"):
+        if not self.layout.fields or origin is None:
+            return ()
+        if len(operands) != 2 or not opcode.startswith(b"vmov"):
+            return ()
+        function = function_name(symbol)
+        if not function.startswith(("compute_node_", "compute_word_")) or function not in self.function_files:
+            return ()
+        # Node methods have a fixed System V ABI this argument. Accept only a
+        # direct displacement from it, and require confirmation by a C++ site.
+        memory = FIXED_MEMORY.fullmatch(operands[0])
+        register = VECTOR_REGISTER.fullmatch(operands[1])
+        is_store = memory is None and register is None
+        if is_store:
+            memory = FIXED_MEMORY.fullmatch(operands[1])
+            register = VECTOR_REGISTER.fullmatch(operands[0])
+        if not memory or not register or memory["base"] != model_base:
+            return ()
+        offset = int(memory["offset"] or b"0", 16)
+        width = {b"vmovd": 4, b"vmovq": 8}.get(opcode)
+        if width is None:
+            if not opcode.startswith((b"vmovdqu", b"vmovdqa", b"vmovups", b"vmovaps", b"vmovupd", b"vmovapd")):
+                return ()
+            width = {b"xmm": 16, b"ymm": 32, b"zmm": 64}[register[1]]
+        references, _ = self.storage_sites(self.function_files[function])
+        sites = references.get(function, {})
+        matched = set()
+        cursor = offset
+        while cursor < offset + width:
+            sizes = sites.get(cursor, (None, None))[is_store]
+            if not sizes or len(sizes) != 1:
+                return ()
+            (element, lines), = sizes.items()
+            matched.update(lines)
+            cursor += element
+        if cursor != offset + width or len(matched) < 2:
+            return ()
+        origins = tuple(self.at(VIRTUAL_SOURCE, line) for line in sorted(matched))
+        if not any((candidate.module, candidate.file, candidate.line) == (origin.module, origin.file, origin.line)
+                   for candidate in origins):
+            return ()
+        return origins
+
+    def at(self, file, line):
+        return self.entries.get(file, {}).get(line)
+
+    def statement_nodes(self):
+        if self.sites:
+            for row in tsv_rows(self.sites):
+                if row["node"]:
+                    origin = self.at(VIRTUAL_SOURCE, int(row["line"]))
+                    if origin:
+                        yield origin, row["node"]
+            return
+        for entries in self.entries.values():
+            for origin in entries.values():
+                if origin.node:
+                    yield origin, origin.node
+
+    def site_rows(self, virtual_lines):
+        if self.sites and virtual_lines:
+            for row in tsv_rows(self.sites):
+                if int(row["line"]) in virtual_lines:
+                    yield row
+
+
+class Firrtl:
+    def __init__(self, path, top=None):
+        self.path = path
+        self.modules = {}
+        self.declarations = {}
+        self.statement_counts = Counter()
+        self.top = top
+        module = ""
+        with path.open() as stream:
+            for line in stream:
+                if not self.top and line.lstrip().startswith("circuit "):
+                    self.top = line.split()[1]
+                if line.startswith(("  module ", "  public module ", "  extmodule ", "  intmodule ")):
+                    match = MODULE.match(line)
+                    if match:
+                        module = match[1]
+                        self.modules[module] = {}
+                        self.declarations[module] = set()
+                        continue
+                if not module or not line.startswith("    "):
+                    continue
+                statement = line.strip()
+                if match := FIR_DECLARATION.match(statement):
+                    self.declarations[module].add(match[1])
+                if not FIR_STATEMENT.match(statement):
+                    continue
+                # A lexer-level count of statement starts. Ports, memory properties,
+                # annotations, standalone else clauses and blank lines do not count.
+                self.statement_counts[module] += 1
+                if statement.startswith("inst ") and (match := INSTANCE.match(statement)):
+                    self.modules[module][match[1]] = match[2]
+        if not self.top or self.top not in self.modules:
+            raise ValueError(f"cannot find top module {self.top!r} in {path}")
+
+    @cache
+    def owning_instance(self, parts):
+        module = self.top
+        consumed = []
+        for part in parts:
+            child = self.modules.get(module, {}).get(part)
+            if not child:
+                break
+            module = child
+            consumed.append(part)
+        return module, ".".join((self.top, *consumed))
+
+
+class GsimMap:
+    def __init__(self, directory, firrtl):
+        self.paths = {path.name: path for path in directory.glob("*.cpp")}
+        if not self.paths:
+            raise ValueError(f"no C++ generated files in {directory}")
+        self.firrtl = firrtl
+        self.sources_dir = directory
+        self.current_file = ""
+        self.current_lines = []
+
+    def at(self, file, line):
+        if not line or file not in self.paths:
+            return None
+        if file != self.current_file:
+            self.current_file = file
+            self.current_lines = [None]
+            with self.paths[file].open() as stream:
+                self.current_lines.extend(self.parse_line(code) for code in stream)
+        if line >= len(self.current_lines):
+            return None
+        value = self.current_lines[line]
+        if value:
+            module, instance, purpose = value
+            return Origin(module, instance, "", 0, purpose, file, line)
+        return None
+
+    def parse_line(self, code):
+        code = code.split("//", 1)[0].strip()
+        match = GSIM_ASSIGNMENT.search(code)
+        if not match or match.start() == 0:
+            return None
+        left, right = code[:match.start()].strip(), code[match.end():].lstrip()
+        # The destination is the identifier before array subscripts. Type-casts
+        # and scalar declaration prefixes may precede the identifier.
+        identifiers = GSIM_IDENTIFIER.findall(left.partition("[")[0])
+        if not identifiers:
+            return None
+        target = identifiers[-1]
+        if target == "activeFlags":
+            changed = next((token for token in GSIM_IDENTIFIER.findall(right)
+                            if token.startswith("cond_")), "")
+            if not changed:
+                return None
+            target = changed.removeprefix("cond_")
+            purpose = "activation"
+        elif "$NEXT" in target or "$NEXT" in right:
+            purpose = "state_write"
+        elif "$old$" in target:
+            purpose = "persistent_load"
+        elif target.startswith("cond_"):
+            target = target.removeprefix("cond_")
+            purpose = "boundary"
+        else:
+            purpose = "other"
+        parts = target.split("__DOT__")
+        module, instance = self.firrtl.owning_instance(tuple(parts[:-1]))
+        # A local field containing the separator can also be an aggregate, so
+        # the hierarchy is resolved through children in the input circuit.
+        signal = parts[instance.count(".")].partition("$")[0]
+        if signal not in self.firrtl.declarations[module] and not instance.count("."):
+            return None
+        return module, instance, purpose
+
+    def statement_nodes(self):
+        return ()
+
+    def site_rows(self, virtual_lines):
+        return ()
+
+
+def dwarf_ranges(elf):
+    """Read row intervals per DWARF sequence, where end_sequence owns no bytes."""
+    names = {}
+    previous = None
+    current_file = None
+    command = ["llvm-dwarfdump", "--debug-line", str(elf)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        for raw in process.stdout:
+            if raw.startswith(b"0x"):
+                match = DWARF_ROW.match(raw)
+                if match is None:
+                    continue
+                address = int(match[1], 16)
+                if previous and address > previous[0]:
+                    yield *previous, address
+                if b"end_sequence" in raw:
+                    previous = None
+                    continue
+                index = int(match[3])
+                if index != current_file:
+                    current_file = index
+                    name = names.get(index, "")
+                previous = (address, name, int(match[2])) if name else None
+            elif raw.startswith(b"debug_line["):
+                names.clear()
+                current_file = None
+                previous = None
+            elif raw.startswith(b"file_names["):
+                index = int(DWARF_FILE.match(raw.decode())[1])
+                name_match = DWARF_NAME.match(next(process.stdout).decode().rstrip())
+                if name_match is None:
+                    raise ValueError(f"unexpected DWARF file table output for {elf}")
+                names[index] = Path(name_match[1]).name
+        if process.wait():
+            raise RuntimeError(f"llvm-dwarfdump failed for {elf}")
+
+
+class LineTable:
+    def __init__(self, elf):
+        self.starts = array("Q")
+        self.ends = array("Q")
+        self.files = array("I")
+        self.lines = array("I")
+        file_ids = {}
+        self.file_names = []
+        for start, file, line, end in dwarf_ranges(elf):
+            if file not in file_ids:
+                file_ids[file] = len(self.file_names)
+                self.file_names.append(file)
+            file_id = file_ids[file]
+            if (self.ends and self.ends[-1] == start and self.files[-1] == file_id
+                    and self.lines[-1] == line):
+                self.ends[-1] = end
+                continue
+            self.starts.append(start)
+            self.ends.append(end)
+            self.files.append(file_id)
+            self.lines.append(line)
+        if not self.starts:
+            raise ValueError(f"no linked DWARF rows in {elf}")
+        if any(self.starts[index - 1] > start for index, start in enumerate(self.starts) if index):
+            order = sorted(range(len(self.starts)), key=self.starts.__getitem__)
+            self.starts = array("Q", (self.starts[index] for index in order))
+            self.ends = array("Q", (self.ends[index] for index in order))
+            self.files = array("I", (self.files[index] for index in order))
+            self.lines = array("I", (self.lines[index] for index in order))
+
+    def at_index(self, index, address):
+        if index >= 0 and address < self.ends[index]:
+            return self.file_names[self.files[index]], self.lines[index]
+        return "", 0
+
+
+def inline_call_ranges(elf, source_files):
+    """Read linked PC ranges of inline DIEs with a provenance call site."""
+    def locations(attributes):
+        file = ""
+        line = low = high = 0
+        ranges = []
+        for attribute in attributes:
+            if match := DWARF_INLINE_FILE.match(attribute):
+                file = Path(match[1].decode(errors="replace")).name
+                if file not in source_files:
+                    return
+            elif match := DWARF_INLINE_LINE.match(attribute):
+                line = int(match[1])
+            elif match := DWARF_PC.match(attribute):
+                if match[1] == b"low":
+                    low = int(match[2], 16)
+                else:
+                    high = int(match[2], 16)
+            elif match := DWARF_INTERVAL.match(attribute):
+                ranges.append((int(match[1], 16), int(match[2], 16)))
+        if file and line:
+            for start, end in ranges or [(low, high)]:
+                if 0 < start < end:
+                    yield start, end, (file, line)
+
+    command = ["llvm-dwarfdump", "--debug-info", str(elf)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        attributes = None
+        for row in process.stdout:
+            if row.startswith(b"0x") and (match := DWARF_DIE.match(row)):
+                if attributes:
+                    yield from locations(attributes)
+                attributes = [] if match[1] == b"DW_TAG_inlined_subroutine" else None
+            elif attributes is not None:
+                attributes.append(row.strip())
+        if attributes:
+            yield from locations(attributes)
+        if process.wait():
+            raise RuntimeError(f"llvm-dwarfdump --debug-info failed for {elf}")
+
+
+class InlineCallSites:
+    def __init__(self, ranges):
+        # Only intervals with exactly one distinct call site can contribute.
+        changes = defaultdict(Counter)
+        for start, end, site in ranges:
+            changes[start][site] += 1
+            changes[end][site] -= 1
+        self.starts = []
+        self.sites = []
+        active = Counter()
+        for address, updates in sorted(changes.items()):
+            active.update(updates)
+            for site in updates:
+                if not active[site]:
+                    del active[site]
+            selected = next(iter(active)) if len(active) == 1 else None
+            if not self.sites or selected != self.sites[-1]:
+                self.starts.append(address)
+                self.sites.append(selected)
+
+    def at(self, address):
+        index = bisect_right(self.starts, address) - 1
+        return self.sites[index] if index >= 0 else None
+
+
+def executable_segments(elf):
+    """Translate perf DSO file offsets to ELF virtual addresses via PT_LOAD."""
+    output = subprocess.check_output(["readelf", "-lW", str(elf)], text=True)
+    segments = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 8 or fields[0] != "LOAD" or "E" not in fields[6:-1]:
+            continue
+        offset, address, _, size = (int(field, 16) for field in fields[1:5])
+        segments.append((offset, offset + size, address))
+    if not segments:
+        raise ValueError(f"no executable segments in {elf}")
+    return segments
+
+
+def category(origin, file, section, symbol):
+    if origin:
+        if origin.synthetic:
+            return "synthetic"
+        if origin.module and origin.line:
+            return "source"
+        if origin.module and origin.generated_file:
+            return "module_source"
+        return "model_unmapped"
+    if section.startswith(".plt") or section in (".init", ".fini"):
+        return "compiler_glue"
+    lower_file, lower_symbol = file.lower(), symbol.lower()
+    if ("f54_runtime" in lower_symbol or lower_file.endswith(("_runtime.cpp", "_runtime.hpp"))
+            or lower_file in {"stl_algobase.h", "stl_iterator.h", "string_view", "bit", "array"}):
+        return "runtime_library"
+    if "grhsim_" in lower_symbol and (lower_file.endswith("_api.cpp") or "4impl" not in lower_symbol):
+        return "compiler_glue"
+    if ("grhsim_" in lower_file or "grhsim_" in lower_symbol or GSIM_FILE.fullmatch(file)
+            or "ssimtop" in lower_symbol or "srob" in lower_symbol):
+        return "model_unmapped" if file and file != VIRTUAL_SOURCE else "model_compiler_glue"
+    if lower_symbol.startswith(("_start", "_init", "_fini", "__cxa_", "__libc_", "_dl_",
+                                 "__do_global", "deregister_tm_", "register_tm_", "frame_dummy")):
+        return "compiler_glue"
+    if (lower_file.endswith((".hpp", ".h")) or lower_file.startswith(("stl_", "basic_"))
+            or lower_symbol.startswith(("_zst", "_znst", "_zdl", "_znw", "__gnu_", "fst", "lz4"))):
+        return "runtime_library"
+    return "driver"
+
+
+def instruction_parts(assembly):
+    parts = assembly.partition(b"#")[0].split(None, 1)
+    return parts[0], tuple(OPERAND.split(parts[1].strip())) if len(parts) == 2 else ()
+
+
+def combined_origin(origins, purpose):
+    contributors = {source for origin in origins for source in contributor_keys(origin.sources)}
+    if len(contributors) < 2:
+        return None
+    ordered = sorted(contributors, key=lambda source: (source[2], source[3], source[1], source[0]))
+    module, instance, fir_file, fir_line = ordered[0]
+    primary = next((origin for origin in origins
+                    if (origin.module, origin.instance, origin.file, origin.line) == ordered[0]), origins[0])
+    return replace(primary, module=module, instance=instance, file=fir_file, line=fir_line,
+                   purpose=purpose, sources="|".join("@".join(map(str, source)) for source in ordered),
+                   truncated=sum(origin.truncated for origin in set(origins)))
+
+
+def machine_dataflow(mapper, rows):
+    """Recover short x86-64 sequences whose line table points at adjacent code."""
+    if not isinstance(mapper, ProvenanceMap):
+        return rows, {}
+    symbol = rows[0][4]
+    function = function_name(symbol)
+    if not function:
+        return rows, {}
+    instructions = [instruction_parts(row[2]) for row in rows]
+    starts = {row[0]: index for index, row in enumerate(rows)}
+    branch_targets = {int(match[1], 16) for row, (opcode, _) in zip(rows, instructions)
+                      if opcode.startswith(b"j") and (match := BRANCH_PC.match(row[2]))}
+    overrides = {}
+
+    def set_origin(index, origin, method, site_index):
+        if origin:
+            overrides[index] = origin, method, rows[site_index][5], rows[site_index][6]
+
+    def direct_target(index):
+        if match := CALL_TARGET.search(rows[index][2]):
+            symbol = match[1].decode(errors="replace")
+            if function_name(symbol) != function:
+                return mapper.function_scope(symbol)
+        return None, ("", 0)
+
+    # A dispatch word is observable as the fixed model field written by the
+    # clear-selected-bit path. Compound activity stores to that same field can
+    # lose the source line during loop merging.
+    active_fields = set()
+    model_base = b"%rdi"
+    if function.startswith("compute_word_"):
+        for opcode, operands in instructions[:40]:
+            if opcode == b"movq" and len(operands) == 2 and operands[0] == b"%rdi":
+                if operands[1] in (b"%rbx", b"%rbp", b"%r12", b"%r13", b"%r14", b"%r15"):
+                    model_base = operands[1]
+                    break
+        for index, (opcode, operands) in enumerate(instructions):
+            if opcode != b"btrq" or len(operands) != 2:
+                continue
+            for following_op, following_operands in instructions[index + 1:index + 5]:
+                if (following_op == b"movq" and len(following_operands) == 2
+                        and following_operands[0] == operands[1] and FIXED_MEMORY.fullmatch(following_operands[1])):
+                    active_fields.add(following_operands[1])
+                    break
+
+    definitions = {}
+    for index, (opcode, operands) in enumerate(instructions):
+        row = rows[index]
+        origin = row[7]
+        if row[0] in branch_targets:
+            definitions.clear()
+        if row[-1] or opcode.startswith(b"nop"):
+            continue
+        if opcode.startswith((b"call", b"jmp")):
+            target, site = direct_target(index)
+            if target:
+                call = replace(target, purpose="call")
+                overrides[index] = call, "direct_model_call", *site
+                for setup in range(index - 1, max(-1, index - 6), -1):
+                    setup_op, setup_args = instructions[setup]
+                    if (not setup_op.startswith((b"mov", b"lea")) or len(setup_args) != 2
+                            or setup_args[-1] not in (b"%rdi", b"%rsi", b"%rdx", b"%edi", b"%esi", b"%edx")):
+                        break
+                    overrides[setup] = call, "model_call_arguments", *site
+            elif function.startswith("compute_word_") and opcode.startswith(b"jmp"):
+                branch = BRANCH_PC.match(row[2])
+                destination = starts.get(int(branch[1], 16)) if branch else None
+                if destination is not None:
+                    branch_origin = rows[destination][7]
+                    previous_call = index > 0 and instructions[index - 1][0].startswith(b"call")
+                    previous_target, previous_site = direct_target(index - 1) if previous_call else (None, ("", 0))
+                    if previous_target and previous_target.node:
+                        overrides[index] = replace(previous_target, purpose="dispatch"), "dispatch_return", *previous_site
+                    elif previous_call or (branch_origin and branch_origin.purpose == "dispatch"):
+                        scoped, site = mapper.function_scope(symbol)
+                        if scoped:
+                            overrides[index] = replace(scoped, purpose="dispatch"), "dispatcher_branch", *site
+        if opcode.startswith((b"j", b"call", b"ret")):
+            definitions.clear()
+            continue
+        if not operands:
+            continue
+        if origin and origin.line and origin.purpose in ("operation", "boundary", "persistent_load"):
+            if (opcode.startswith(b"vmov") and len(operands) == 2 and b"(%rip)" in operands[0]
+                    and (mask := ZERO_MASKED_VECTOR.fullmatch(operands[-1]))):
+                defining = definitions.get(register_family(mask[2]))
+                if defining is not None and instructions[defining][0].startswith(b"vpcmp"):
+                    compare = rows[defining][7]
+                    for following in range(index + 1, min(index + 6, len(rows))):
+                        op, args = instructions[following]
+                        if (rows[following][0] in branch_targets or op.startswith((b"j", b"call", b"ret"))
+                                or (args and register_family(args[-1]) == register_family(mask[1]))):
+                            break
+                        if not op.startswith(b"vmov") or not args or args[0] != mask[1]:
+                            continue
+                        contributors = mapper.vector_storage_origins(symbol, origin, op, args, model_base)
+                        if contributors:
+                            merged = combined_origin((*contributors, origin), "operation")
+                            set_origin(index, merged, "vector_mask_materialization", index)
+                            if compare:
+                                set_origin(defining, merged, "vector_mask_compare", defining)
+                            break
+            elif (opcode in (b"vmovd", b"vmovq") and len(operands) == 2
+                  and VECTOR_REGISTER.fullmatch(operands[0]) and register_family(operands[1])
+                  and (previous := definitions.get(register_family(operands[0]))) is not None
+                  and instructions[previous][0].startswith(b"vpor") and rows[previous][6] == row[6]
+                  and index - previous <= 4
+                  and any(op.startswith((b"vextract", b"vpshuf")) and rows[step][6] == row[6]
+                          for step, (op, _) in enumerate(instructions[max(0, previous - 8):previous],
+                                                        max(0, previous - 8)))):
+                reduction = mapper.reduction_origins(function, row[6])
+                if reduction:
+                    set_origin(index, combined_origin(reduction, "operation"), "vector_reduction_result", index)
+            elif opcode.startswith(b"vmov") and function.startswith("compute_word_") and model_base != b"%rdi":
+                contributors = mapper.vector_storage_origins(symbol, origin, opcode, operands, model_base)
+                if contributors:
+                    purpose = origin.purpose if VECTOR_REGISTER.fullmatch(operands[0]) else "persistent_load"
+                    set_origin(index, combined_origin((*contributors, origin), purpose), "vector_storage_lanes", index)
+        if function.startswith("p_input_batch_") and opcode.startswith((b"cmp", b"vpcmp", b"ptest", b"vptest")):
+            if origin and origin.synthetic and origin.line and origin.purpose == "other":
+                set_origin(index, replace(origin, purpose="boundary"), "input_boundary_compare", index)
+            elif not origin or not origin.line:
+                memory = next((operand for operand in operands if FIXED_MEMORY.fullmatch(operand)), None)
+                for following in range(index + 1, min(index + 4, len(rows))):
+                    op, args = instructions[following]
+                    if not memory or rows[following][0] in branch_targets or op.startswith((b"j", b"call", b"ret")):
+                        break
+                    if op.startswith((b"mov", b"vmov")) and len(args) == 2 and args[-1] == memory:
+                        publication = rows[following][7]
+                        if publication and publication.line and publication.purpose == "boundary":
+                            set_origin(index, publication, "input_boundary_compare", following)
+                        break
+        if opcode == b"movq" and len(operands) == 2 and operands[-1] in active_fields:
+            prior = definitions.get(register_family(operands[0]))
+            if prior is not None and index - prior <= 4 and instructions[prior][0] == b"orq":
+                operation = overrides.get(prior, (rows[prior][7],))[0]
+                if operation and operation.line and operation.purpose in ("boundary", "activity"):
+                    set_origin(index, replace(operation, purpose="activity"), "activity_word_store", prior)
+        dest = register_family(operands[-1])
+        if not dest and (mask := ZERO_MASKED_VECTOR.fullmatch(operands[-1])):
+            dest = register_family(mask[1])
+        if not dest or opcode.startswith((b"cmp", b"test", b"push", b"bt")):
+            continue
+        if opcode.startswith(b"set") and origin:
+            prior = definitions.get(dest)
+            if prior is not None and index - prior <= 18:
+                old_opcode, old_operands = instructions[prior]
+                if old_opcode.startswith(b"xor") and len(old_operands) == 2 and old_operands[0] == old_operands[1]:
+                    set_origin(prior, origin, "boolean_materialization", index)
+        if opcode.startswith(b"cmov") and origin:
+            for register in {register_family(operand) for operand in operands} - {None}:
+                prior = definitions.get(register)
+                if prior is None or index - prior > 25:
+                    continue
+                old_opcode, old_operands = instructions[prior]
+                if old_opcode.startswith(b"xor") and len(old_operands) == 2 and old_operands[0] == old_operands[1]:
+                    purpose = origin.purpose if origin.purpose in ("activity", "boundary", "state_write") else "operation"
+                    set_origin(prior, replace(origin, purpose=purpose), "conditional_materialization", index)
+        if opcode.startswith((b"or", b"and")) and origin and origin.purpose == "activity":
+            related = [origin]
+            for operand in operands:
+                prior = definitions.get(register_family(operand))
+                if prior is None or index - prior > 20:
+                    continue
+                prior_origin = overrides.get(prior, (rows[prior][7],))[0]
+                if prior_origin and prior_origin.line and prior_origin.purpose in ("activity", "boundary"):
+                    related.append(prior_origin)
+            if len(related) > 1:
+                set_origin(index, combined_origin(related, "activity"), "merged_activity", index)
+        definitions[dest] = index
+    return rows, overrides
+
+
+def disassembly_origins(elf, lines, mapper):
+    raw = disassembly(elf, lines, mapper)
+    for _, group in groupby(raw, key=lambda row: (row[3], row[4])):
+        rows, overrides = machine_dataflow(mapper, list(group))
+        for index, row in enumerate(rows):
+            yield *row, overrides.get(index)
+
+
+def model_instruction_origin(mapper, asm, section, symbol, file, origin, method, source_file, source_line):
+    current, current_site = mapper.function_scope(symbol)
+    opcode = asm.split(None, 1)[0]
+    if opcode.startswith((b"call", b"jmp")) and (match := CALL_TARGET.search(asm)):
+        target, site = mapper.function_scope(match[1].decode(errors="replace"))
+        if target and function_name(symbol) != function_name(match[1].decode(errors="replace")):
+            return replace(target, purpose="call"), "direct_model_call", *site
+    if current:
+        if opcode.startswith((b"push", b"pop", b"ret", b"leave")) or opcode == b"vzeroupper" or STACK_ADJUST.match(asm):
+            return replace(current, purpose="call"), "function_frame", *current_site
+        if opcode.startswith(b"mov") and (not origin or origin.purpose != "array_memory"):
+            _, operands = instruction_parts(asm)
+            if len(operands) == 2 and any(STACK_OPERAND.fullmatch(item) for item in operands):
+                return replace(current, purpose="call"), "function_frame", *current_site
+        if not origin or (origin.synthetic and origin.purpose in ("call", "dispatch", "other")
+                          and (not origin.line or current.purpose == "dispatch" and not origin.node and not current.node)):
+            role = category(None, file, section, symbol)
+            if origin or role in ("model_unmapped", "model_compiler_glue"):
+                return current, "generated_function_scope", *current_site
+    if origin and opcode.startswith(b"vmov"):
+        opcode, operands = instruction_parts(asm)
+        candidates = mapper.vector_storage_origins(symbol, origin, opcode, operands)
+        if candidates:
+            purpose = origin.purpose if VECTOR_REGISTER.fullmatch(operands[0]) else "persistent_load"
+            combined = combined_origin((*candidates, origin), purpose)
+            if combined:
+                return combined, "vector_storage_lanes", source_file, source_line
+    if origin and origin.purpose == "persistent_load" and opcode.startswith((b"cmov", b"set", b"movz", b"movs")):
+        _, operands = instruction_parts(asm)
+        if operands and all(REGISTER.fullmatch(operand) for operand in operands):
+            return replace(origin, purpose="operation"), "register_operation", source_file, source_line
+    if origin and function_name(symbol) in ("activateValue", "activateState", "activateBackward"):
+        return replace(origin, purpose="activity"), "activation_helper", source_file, source_line
+    if (origin and origin.purpose == "operation" and opcode.startswith((b"mov", b"vmov"))
+            and not opcode.startswith((b"movabs", b"movbe"))):
+        _, operands = instruction_parts(asm)
+        if (len(operands) == 2 and FIXED_MEMORY.fullmatch(operands[0])
+                and b"%rip" not in operands[0] and REGISTER.fullmatch(operands[1])):
+            return replace(origin, purpose="persistent_load"), "machine_load", source_file, source_line
+    return origin, method, source_file, source_line
+
+
+def text_symbol_ends(elf):
+    ends = {}
+    command = ["llvm-nm", "--print-size", "--defined-only", str(elf)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
+        for row in process.stdout:
+            match = TEXT_SYMBOL.match(row)
+            if match:
+                start = int(match[1], 16)
+                size = int(match[2], 16)
+                if size:
+                    ends[start] = max(ends.get(start, 0), start + size)
+        if process.wait():
+            raise RuntimeError(f"llvm-nm failed for {elf}")
+    return ends
+
+
+def disassembly(elf, lines, mapper):
+    command = ["llvm-objdump", "-d", "--disassemble-zeroes", str(elf)]
+    symbol_ends = text_symbol_ends(elf)
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        section = symbol = previous_file = ""
+        previous_line = 0
+        previous_index = -2
+        index = -1
+        origin = None
+        last_address = -1
+        symbol_end = None
+        for raw in process.stdout:
+            if raw.startswith(b" "):
+                match = INSTRUCTION.match(raw.rstrip(b"\n"))
+                if match is None:
+                    continue
+                address = int(match[1], 16)
+                if address < last_address:
+                    index = bisect_right(lines.starts, address) - 1
+                else:
+                    while index + 1 < len(lines.starts) and lines.starts[index + 1] <= address:
+                        index += 1
+                last_address = address
+                if index != previous_index or index >= 0 and address >= lines.ends[index]:
+                    previous_index = index
+                    file, line = lines.at_index(index, address)
+                    if (file, line) != (previous_file, previous_line):
+                        previous_file, previous_line = file, line
+                        origin = mapper.at(file, line)
+                width = (len(match[2]) + 1) // 3
+                assembly = match[3]
+                padding = bool(symbol_end is not None and address >= symbol_end)
+                yield address, width, assembly, section, symbol, previous_file, previous_line, origin, padding
+            elif raw.startswith(b"Disassembly"):
+                match = SECTION.match(raw)
+                section = match[1].decode() if match else ""
+                symbol = ""
+                symbol_end = None
+            elif raw and raw[:1] in b"0123456789abcdef":
+                match = SYMBOL.match(raw.rstrip())
+                if match:
+                    symbol = match[1].decode(errors="replace")
+                    symbol_end = symbol_ends.get(int(raw.split(b" ", 1)[0], 16))
+        if process.wait():
+            raise RuntimeError(f"llvm-objdump failed for {elf}")
+
+
+def metric_event(event):
+    if event.startswith("instructions"):
+        return "instructions"
+    if event.startswith(("ibs_op", "cycles")):
+        return "cycles"
+    return ""
+
+
+def record_fields(line):
+    return dict(field.split("=", 1) for field in line.split() if "=" in field)
+
+
+def overhead(purpose):
+    return purpose in OVERHEAD
+
+
+@dataclass
+class SampleRun:
+    path: Path
+    sim_cycles: int
+    totals: dict
+    window: tuple | None = None
+    elf: str = ""
+    running: dict | None = None
+    digest: str = ""
+
+    def samples(self):
+        if self.path.suffix == ".tsv":
+            for row in tsv_rows(self.path):
+                if self.window and "time" in row:
+                    timestamp = float(row["time"])
+                    if not self.window[0] <= timestamp < self.window[1]:
+                        continue
+                yield row["event"], int(row["period"]), row["ip"], row.get("sym", ""), row["dso"]
+            return
+        command = ["perf", "script", "--ns", "--no-demangle", "--show-lost-events",
+                   "-i", str(self.path.resolve()), "-F", "time,event,period,ip,sym,dso,dsoff"]
+        lost = 0
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                              cwd=self.path.parent) as process:
+            for line in process.stdout:
+                match = PERF_ROW.match(line)
+                if match is None:
+                    if "LOST" in line.upper():
+                        lost += 1
+                    continue
+                timestamp, period, event, ip, symbol, dso = match.groups()
+                if self.window and not self.window[0] <= float(timestamp) < self.window[1]:
+                    continue
+                yield event, int(period), ip, symbol, dso
+            if process.wait():
+                raise RuntimeError(f"perf script failed for {self.path}")
+        if lost:
+            raise ValueError(f"{lost} lost-event records in {self.path}")
+
+
+def sample_run(directory):
+    window_file = directory / "window.json"
+    window = json.loads(window_file.read_text()) if window_file.exists() else {}
+    path = directory / "samples.tsv"
+    if not path.exists():
+        path = directory / "perf.data"
+    if not path.is_file():
+        raise ValueError(f"no samples.tsv or perf.data in {directory}")
+    metadata_file = directory / "metadata.json"
+    metadata = json.loads(metadata_file.read_text()) if metadata_file.exists() else {}
+    if metadata.get("returncode", 0):
+        raise ValueError(f"sampling failed in {directory}")
+    elf = metadata.get("sample_dso", "")
+    digest = metadata.get("elf_sha256", metadata.get("sha256", ""))
+    run_log = directory / "run.log"
+    if run_log.exists():
+        fields = {}
+        for line in run_log.read_text().splitlines():
+            if line.startswith("ROB_MEASURE segment=steady "):
+                fields = record_fields(line)
+        if fields:
+            period = int(fields["cycles"])
+            totals = {"instructions": int(fields["instructions"]), "cycles": int(fields["cpu_cycles"])}
+            running = 100 * int(fields["perf_running_ns"]) / int(fields["perf_enabled_ns"])
+            profile_window = None
+            if path.suffix != ".tsv":
+                if "start_ns" in window:
+                    profile_window = (window["start_ns"] / 1e9, window["end_ns"] / 1e9)
+                else:
+                    match = re.search(r"ROB_PROFILE start_ns=(\d+) end_ns=(\d+)", run_log.read_text())
+                    if match is None:
+                        raise ValueError(f"ROB sample window is missing in {directory}")
+                    profile_window = (int(match[1]) / 1e9, int(match[2]) / 1e9)
+            return SampleRun(path, period, totals, profile_window, elf,
+                             {"instructions": running, "cycles": running}, digest)
+    sim_cycles = int(window["sim_cycles"])
+    totals = {metric_event(event): count * sim_cycles
+              for event, count in window["per_sim_cycle"].items() if metric_event(event)}
+    if "start_ns" in window:
+        profile_window = (window["start_ns"] / 1e9, window["end_ns"] / 1e9)
+    else:
+        profile_window = (window["start_time"], window["end_time"])
+    return SampleRun(path, sim_cycles, totals, profile_window, elf,
+                     window.get("minimum_running_percent"), digest)
+
+
+def collected_samples(args, segments):
+    runs = [sample_run(directory) for directory in args.run]
+    if args.sample:
+        if args.sim_cycles is None:
+            raise ValueError("--sample also requires --sim-cycles")
+        totals = {event: total for event, total in (("instructions", args.instructions), ("cycles", args.cycles))
+                  if total is not None}
+        runs.append(SampleRun(args.sample, args.sim_cycles, totals))
+    weights = defaultdict(Counter)
+    counts = Counter()
+    details = []
+    digest = ""
+    for run in runs:
+        if run.digest:
+            if not digest:
+                with args.elf.open("rb") as binary:
+                    digest = hashlib.file_digest(binary, "sha256").hexdigest()
+            if digest != run.digest:
+                raise ValueError(f"sampling ELF digest for {run.path} differs from {args.elf}")
+        by_event = defaultdict(Counter)
+        totals = Counter()
+        names = set(args.sample_dso) | {args.elf.name, Path(run.elf).name}
+        for event, period, ip, symbol, descriptor in run.samples():
+            metric = metric_event(event)
+            if not metric:
+                continue
+            offset = DSO_OFFSET.match(descriptor)
+            file = offset[1] if offset else descriptor
+            name = Path(file).name
+            if name in names:
+                if offset:
+                    value = int(offset[2], 16)
+                    address = next((value - start + base for start, end, base in segments
+                                    if start <= value < end), None)
+                else:
+                    address = int(ip, 16)
+                key = (address, "main_elf") if address is not None else (None, "sample_no_elf_address")
+            else:
+                key = (None, "runtime_library" if file.endswith(".so") or ".so." in file
+                       else "external_dso")
+            by_event[metric][key] += period
+            totals[metric] += period
+        if not totals:
+            raise ValueError(f"no in-window instruction or CPU cycle samples in {run.path}")
+        for event, event_total in totals.items():
+            count = run.totals.get(event)
+            if count is None or count <= 0 or event_total <= 0 or run.sim_cycles <= 0:
+                raise ValueError(f"missing or invalid PMU normalization for {event} in {run.path}")
+            scale = count / (event_total * run.sim_cycles)
+            for address, period in by_event[event].items():
+                weights[event][address] += period * scale
+            counts[event] += 1
+        details.append({"path": str(run.path), "sim_cycles": run.sim_cycles, "window": run.window,
+                        "pmu_totals": run.totals, "sample_period_sum": dict(totals),
+                        "running_percent": run.running, "elf_sha256": run.digest})
+    addresses = defaultdict(lambda: [0.0, 0.0])
+    for index, event in enumerate(("instructions", "cycles")):
+        for key, weight in weights[event].items():
+            addresses[key][index] = weight / counts[event]
+    return addresses, details
+
+
+def fir_lines(path, wanted):
+    if not wanted or not path or not path.is_file():
+        return {}
+    result = {}
+    with path.open() as stream:
+        for line, text in enumerate(stream, 1):
+            if line in wanted:
+                result[line] = text.strip()
+                if len(result) == len(wanted):
+                    break
+    return result
+
+
+def analysis_key(origin, role):
+    if origin:
+        return (origin.module or "<" + role + ">", origin.instance, origin.file, origin.line, origin.purpose)
+    return ("<" + role + ">", "", "", 0, role)
+
+
+def add_metrics(destination, values):
+    destination[0] += values[0]
+    destination[1] += values[1]
+    destination[2] += values[2]
+    destination[3] += values[3]
+
+
+def empty_metrics():
+    return [0, 0, 0.0, 0.0]
+
+
+def sorted_metrics(metrics, measure=0):
+    return sorted(metrics, key=lambda key: (-metrics[key][measure], key))
+
+
+def render_coverage(totals, tasks, attributed, multiple, multiple_by_method, source_less):
+    covered = MODEL_CATEGORIES[:3]
+    sum_metrics = lambda groups: [sum(totals[role][index] for role in groups) for index in range(4)]
+    covered_values = sum_metrics(covered)
+    model_values = sum_metrics(MODEL_CATEGORIES)
+    return {
+        "categories": {name: dict(zip(METRICS, value)) for name, value in sorted(totals.items())},
+        "model": dict(zip(METRICS, model_values)),
+        "model_unmapped_fraction": {
+            name: 1 - have / full if full else None
+            for name, have, full in zip(METRICS, covered_values, model_values)
+        },
+        "attribution": {name: dict(zip(METRICS, value)) for name, value in sorted(attributed.items())},
+        "model_multi_source": dict(zip(METRICS, multiple)),
+        "model_multi_source_fraction": {
+            name: part / full if full else None
+            for name, part, full in zip(METRICS, multiple, model_values)
+        },
+        "model_multi_source_by_method": {
+            name: dict(zip(METRICS, values)) for name, values in sorted(multiple_by_method.items())
+        },
+        "synthetic_without_fir_source": dict(zip(METRICS, source_less)),
+        "sample_runs": tasks,
+    }
+
+
+def audit_rows(audit, firrtl, mapper, selected):
+    fir_locations = defaultdict(set)
+    for key in selected:
+        origin = audit[key][2]
+        if origin:
+            fir_locations[origin.file].add(origin.line)
+            for _, _, file, line in contributor_keys(origin.sources)[:24]:
+                fir_locations[file].add(line)
+    fir_text = {file: fir_lines(firrtl.path if firrtl and firrtl.path.name == Path(file).name
+                                else Path(file), locations)
+                for file, locations in fir_locations.items() if file}
+    virtual_lines = {audit[key][9] for key in selected if audit[key][8] == VIRTUAL_SOURCE}
+    sites = defaultdict(list)
+    wanted = defaultdict(set)
+    for row in mapper.site_rows(virtual_lines):
+        sites[int(row["line"])].append(row)
+        wanted[row["cpp_file"]].add(int(row["cpp_line"]))
+    for key in selected:
+        origin = audit[key][2]
+        if origin and origin.generated_file:
+            wanted[origin.generated_file].add(origin.generated_line)
+    cpp = {file: fir_lines(mapper.sources_dir / file, locations) for file, locations in wanted.items()}
+    for index, key in enumerate(selected, 1):
+        weight, asm, origin, file, line, symbol, role, method, source_file, source_line, shared = audit[key]
+        generated = ""
+        candidates = sites.get(source_line, ()) if source_file == VIRTUAL_SOURCE else ()
+        matches = [row for row in candidates if row["function"] == function_name(symbol)]
+        if matches:
+            generated = " | ".join(
+                f"{row['cpp_file']}:{row['cpp_line']} {cpp[row['cpp_file']].get(int(row['cpp_line']), '')}"
+                for row in matches[:3])
+        elif origin and origin.generated_file:
+            generated = cpp[origin.generated_file].get(origin.generated_line, "")
+        location = (origin.module, origin.instance, origin.file, origin.line, origin.scala, origin.purpose,
+                    origin.generated_file, origin.generated_line, origin.sources, origin.truncated) if origin else (
+                    "", "", "", 0, "", "", "", 0, "", 0)
+        source_texts = " | ".join(
+            f"{module}:{lineno} {fir_text.get(path, {}).get(lineno, '').partition(' @[')[0]}"
+            for module, _, path, lineno in contributor_keys(origin.sources)[:24]
+        ) if origin else ""
+        yield (index, hex(key), weight, asm, symbol, file, line, role, *location,
+               fir_text.get(origin.file, {}).get(origin.line, "") if origin else "", generated,
+               len(matches), "", "", method, source_file, source_line, source_texts, shared)
+
+
+def execute_analysis(args, mapper, firrtl=None):
+    args.out.mkdir(parents=True, exist_ok=True)
+    addresses, tasks = collected_samples(args, executable_segments(args.elf))
+    lines = LineTable(args.elf)
+    inline = (InlineCallSites(inline_call_ranges(args.elf, mapper.entries))
+              if isinstance(mapper, ProvenanceMap) else None)
+    grouped = defaultdict(empty_metrics)
+    split = defaultdict(empty_metrics) if isinstance(mapper, ProvenanceMap) else None
+    totals = defaultdict(empty_metrics)
+    attributed = defaultdict(empty_metrics)
+    multiple = empty_metrics()
+    multiple_by_method = defaultdict(empty_metrics)
+    source_less = empty_metrics()
+    locations = {}
+    split_locations = {}
+    shared_totals = defaultdict(empty_metrics)
+    audit = {}
+    ip_rows = []
+    previous_identity = None
+    for address, width, asm, section, symbol, file, line, origin, padding, override in disassembly_origins(args.elf, lines, mapper):
+        dynamic = addresses.pop((address, "main_elf"), (0.0, 0.0))
+        method = "unmapped"
+        source_file, source_line = "", 0
+        if padding:
+            origin = None
+        elif origin:
+            method = "dwarf_line"
+            source_file, source_line = file, line
+        elif inline is not None and (site := inline.at(address)) and (origin := mapper.at(*site)):
+            method = "dwarf_inline_call"
+            source_file, source_line = site
+        if override:
+            origin, method, source_file, source_line = override
+        elif not padding and isinstance(mapper, ProvenanceMap):
+            origin, method, source_file, source_line = model_instruction_origin(
+                mapper, asm, section, symbol, file, origin, method, source_file, source_line)
+        identity = (origin, file, section, symbol, padding)
+        if identity != previous_identity:
+            previous_identity = identity
+            role = "compiler_padding" if padding else category(origin, file, section, symbol)
+            key = analysis_key(origin, role)
+            instruction_total = grouped[key]
+            coverage_total = totals[role]
+            contributions = contributor_keys(origin.sources) if origin and split is not None else ()
+            split_keys = tuple((*source, key[-1]) for source in contributions) if contributions else (key,)
+        values = (1, width, *dynamic)
+        add_metrics(coverage_total, values)
+        if role == "synthetic" and not origin.line:
+            add_metrics(source_less, values)
+        shared_function = ""
+        if origin and not origin.node and method in ("generated_function_scope", "function_frame", "dispatcher_branch"):
+            function = function_name(symbol)
+            if mapper.shared_dispatch_nodes(function):
+                shared_function = function
+        if shared_function:
+            add_metrics(shared_totals[(shared_function, origin.purpose)], values)
+            method = "shared_dispatch_scope"
+        else:
+            add_metrics(instruction_total, values)
+        if split is not None and not shared_function:
+            weight = len(split_keys)
+            if weight > 1:
+                add_metrics(multiple, values)
+                add_metrics(multiple_by_method[method], values)
+                divided = tuple(value / weight for value in values)
+            else:
+                divided = values
+            for split_key in split_keys:
+                add_metrics(split[split_key], divided)
+        if origin:
+            add_metrics(attributed[method], values)
+        if origin and origin.generated_file:
+            old = locations.get(key)
+            if old is None or dynamic[0] + dynamic[1] > old[0]:
+                locations[key] = (dynamic[0] + dynamic[1], origin)
+            if split is not None:
+                for split_key in split_keys:
+                    old = split_locations.get(split_key)
+                    if old is None or dynamic[0] + dynamic[1] > old[0]:
+                        split_locations[split_key] = (dynamic[0] + dynamic[1], origin)
+        if dynamic != (0.0, 0.0):
+            assembly = asm.decode(errors="replace").replace("\t", " ")
+            if dynamic[0] > 0 and role in MODEL_CATEGORIES:
+                audit[address] = (dynamic[0], assembly, origin, file, line, symbol, role,
+                                  method, source_file, source_line, shared_function)
+            if args.ips:
+                ip_rows.append((hex(address), width, symbol, file, line, role, *key,
+                                *dynamic, assembly, method, source_file, source_line,
+                                origin.sources if origin else "", len(split_keys), shared_function))
+    for (address, role), dynamic in addresses.items():
+        if address is not None:
+            role = "sample_address_unresolved"
+        values = (0, 0, *dynamic)
+        key = analysis_key(None, role)
+        add_metrics(grouped[key], values)
+        add_metrics(totals[role], values)
+        if split is not None:
+            add_metrics(split[key], values)
+    if not any(totals[role][0] for role in ("source", "module_source", "synthetic")):
+        raise ValueError("ELF line table contains no locations attributable with the provided source map")
+    if shared_totals:
+        shared_rows = list(allocate_shared_dispatch(mapper, shared_totals, grouped, split, locations,
+                                                   split_locations, multiple, multiple_by_method))
+        write_tsv(args.out / "shared-dispatch.tsv",
+                  ("function", "purpose", "node", "module", "instance", "fir_file", "fir_line",
+                   "static_fraction", "dynamic_fraction", "sources", "truncated", *METRICS), shared_rows)
+    write_tables(args, mapper, firrtl, grouped, locations)
+    if split is not None:
+        write_tables(args, mapper, firrtl, split, split_locations, suffix="-split")
+        write_paired_tables(args.out)
+    write_json(args.out / "coverage.json",
+               render_coverage(totals, tasks, attributed, multiple, multiple_by_method, source_less))
+    evidence = ("attribution_method", "attribution_file", "attribution_line")
+    audit_header = ("sample", "address", "instructions_per_cycle", "assembly", "symbol",
+                    "dwarf_file", "dwarf_line", "category", "module", "instance", "fir_file",
+                    "fir_line", "scala", "purpose", "generated_file", "generated_line", "sources", "truncated",
+                    "fir_text", "cpp_text", "cpp_site_candidates", "source_check", "purpose_check",
+                    *evidence, "contributor_fir_text", "shared_dispatch_function")
+    choices = sorted(audit)
+    weights = [audit[key][0] for key in choices]
+    for index, seed in enumerate(args.audit_seed or [53]):
+        selected = random.Random(seed).choices(choices, weights, k=args.audit_size) if choices else []
+        rows = list(audit_rows(audit, firrtl, mapper, selected))
+        write_tsv(args.out / f"audit-{seed}.tsv", audit_header, rows)
+        if index == 0:
+            write_tsv(args.out / "audit.tsv", audit_header, rows)
+    if args.ips:
+        header = ("address", "bytes", "symbol", "dwarf_file", "dwarf_line", "category",
+                  "module", "instance", "fir_file", "fir_line", "purpose", *METRICS[2:], "assembly",
+                  *evidence, "sources", "source_count", "shared_dispatch_function")
+        write_tsv(args.out / "sampled-ips.tsv", header, ip_rows)
+
+
+def allocate_shared_dispatch(mapper, shared_totals, grouped, split, locations, split_locations,
+                             multiple, multiple_by_method):
+    for (function, purpose), metrics in shared_totals.items():
+        allocations = mapper.shared_dispatch_allocations(function)
+        shared_sources = set()
+        for node, origin, static_ratio, dynamic_ratio in allocations:
+            values = tuple(value * ratio for value, ratio in
+                           zip(metrics, (static_ratio, static_ratio, dynamic_ratio, dynamic_ratio)))
+            key = (*analysis_key(origin, "synthetic")[:4], purpose)
+            add_metrics(grouped[key], values)
+            locations.setdefault(key, (0.0, origin))
+            sources = contributor_keys(origin.sources) or (key[:4],)
+            shared_sources.update(sources)
+            for source in sources:
+                split_key = (*source, purpose)
+                add_metrics(split[split_key], tuple(value / len(sources) for value in values))
+                split_locations.setdefault(split_key, (0.0, origin))
+            yield (function, purpose, node, *key[:4], static_ratio, dynamic_ratio,
+                   origin.sources, origin.truncated, *values)
+        if len(shared_sources) > 1:
+            add_metrics(multiple, metrics)
+            add_metrics(multiple_by_method["shared_dispatch_scope"], metrics)
+
+
+def write_tables(args, mapper, firrtl, grouped, locations, suffix=""):
+    names = {
+        "modules": ("module",),
+        "module-purpose": ("module", "purpose"),
+        "instances": ("module", "instance"),
+        "instance-purpose": ("module", "instance", "purpose"),
+        "statements": ("module", "fir_file", "fir_line"),
+        "statement-purpose": ("module", "fir_file", "fir_line", "purpose"),
+    }
+    table_keys = {name: tuple(("module", "instance", "fir_file", "fir_line", "purpose").index(key)
+                              for key in columns) for name, columns in names.items()}
+    tables = {name: defaultdict(empty_metrics) for name in names}
+    statement_locations = {}
+    attributed_lines = Counter()
+    module_overhead = defaultdict(empty_metrics)
+    for key, values in grouped.items():
+        module, instance, file, line, purpose = key
+        for name, indices in table_keys.items():
+            if name.startswith("statement") and not line:
+                continue
+            if name.startswith("instance") and not instance:
+                continue
+            aggregate_key = tuple(key[index] for index in indices)
+            add_metrics(tables[name][aggregate_key], values)
+            if name.startswith("statement") and key in locations:
+                location = locations[key]
+                previous = statement_locations.get(aggregate_key)
+                if previous is None or location[0] > previous[0]:
+                    statement_locations[aggregate_key] = location
+        if overhead(purpose):
+            add_metrics(module_overhead[module], values)
+    for module, _, _ in tables["statements"]:
+        attributed_lines[module] += 1
+    module_instances = Counter(module for module, instance in tables["instances"])
+    if firrtl:
+        for module in firrtl.modules:
+            tables["modules"].setdefault((module,), empty_metrics())
+
+    execution = {}
+    if args.node_counts:
+        execution = {row["node"]: int(row["executions"]) for row in tsv_rows(args.node_counts)}
+        sim_cycles = args.node_cycles
+        if sim_cycles is None or sim_cycles <= 0:
+            raise ValueError("--node-counts requires positive --node-cycles")
+    statement_nodes = defaultdict(set)
+    if execution:
+        for origin, node in mapper.statement_nodes():
+            if suffix:
+                for module, _, file, line in contributor_keys(origin.sources):
+                    statement_nodes[(module, file, line)].add(node)
+            elif origin.line:
+                statement_nodes[(origin.module, origin.file, origin.line)].add(node)
+
+    def rendered_row(name, key):
+        metrics = tables[name][key]
+        row = (*key, *metrics)
+        if name == "modules":
+            module, = key
+            total = firrtl.statement_counts[module] if firrtl else attributed_lines[module]
+            fractions = tuple(part / whole if whole else "" for part, whole in
+                              zip(module_overhead[module], metrics))
+            return (*row, total, attributed_lines[module], module_instances[module],
+                    metrics[0] / total if total else "", *fractions)
+        if name.startswith("statement"):
+            location = statement_locations.get(key)
+            origin = location[1] if location else None
+            nodes = statement_nodes.get(key[:3], ())
+            node_total = sum(execution.get(node, 0) for node in nodes) / args.node_cycles if nodes else ""
+            return (*row, origin.generated_file if origin else "", origin.generated_line if origin else "",
+                    origin.scala if origin else "", origin.sources if origin else "",
+                    origin.truncated if origin else 0, ",".join(sorted(nodes)), node_total)
+        return row
+
+    module_extra = ("fir_statements", "attributed_fir_statements", "instances",
+                    "static_instructions_per_fir_statement", *("overhead_" + name + "_fraction" for name in METRICS))
+    statement_extra = ("generated_file", "generated_line", "scala", "sources", "truncated", "nodes",
+                       "node_executions_per_cycle")
+    for name, metrics in tables.items():
+        columns = (*names[name], *METRICS)
+        if name == "modules":
+            columns += module_extra
+        if name.startswith("statement"):
+            columns += statement_extra
+        write_tsv(args.out / f"{name}{suffix}.tsv", columns, (rendered_row(name, key)
+                                                     for key in sorted_metrics(metrics)))
+        limits = {"modules": (40,), "statements": (30, 100)}.get(name, ())
+        for limit in limits:
+            for measure, metric in ((2, "instructions"), (3, "cycles")):
+                selected = [key for key in sorted_metrics(metrics, measure)
+                            if not key[0].startswith("<") and metrics[key][measure] > 0][:limit]
+                write_tsv(args.out / f"top{limit}-{name}-{metric}{suffix}.tsv", columns,
+                          (rendered_row(name, key) for key in selected))
+
+
+def write_paired_tables(out):
+    for name, keys in (("modules", ("module",)), ("statements", ("module", "fir_file", "fir_line"))):
+        primary, split = ({tuple(row[key] for key in keys): row for row in tsv_rows(out / f"{name}{suffix}.tsv")}
+                          for suffix in ("", "-split"))
+        selected = primary.keys() | split.keys()
+        if name == "statements":
+            selected = {tuple(row[key] for key in keys)
+                        for suffix in ("", "-split")
+                        for row in tsv_rows(out / f"top30-statements-instructions{suffix}.tsv")}
+        values = [(key, tuple(table.get(key, {}).get(metric, "0")
+                              for metric in METRICS for table in (primary, split)))
+                  for key in selected]
+        values.sort(key=lambda row: (-float(row[1][4]), -float(row[1][5]), row[0]))
+        header = (*keys, *(f"{prefix}_{metric}" for metric in METRICS for prefix in ("primary", "split")))
+        filename = "modules-paired.tsv" if name == "modules" else "top30-statements-paired.tsv"
+        write_tsv(out / filename, header, ((*key, *metrics) for key, metrics in values))
+
+
+def comparison(before, after, out, compare, limit):
+    out.mkdir(parents=True, exist_ok=True)
+    for scope, keys in (("modules", ("module",)), ("statements", ("module", "fir_file", "fir_line"))):
+        if compare and scope == "statements":
+            continue
+        entries = []
+        for directory in (before, after):
+            entries.append({tuple(Path(row[key]).name if key == "fir_file" else row[key] for key in keys):
+                            tuple(float(row[metric]) for metric in METRICS)
+                            for row in tsv_rows(directory / f"{scope}.tsv")
+                            if not row["module"].startswith("<")})
+        labels = ("gsim", "staged") if compare else ("before", "after")
+
+        def ranked_rows(metric):
+            rankings = []
+            for key in entries[0].keys() | entries[1].keys():
+                start, end = (table.get(key, (0, 0, 0.0, 0.0)) for table in entries)
+                delta = tuple(right - left for left, right in zip(start, end))
+                ratios = tuple(right / left if left else "" for left, right in zip(start, end))
+                rankings.append((delta[metric] if compare else abs(delta[metric]), key,
+                                 (*key, *start, *end, *delta, *ratios)))
+            return [row for _, _, row in sorted(rankings, key=lambda row: (-row[0], row[1]))]
+
+        header = (*keys, *(f"{prefix}_{name}" for prefix in (*labels, "delta", "ratio") for name in METRICS))
+        if compare:
+            rows = ranked_rows(3)
+            write_tsv(out / "modules.tsv", header, rows)
+            write_tsv(out / f"top{limit}-modules-extra-cycles.tsv", header, rows[:limit])
+        else:
+            for index, name in enumerate(METRICS):
+                write_tsv(out / f"{scope}-{name}.tsv", header, ranked_rows(index)[:limit])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    analyze = subparsers.add_parser("analyze", help="analyze an event-staged debug ELF")
+    analyze.add_argument("--map", type=Path, required=True)
+    analyze.add_argument("--sites", type=Path, help="site table for per-statement scheduled node counts")
+    gsim = subparsers.add_parser("gsim", help="analyze GSIM assignments by FIRRTL instance")
+    gsim.add_argument("--source-dir", type=Path, required=True)
+    gsim.add_argument("--top")
+    for command in (analyze, gsim):
+        command.add_argument("--elf", type=Path, required=True)
+        command.add_argument("--out", type=Path, required=True)
+        command.add_argument("--fir", type=Path, required=command is gsim)
+        command.add_argument("--run", type=Path, action="append", default=[])
+        command.add_argument("--sample", type=Path)
+        command.add_argument("--sample-dso", action="append", default=[])
+        command.add_argument("--sim-cycles", type=int)
+        command.add_argument("--instructions", type=float)
+        command.add_argument("--cycles", type=float)
+        command.add_argument("--node-counts", type=Path)
+        command.add_argument("--node-cycles", type=int)
+        command.add_argument("--audit-size", type=int, default=30)
+        command.add_argument("--audit-seed", type=int, action="append", help="seed for weighted IP audit draws")
+        command.add_argument("--ips", action="store_true", help="write per-sampled-IP evidence")
+    diff = subparsers.add_parser("diff", help="compare two staged attribution directories")
+    compare = subparsers.add_parser("compare", help="compare staged and GSIM by module definition")
+    for command, sides in ((diff, ("before", "after")), (compare, ("gsim", "staged"))):
+        for side in sides:
+            command.add_argument(f"--{side}", type=Path, required=True)
+        command.add_argument("--out", type=Path, required=True)
+        command.add_argument("--limit", type=int, default=40)
+    args = parser.parse_args()
+    if args.command == "analyze":
+        execute_analysis(args, ProvenanceMap(args.map, args.sites, args.node_counts),
+                         Firrtl(args.fir) if args.fir else None)
+    elif args.command == "gsim":
+        firrtl = Firrtl(args.fir, args.top)
+        execute_analysis(args, GsimMap(args.source_dir, firrtl), firrtl)
+    elif args.command == "diff":
+        comparison(args.before, args.after, args.out, False, args.limit)
+    else:
+        comparison(args.gsim, args.staged, args.out, True, args.limit)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, RuntimeError, ValueError) as error:
+        sys.exit(f"provenance: {error}")

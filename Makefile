@@ -4576,3 +4576,4 @@ include $(REPO_ROOT)/scripts/f54/difftest.mk
 include $(REPO_ROOT)/scripts/f54/xiangshan.mk
 include $(REPO_ROOT)/scripts/f54/xiangshan-build.mk
 include $(REPO_ROOT)/scripts/f54/rob.mk
+include $(REPO_ROOT)/scripts/f54/provenance.mk
