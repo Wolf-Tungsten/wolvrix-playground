@@ -25,6 +25,9 @@ namespace {
 using namespace rob_replay;
 using Clock = std::chrono::steady_clock;
 std::uint64_t assertion_count = 0;
+// The first waveform timestamp is clock-high and has no preceding rising edge.
+// Apply its reset stimulus to initialize the model, then compare from record 1.
+constexpr std::size_t stimulus_only_records = 1;
 
 struct Options {
     enum Mode { invalid, verify, measure } mode = invalid;
@@ -193,8 +196,9 @@ class UnobservedOutputs {
             }
         }
         values_.resize(offsets_.size());
-        constexpr std::array magic{'R', 'o', 'b', 'U', 'n', 'v', '0', '1'};
-        const std::array<std::uint64_t, 2> header{trace.cycles, offsets_.size()};
+        constexpr std::array magic{'R', 'o', 'b', 'U', 'n', 'v', '0', '2'};
+        const std::size_t compared_cycles = trace.cycles - stimulus_only_records;
+        const std::array<std::uint64_t, 2> header{compared_cycles, offsets_.size()};
         if (!options.capture_unobserved.empty()) {
             path_ = options.capture_unobserved;
             scratch_ = path_;
@@ -210,7 +214,7 @@ class UnobservedOutputs {
         } else {
             input_.exceptions(std::ios::failbit | std::ios::badbit);
             input_.open(options.compare_unobserved, std::ios::binary | std::ios::ate);
-            const auto words = header.size() + offsets_.size() * (trace.cycles + 1);
+            const auto words = header.size() + offsets_.size() * (compared_cycles + 1);
             const auto expected_bytes = magic.size() + words * sizeof(std::uint64_t);
             if (input_.tellg() != static_cast<std::streamoff>(expected_bytes)) {
                 throw std::runtime_error("unobserved-output capture length differs");
@@ -431,12 +435,18 @@ int run(const Options &options) {
     if (options.mode == Options::verify) {
         UnobservedOutputs peer(options, trace);
         const auto start = Clock::now();
-        run_segment(trace, dut.get(), outputs, 0, trace.cycles, result, &peer);
+        model.eval(dut.get(), trace.record(0), outputs.data());
+        run_segment(trace, dut.get(), outputs, stimulus_only_records, trace.cycles, result, &peer);
         const auto elapsed = Clock::now() - start;
         peer.finish();
+        const auto compared_cycles = trace.cycles - stimulus_only_records;
         std::cout << "ROB_VERIFY model=" << model.name
                   << " status=" << (result.differing_cycles == 0 ? "pass" : "fail")
-                  << " cycles=" << trace.cycles << " mismatch_cycles=" << result.differing_cycles
+                  << " cycles=" << trace.cycles
+                  << " skipped_cycles=" << stimulus_only_records
+                  << " compared_cycles=" << compared_cycles
+                  << " matched_cycles=" << compared_cycles - result.differing_cycles
+                  << " mismatch_cycles=" << result.differing_cycles
                   << " reference_mismatch_cycles=" << result.reference_mismatch_cycles
                   << " peer_mismatch_cycles=" << result.peer_mismatch_cycles
                   << " unobserved_words=" << peer.words()
@@ -452,6 +462,10 @@ int run(const Options &options) {
     auto count_segment = [&](std::size_t begin, std::size_t end) {
         counters.enable();
         const auto start = Clock::now();
+        if (begin == 0) {
+            model.eval(dut.get(), trace.record(0), outputs.data());
+            begin = stimulus_only_records;
+        }
         run_segment(trace, dut.get(), outputs, begin, end, result);
         const auto elapsed = Clock::now() - start;
         counters.disable();
@@ -467,8 +481,10 @@ int run(const Options &options) {
     const auto end_counts = counters.snapshot();
     emit_counts("full", trace.cycles, prefix_time + steady_time, {}, end_counts);
     emit_counts("steady", trace.cycles - options.steady_start, steady_time, prefix_counts, end_counts);
-    std::cout << "ROB_MEASURE_STATUS model=" << model.name << " mismatch_cycles="
-              << result.differing_cycles << " assertion_count=" << assertion_count << '\n';
+    std::cout << "ROB_MEASURE_STATUS model=" << model.name
+              << " skipped_cycles=" << stimulus_only_records
+              << " mismatch_cycles=" << result.differing_cycles
+              << " assertion_count=" << assertion_count << '\n';
     return result.differing_cycles == 0 ? 0 : 1;
 }
 

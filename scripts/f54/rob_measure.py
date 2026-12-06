@@ -121,7 +121,12 @@ def one_run(args, directory, model, order, source, digest, peer=None):
         metadata["status"] = records(log, "VERIFY")
         metadata["first_difference"] = records(log, "DIFF")
         metadata["usable"] = (result.returncode == 0 and len(metadata["status"]) == 1
-                              and metadata["status"][0]["assertion_count"] == "0")
+                              and metadata["status"][0]["assertion_count"] == "0"
+                              and metadata["status"][0]["skipped_cycles"] == "1"
+                              and int(metadata["status"][0]["compared_cycles"]) ==
+                              int(metadata["status"][0]["cycles"]) - 1
+                              and metadata["status"][0]["matched_cycles"] ==
+                              metadata["status"][0]["compared_cycles"])
         readings = " ".join(line for line in log.splitlines()
                             if line.startswith(("ROB_DIFF ", "ROB_VERIFY ")))
     write_json(directory / "result.json", metadata)
