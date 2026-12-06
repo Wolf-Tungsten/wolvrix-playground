@@ -18,6 +18,7 @@ from f54 import stage1, stage3
 ROOT = stage3.ROOT
 FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
+            "array-reads",
             "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
             "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
             "shared-write-guards", "shared-write-guards-split", "round-register-chain", "round-event-chain")
@@ -26,7 +27,7 @@ PRECISE_ROUND_FIXTURES = ("fixed-point", "word-dispatch", "round-register-chain"
                           "state-write-change", "state-write-memory")
 THREAD_COMPARISON_FIXTURES = ("round-trip", "guarded-construction", "state-write-change", "state-write-memory",
                               "publish-masks", "word-dispatch", "local-rewrites", "local-coverage", "shared-write-guards",
-                              "shared-write-guards-split", "round-register-chain", "round-event-chain")
+                              "shared-write-guards-split", "round-register-chain", "round-event-chain", "array-reads")
 
 
 def normalize(content):
@@ -148,11 +149,11 @@ def run_reference(args):
                 header = (model / "grhsim_top_internal.hpp").read_text(encoding="utf-8")
                 counters = "PerfCounters perf_{};" in header
             write_reference(case_args, checkpoint, output, name, counters)
-            if name == "round-trip":
+            if name in ("round-trip", "array-reads"):
                 baseline = output / "baseline"
                 baseline.mkdir(exist_ok=True)
-                write_reference(case_args, fixtures / "round-trip-baseline.json", baseline, "round-trip-baseline",
-                                counters)
+                baseline_name = f"{name}-baseline"
+                write_reference(case_args, fixtures / f"{baseline_name}.json", baseline, baseline_name, counters)
                 for file in ("inputs.txt", "expected.txt"):
                     if (baseline / file).read_bytes() != (output / file).read_bytes():
                         raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
