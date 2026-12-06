@@ -5,14 +5,18 @@ from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict
 import csv
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache
 import hashlib
+from heapq import merge, nsmallest
 from itertools import groupby
 import json
+import mmap
+from multiprocessing import get_context
 from pathlib import Path
 import random
 import re
+from struct import Struct
 import subprocess
 import sys
 
@@ -46,6 +50,8 @@ OVERHEAD = {"schedule", "dispatch", "scheduler", "dispatch_schedule", "boundary"
             "boundary_compare_store", "activation", "activity", "active_bit", "call",
             "function", "function_prologue_call"}
 VIRTUAL_SOURCE = "f54_provenance.fir"
+COMPACT_PROVENANCE = b"schema\tf54-compact-v1\n"
+COMPACT_SITE = Struct("<III")
 METRICS = ("static_instructions", "static_bytes", "instructions_per_cycle", "cpu_cycles_per_cycle")
 MODEL_CATEGORIES = ("source", "module_source", "synthetic", "model_unmapped", "model_compiler_glue")
 MANGLED_FUNCTION = re.compile(r"4Impl(\d+)([A-Za-z_][A-Za-z0-9_]*)")
@@ -209,29 +215,229 @@ class Origin:
     truncated: int = 0
 
 
+def read_origin(row):
+    return Origin(
+        sys.intern(row.get("module", "")),
+        sys.intern(row.get("instance") or row.get("instance_path", "")),
+        sys.intern(row.get("fir_file", "")),
+        int(row.get("fir_line") or 0),
+        sys.intern(row["purpose"]),
+        sys.intern(row.get("generated_file") or row.get("cpp_file", "")),
+        int(row.get("generated_line") or row.get("cpp_line") or 0),
+        row.get("sources", ""),
+        row.get("synthetic", "").lower() in ("1", "true"),
+        sys.intern(row.get("node", "")),
+        row.get("scala", ""),
+        int(row.get("truncated") or 0),
+    )
+
+
+class IndexedOrigins:
+    """Index dense emitter row IDs while keeping the strings in the source TSV."""
+
+    def __init__(self, path):
+        with path.open("rb") as stream:
+            self.data = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        self.header = self.data.readline().decode().rstrip("\n").split("\t")
+        if self.header[0] == "line":
+            self.file = VIRTUAL_SOURCE
+            self.line_column = 0
+        elif self.header[:2] == ["virtual_file", "virtual_line"]:
+            first_field_end = self.data.find(b"\t", self.data.tell())
+            self.file = Path(self.data[self.data.tell():first_field_end].decode()).name
+            self.line_column = 1
+        else:
+            raise ValueError(f"{path} must have the generated provenance TSV schema")
+        self.offsets = array("Q", [0])
+        data = self.data
+        offset = data.tell()
+        while offset < len(data):
+            self.offsets.append(offset)
+            offset = data.find(b"\n", offset) + 1
+            if not offset:
+                offset = len(data)
+        self.offsets.append(len(data))
+        if len(self.offsets) == 2:
+            raise ValueError(f"empty provenance map {path}")
+
+    @lru_cache(maxsize=65536)
+    def get(self, line):
+        if not 0 < line < len(self.offsets) - 1:
+            return None
+        fields = self.data[self.offsets[line]:self.offsets[line + 1]].decode().rstrip("\n").split("\t")
+        if (len(fields) != len(self.header) or int(fields[self.line_column]) != line
+                or self.line_column and Path(fields[0]).name != self.file):
+            raise ValueError(f"invalid generated provenance row {line}")
+        return read_origin(dict(zip(self.header, fields)))
+
+
+def emitter_rows(path, keep_fields):
+    """Read the fixed schema emitted by the writer without expanding trailing sources."""
+    with path.open("rb") as stream:
+        next(stream)
+        for line in stream:
+            yield line.split(b"\t", keep_fields)[:keep_fields]
+
+
+class CompactRows:
+    """Index a dense range in a compact TSV dictionary or virtual-line shard."""
+
+    def __init__(self, path):
+        with path.open("rb") as stream:
+            self.data = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        self.data.readline()
+        offset = self.data.tell()
+        first_end = self.data.find(b"\t", offset)
+        self.first = int(self.data[offset:first_end]) if first_end >= 0 else 0
+        self.offsets = array("Q")
+        while offset < len(self.data):
+            self.offsets.append(offset)
+            newline = self.data.find(b"\n", offset)
+            offset = newline + 1 if newline >= 0 else len(self.data)
+        self.offsets.append(offset)
+
+    def get(self, id_):
+        index = id_ - self.first
+        if not 0 <= index < len(self.offsets) - 1:
+            return None
+        row = self.data[self.offsets[index]:self.offsets[index + 1]].decode().rstrip("\n").split("\t")
+        if int(row[0]) != id_:
+            raise ValueError(f"invalid compact provenance row {id_}")
+        return row[1:]
+
+
+class CompactOrigins:
+    """Resolve a virtual line through its TU and the shared source dictionaries."""
+
+    def __init__(self, directory, sites):
+        self.directory = directory
+        self.site_directory = sites if sites is not None else directory
+        self.sources = CompactRows(directory / "sources.tsv")
+        self.sets = CompactRows(directory / "sets.tsv")
+        self.units = []
+        self.starts = []
+        for row in tsv_rows(directory / "units.tsv"):
+            unit = int(row["unit"])
+            with self.path(unit, "lines.tsv").open("rb") as stream:
+                stream.readline()
+                first = stream.readline()
+            if first:
+                self.starts.append(int(first.split(b"\t", 1)[0]))
+                self.units.append((unit, sys.intern(row["cpp_file"])))
+        if not self.units or any(a >= b for a, b in zip(self.starts, self.starts[1:])):
+            raise ValueError(f"empty or unordered provenance units in {directory}")
+
+    def path(self, unit, suffix):
+        return self.directory / f"{unit}.{suffix}"
+
+    @lru_cache(maxsize=16)
+    def line_rows(self, unit):
+        return CompactRows(self.path(unit, "lines.tsv"))
+
+    @lru_cache(maxsize=65536)
+    def source(self, id_):
+        row = self.sources.get(id_)
+        if row is None:
+            raise ValueError(f"unknown compact provenance source {id_}")
+        module, instance, file, line, scala = row
+        return sys.intern(module), sys.intern(instance), sys.intern(file), int(line), scala
+
+    @lru_cache(maxsize=32768)
+    def source_set(self, id_):
+        row = self.sets.get(id_)
+        if row is None:
+            raise ValueError(f"unknown compact provenance source set {id_}")
+        truncated, sources = row
+        if not sources:
+            return ("[synthetic]", "", "", 0, ""), "", int(truncated)
+        entries = [self.source(int(source)) for source in sources.split(",")]
+        contributors = "|".join(f"{module}@{instance}@{file}@{line}"
+                                for module, instance, file, line, _ in entries)
+        return entries[0], contributors, int(truncated)
+
+    @lru_cache(maxsize=65536)
+    def get(self, line):
+        index = bisect_right(self.starts, line) - 1
+        if index < 0:
+            return None
+        unit, cpp_file = self.units[index]
+        row = self.line_rows(unit).get(line)
+        if row is None:
+            return None
+        set_id, purpose, synthetic, node, cpp_line = row
+        primary, sources, truncated = self.source_set(int(set_id))
+        module, instance, file, fir_line, scala = primary
+        return Origin(module, instance, file, fir_line, sys.intern(purpose), cpp_file,
+                      int(cpp_line), sources, synthetic == "1", node, scala, truncated)
+
+    def function_rows(self, unit):
+        return tsv_rows(self.path(unit, "functions.tsv"))
+
+    def functions(self):
+        for unit, filename in self.units:
+            if filename:
+                for row in self.function_rows(unit):
+                    yield row["line"], filename, row["cpp_line"], row["function"]
+
+    def sites(self, unit):
+        path = self.site_directory / f"{unit}.sites.bin"
+        with path.open("rb") as stream:
+            if not path.stat().st_size:
+                return
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                yield from COMPACT_SITE.iter_unpack(data)
+
+    def statement_nodes(self):
+        for unit, filename in self.units:
+            if not filename:
+                continue
+            seen = set()
+            for line, _, node in self.sites(unit):
+                if node and (line, node) not in seen:
+                    seen.add((line, node))
+                    origin = self.get(line)
+                    if origin is None:
+                        raise ValueError(f"site refers to unknown compact provenance line {line}")
+                    yield origin, str(node - 1)
+
+    def site_rows(self, virtual_lines):
+        by_unit = defaultdict(set)
+        for line in virtual_lines:
+            index = bisect_right(self.starts, line) - 1
+            if index >= 0:
+                by_unit[index].add(line)
+        for index, wanted in sorted(by_unit.items()):
+            unit, filename = self.units[index]
+            if not filename:
+                continue
+            functions = list(self.function_rows(unit))
+            starts = [int(row["cpp_line"]) for row in functions]
+            for line, cpp_line, node in self.sites(unit):
+                if line in wanted:
+                    function = bisect_right(starts, cpp_line) - 1
+                    yield {"line": line, "cpp_file": filename, "cpp_line": cpp_line,
+                           "function": functions[function]["function"], "node": str(node - 1) if node else ""}
+
+
 class ProvenanceMap:
-    def __init__(self, path, sites=None, node_counts=None):
+    def __init__(self, path, sites=None, node_counts=None, indexed=False):
         self.entries = {}
-        for row in tsv_rows(path):
-            virtual_file = Path(row.get("virtual_file") or VIRTUAL_SOURCE).name
-            virtual_line = int(row.get("virtual_line") or row["line"])
-            entries = self.entries.setdefault(virtual_file, {})
-            if virtual_line in entries:
-                raise ValueError(f"duplicate virtual source location {virtual_file}:{virtual_line}")
-            entries[virtual_line] = Origin(
-                sys.intern(row.get("module", "")),
-                sys.intern(row.get("instance") or row.get("instance_path", "")),
-                sys.intern(row.get("fir_file", "")),
-                int(row.get("fir_line") or 0),
-                sys.intern(row["purpose"]),
-                sys.intern(row.get("generated_file") or row.get("cpp_file", "")),
-                int(row.get("generated_line") or row.get("cpp_line") or 0),
-                row.get("sources", ""),
-                row.get("synthetic", "").lower() in ("1", "true"),
-                row.get("node", ""),
-                row.get("scala", ""),
-                int(row.get("truncated") or 0),
-            )
+        with path.open("rb") as stream:
+            compact = stream.readline() == COMPACT_PROVENANCE
+        self.compact = CompactOrigins(path.with_name("provenance"), sites) if compact else None
+        if self.compact:
+            self.entries[VIRTUAL_SOURCE] = self.compact
+        elif indexed:
+            entries = IndexedOrigins(path)
+            self.entries[entries.file] = entries
+        else:
+            for row in tsv_rows(path):
+                virtual_file = Path(row.get("virtual_file") or VIRTUAL_SOURCE).name
+                virtual_line = int(row.get("virtual_line") or row["line"])
+                entries = self.entries.setdefault(virtual_file, {})
+                if virtual_line in entries:
+                    raise ValueError(f"duplicate virtual source location {virtual_file}:{virtual_line}")
+                entries[virtual_line] = read_origin(row)
         if not self.entries:
             raise ValueError(f"empty provenance map {path}")
         candidate = path.with_name("provenance-sites.tsv")
@@ -240,24 +446,38 @@ class ProvenanceMap:
         self.functions = {}
         self.function_files = {}
         self.layout = StorageLayout(self.sources_dir)
-        if self.sites:
+        if self.compact or self.sites:
             previous = None
-            for row in tsv_rows(self.sites):
-                function = row["function"]
+            byte_fields = indexed and self.compact is None
+            if self.compact:
+                sites = self.compact.functions()
+            elif byte_fields:
+                sites = ((row[0], row[1], row[2], row[4]) for row in emitter_rows(self.sites, 5))
+            else:
+                sites = ((row["line"], row["cpp_file"], row["cpp_line"], row["function"])
+                         for row in tsv_rows(self.sites))
+            for raw_line, raw_file, cpp_line, function in sites:
                 if function == previous:
                     continue
                 previous = function
-                self.function_files[function] = row["cpp_file"]
-                line = int(row["line"])
+                if byte_fields:
+                    function = function.decode()
+                    raw_file = raw_file.decode()
+                self.function_files[function] = sys.intern(raw_file)
+                line = int(raw_line)
                 origin = self.at(VIRTUAL_SOURCE, line)
                 if function and origin and origin.purpose == "call":
-                    origin = replace(origin, generated_file=row["cpp_file"], generated_line=int(row["cpp_line"]))
+                    origin = replace(origin, generated_file=raw_file, generated_line=int(cpp_line))
                     self.functions[function] = (origin, (VIRTUAL_SOURCE, line))
         self.dispatch = defaultdict(dict)
         dispatch = path.with_name("provenance-dispatch.tsv")
         if dispatch.is_file():
-            for row in tsv_rows(dispatch):
-                self.dispatch[row["function"]][row["node"]] = int(row["line"])
+            if indexed and not self.compact:
+                for function, _, node, line in emitter_rows(dispatch, 4):
+                    self.dispatch[function.decode()][sys.intern(node.decode())] = int(line)
+            else:
+                for row in tsv_rows(dispatch):
+                    self.dispatch[row["function"]][row["node"]] = int(row["line"])
         self.node_counts = ({row["node"]: (int(row["members"]), int(row["executions"]))
                              for row in tsv_rows(node_counts)} if node_counts else {})
 
@@ -271,7 +491,7 @@ class ProvenanceMap:
             return shared
         return None, ("", 0)
 
-    @cache
+    @lru_cache(maxsize=131072)
     def shared_dispatch_nodes(self, function):
         matching = self.dispatch.get(function)
         if not matching and function.startswith("p_compute_batch_") and function in self.function_files:
@@ -299,7 +519,7 @@ class ProvenanceMap:
                       exec_count / executions if executions else max(1, member_count) / members)
                      for (node, _, origin), (member_count, exec_count) in zip(nodes, counts))
 
-    @cache
+    @lru_cache(maxsize=65536)
     def shared_dispatch(self, function):
         nodes = self.shared_dispatch_nodes(function)
         if not nodes:
@@ -435,6 +655,9 @@ class ProvenanceMap:
         return self.entries.get(file, {}).get(line)
 
     def statement_nodes(self):
+        if self.compact:
+            yield from self.compact.statement_nodes()
+            return
         if self.sites:
             for row in tsv_rows(self.sites):
                 if row["node"]:
@@ -448,14 +671,16 @@ class ProvenanceMap:
                     yield origin, origin.node
 
     def site_rows(self, virtual_lines):
-        if self.sites and virtual_lines:
+        if self.compact:
+            yield from self.compact.site_rows(virtual_lines)
+        elif self.sites and virtual_lines:
             for row in tsv_rows(self.sites):
                 if int(row["line"]) in virtual_lines:
                     yield row
 
 
 class Firrtl:
-    def __init__(self, path, top=None):
+    def __init__(self, path, top=None, declarations=True):
         self.path = path
         self.modules = {}
         self.declarations = {}
@@ -471,13 +696,15 @@ class Firrtl:
                     if match:
                         module = match[1]
                         self.modules[module] = {}
-                        self.declarations[module] = set()
+                        if declarations:
+                            self.declarations[module] = set()
                         continue
                 if not module or not line.startswith("    "):
                     continue
                 statement = line.strip()
-                if match := FIR_DECLARATION.match(statement):
-                    self.declarations[module].add(match[1])
+                if declarations:
+                    if match := FIR_DECLARATION.match(statement):
+                        self.declarations[module].add(match[1])
                 if not FIR_STATEMENT.match(statement):
                     continue
                 # A lexer-level count of statement starts. Ports, memory properties,
@@ -945,8 +1172,8 @@ def machine_dataflow(mapper, rows):
     return rows, overrides
 
 
-def disassembly_origins(elf, lines, mapper):
-    raw = disassembly(elf, lines, mapper)
+def disassembly_origins(elf, lines, mapper, symbol_ends, bounds):
+    raw = disassembly(elf, lines, mapper, symbol_ends, bounds)
     for _, group in groupby(raw, key=lambda row: (row[3], row[4])):
         rows, overrides = machine_dataflow(mapper, list(group))
         for index, row in enumerate(rows):
@@ -995,8 +1222,9 @@ def model_instruction_origin(mapper, asm, section, symbol, file, origin, method,
     return origin, method, source_file, source_line
 
 
-def text_symbol_ends(elf):
+def text_symbol_ends(elf, function_files=None):
     ends = {}
+    files = {}
     command = ["llvm-nm", "--print-size", "--defined-only", str(elf)]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
         for row in process.stdout:
@@ -1006,19 +1234,52 @@ def text_symbol_ends(elf):
                 size = int(match[2], 16)
                 if size:
                     ends[start] = max(ends.get(start, 0), start + size)
+                    if function_files:
+                        file = function_files.get(function_name(row[match.end():].strip()))
+                        if file:
+                            files[start] = file
         if process.wait():
             raise RuntimeError(f"llvm-nm failed for {elf}")
-    return ends
+    return ends, files
 
 
-def disassembly(elf, lines, mapper):
+def disassembly_bounds(segments, symbols, symbol_files, workers):
+    """Prefer linked translation-unit boundaries and keep functions intact."""
+    addresses = sorted(symbols)
+    translation_units = []
+    previous = None
+    for address in sorted(symbol_files):
+        file = symbol_files[address]
+        if file != previous:
+            translation_units.append(address)
+            previous = file
+    begin = min(base for _, _, base in segments)
+    end = max(base + limit - start for start, limit, base in segments)
+    cuts = [begin]
+    for index in range(1, workers):
+        target = begin + index * (end - begin) // workers
+        position = bisect_right(addresses, target)
+        if position < len(addresses) and cuts[-1] < addresses[position] < end:
+            cut = addresses[position]
+            unit = bisect_right(translation_units, target)
+            if unit < len(translation_units):
+                candidate = translation_units[unit]
+                if candidate - target < (end - begin) // (4 * workers):
+                    cut = candidate
+            cuts.append(cut)
+    cuts.append(end)
+    return list(zip(cuts, cuts[1:]))
+
+
+def disassembly(elf, lines, mapper, symbol_ends, bounds=None):
     command = ["llvm-objdump", "-d", "--disassemble-zeroes", str(elf)]
-    symbol_ends = text_symbol_ends(elf)
+    if bounds:
+        command.extend((f"--start-address={bounds[0]}", f"--stop-address={bounds[1]}"))
     with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
         section = symbol = previous_file = ""
         previous_line = 0
         previous_index = -2
-        index = -1
+        index = bisect_right(lines.starts, bounds[0]) - 1 if bounds else -1
         origin = None
         last_address = -1
         symbol_end = None
@@ -1327,27 +1588,39 @@ def audit_rows(audit, firrtl, mapper, selected):
                len(matches), "", "", method, source_file, source_line, source_texts, shared)
 
 
-def execute_analysis(args, mapper, firrtl=None):
-    args.out.mkdir(parents=True, exist_ok=True)
-    addresses, tasks = collected_samples(args, executable_segments(args.elf))
-    lines = LineTable(args.elf)
-    inline = (InlineCallSites(inline_call_ranges(args.elf, mapper.entries))
-              if isinstance(mapper, ProvenanceMap) else None)
-    grouped = defaultdict(empty_metrics)
-    split = defaultdict(empty_metrics) if isinstance(mapper, ProvenanceMap) else None
-    totals = defaultdict(empty_metrics)
-    attributed = defaultdict(empty_metrics)
-    multiple = empty_metrics()
-    multiple_by_method = defaultdict(empty_metrics)
-    source_less = empty_metrics()
-    locations = {}
-    split_locations = {}
-    shared_totals = defaultdict(empty_metrics)
-    audit = {}
-    ip_rows = []
+def metric_map():
+    return defaultdict(empty_metrics)
+
+
+@dataclass
+class Analysis:
+    grouped: dict = field(default_factory=metric_map)
+    split: dict = field(default_factory=metric_map)
+    totals: dict = field(default_factory=metric_map)
+    attributed: dict = field(default_factory=metric_map)
+    multiple: list = field(default_factory=empty_metrics)
+    multiple_by_method: dict = field(default_factory=metric_map)
+    source_less: list = field(default_factory=empty_metrics)
+    locations: dict = field(default_factory=dict)
+    split_locations: dict = field(default_factory=dict)
+    shared_totals: dict = field(default_factory=metric_map)
+    sampled_modules: dict = field(default_factory=Counter)
+    sampled_split_modules: dict = field(default_factory=Counter)
+    sampled_shared: dict = field(default_factory=Counter)
+    audit: dict = field(default_factory=dict)
+    ip_rows: list = field(default_factory=list)
+
+
+def scan_instructions(args, mapper, addresses, lines, inline, symbol_ends, bounds=None):
+    analysis = Analysis()
+    grouped, split = analysis.grouped, analysis.split
+    if not isinstance(mapper, ProvenanceMap):
+        split = None
+    default_dynamic = (0.0, 0.0)
     previous_identity = None
-    for address, width, asm, section, symbol, file, line, origin, padding, override in disassembly_origins(args.elf, lines, mapper):
-        dynamic = addresses.pop((address, "main_elf"), (0.0, 0.0))
+    for address, width, asm, section, symbol, file, line, origin, padding, override in disassembly_origins(
+            args.elf, lines, mapper, symbol_ends, bounds):
+        dynamic = addresses.pop(address, default_dynamic)
         method = "unmapped"
         source_file, source_line = "", 0
         if padding:
@@ -1369,76 +1642,308 @@ def execute_analysis(args, mapper, firrtl=None):
             role = "compiler_padding" if padding else category(origin, file, section, symbol)
             key = analysis_key(origin, role)
             instruction_total = grouped[key]
-            coverage_total = totals[role]
+            coverage_total = analysis.totals[role]
             contributions = contributor_keys(origin.sources) if origin and split is not None else ()
             split_keys = tuple((*source, key[-1]) for source in contributions) if contributions else (key,)
+            split_destinations = [split[key] for key in split_keys] if split is not None else ()
         values = (1, width, *dynamic)
         add_metrics(coverage_total, values)
         if role == "synthetic" and not origin.line:
-            add_metrics(source_less, values)
+            add_metrics(analysis.source_less, values)
         shared_function = ""
         if origin and not origin.node and method in ("generated_function_scope", "function_frame", "dispatcher_branch"):
             function = function_name(symbol)
             if mapper.shared_dispatch_nodes(function):
                 shared_function = function
         if shared_function:
-            add_metrics(shared_totals[(shared_function, origin.purpose)], values)
+            add_metrics(analysis.shared_totals[(shared_function, origin.purpose)], values)
             method = "shared_dispatch_scope"
         else:
             add_metrics(instruction_total, values)
         if split is not None and not shared_function:
             weight = len(split_keys)
             if weight > 1:
-                add_metrics(multiple, values)
-                add_metrics(multiple_by_method[method], values)
+                add_metrics(analysis.multiple, values)
+                add_metrics(analysis.multiple_by_method[method], values)
                 divided = tuple(value / weight for value in values)
             else:
                 divided = values
-            for split_key in split_keys:
-                add_metrics(split[split_key], divided)
+            for destination in split_destinations:
+                add_metrics(destination, divided)
         if origin:
-            add_metrics(attributed[method], values)
-        if origin and origin.generated_file:
-            old = locations.get(key)
-            if old is None or dynamic[0] + dynamic[1] > old[0]:
-                locations[key] = (dynamic[0] + dynamic[1], origin)
+            add_metrics(analysis.attributed[method], values)
+        if origin and origin.generated_file and (bounds is None or dynamic[0] or dynamic[1]):
+            score = dynamic[0] + dynamic[1]
+            old = analysis.locations.get(key)
+            if old is None or score > old[0]:
+                analysis.locations[key] = (score, origin)
             if split is not None:
                 for split_key in split_keys:
-                    old = split_locations.get(split_key)
-                    if old is None or dynamic[0] + dynamic[1] > old[0]:
-                        split_locations[split_key] = (dynamic[0] + dynamic[1], origin)
-        if dynamic != (0.0, 0.0):
+                    old = analysis.split_locations.get(split_key)
+                    if old is None or score > old[0]:
+                        analysis.split_locations[split_key] = (score, origin)
+        if dynamic[0] > 0 and bounds is not None:
+            if shared_function:
+                analysis.sampled_shared[(shared_function, origin.purpose)] += 1
+            else:
+                analysis.sampled_modules[key[0]] += 1
+                for split_key in split_keys:
+                    analysis.sampled_split_modules[split_key[0]] += 1 / len(split_keys)
+        if (args.audit_size or args.ips) and (dynamic[0] or dynamic[1]):
             assembly = asm.decode(errors="replace").replace("\t", " ")
-            if dynamic[0] > 0 and role in MODEL_CATEGORIES:
-                audit[address] = (dynamic[0], assembly, origin, file, line, symbol, role,
-                                  method, source_file, source_line, shared_function)
+            if args.audit_size and dynamic[0] > 0 and role in MODEL_CATEGORIES:
+                analysis.audit[address] = (dynamic[0], assembly, origin, file, line, symbol, role,
+                                           method, source_file, source_line, shared_function)
             if args.ips:
-                ip_rows.append((hex(address), width, symbol, file, line, role, *key,
-                                *dynamic, assembly, method, source_file, source_line,
-                                origin.sources if origin else "", len(split_keys), shared_function))
-    for (address, role), dynamic in addresses.items():
-        if address is not None:
-            role = "sample_address_unresolved"
+                analysis.ip_rows.append((hex(address), width, symbol, file, line, role, *key,
+                                         *dynamic, assembly, method, source_file, source_line,
+                                         origin.sources if origin else "", len(split_keys), shared_function))
+    return analysis
+
+
+def unresolved_samples(analysis, samples):
+    for role, dynamic in samples:
         values = (0, 0, *dynamic)
         key = analysis_key(None, role)
-        add_metrics(grouped[key], values)
-        add_metrics(totals[role], values)
-        if split is not None:
-            add_metrics(split[key], values)
-    if not any(totals[role][0] for role in ("source", "module_source", "synthetic")):
+        add_metrics(analysis.grouped[key], values)
+        add_metrics(analysis.totals[role], values)
+        add_metrics(analysis.split[key], values)
+
+
+def execute_analysis(args, mapper, firrtl=None):
+    args.out.mkdir(parents=True, exist_ok=True)
+    segments = executable_segments(args.elf)
+    addresses, tasks = collected_samples(args, segments)
+    line_samples = {address: value for (address, _), value in addresses.items() if address is not None}
+    other_samples = [(role, value) for (address, role), value in addresses.items() if address is None]
+    del addresses
+    lines = LineTable(args.elf)
+    inline = (InlineCallSites(inline_call_ranges(args.elf, mapper.entries))
+              if isinstance(mapper, ProvenanceMap) else None)
+    workers = getattr(args, "workers", 0)
+    symbols, symbol_files = text_symbol_ends(args.elf, mapper.function_files if workers else None)
+    if workers:
+        execute_parallel(args, mapper, firrtl, tasks, lines, inline, symbols, segments,
+                         symbol_files, line_samples, other_samples)
+        return
+    analysis = scan_instructions(args, mapper, line_samples, lines, inline, symbols)
+    unresolved_samples(analysis, other_samples)
+    unresolved_samples(analysis, (("sample_address_unresolved", value) for value in line_samples.values()))
+    if not any(analysis.totals[role][0] for role in ("source", "module_source", "synthetic")):
         raise ValueError("ELF line table contains no locations attributable with the provided source map")
-    if shared_totals:
-        shared_rows = list(allocate_shared_dispatch(mapper, shared_totals, grouped, split, locations,
-                                                   split_locations, multiple, multiple_by_method))
+    write_shared_dispatch(args, mapper, analysis)
+    write_tables(args, mapper, firrtl, analysis.grouped, analysis.locations)
+    if isinstance(mapper, ProvenanceMap):
+        write_tables(args, mapper, firrtl, analysis.split, analysis.split_locations, suffix="-split")
+        write_paired_tables(args.out)
+    write_analysis_evidence(args, mapper, firrtl, analysis, tasks)
+
+
+def write_partition(path, grouped, locations):
+    header = ("module", "fir_file", "fir_line", "purpose", *METRICS,
+              "site_weight", "generated_file", "generated_line", "scala", "sources", "truncated")
+    statements = metric_map()
+    representatives = {}
+    for (module, instance, file, line, purpose), values in grouped.items():
+        if not line:
+            continue
+        key = (module, file, line, purpose)
+        add_metrics(statements[key], values)
+        location = locations.get((module, instance, file, line, purpose))
+        if location and (key not in representatives or location[0] > representatives[key][0]):
+            representatives[key] = location
+
+    def rows():
+        for key in sorted(statements):
+            location = representatives.get(key)
+            if location:
+                weight, origin = location
+                site = (weight, origin.generated_file, origin.generated_line, origin.scala,
+                        origin.sources, origin.truncated)
+            else:
+                site = (0.0, "", "", "", "", 0)
+            yield (*key, *statements[key], *site)
+
+    write_tsv(path, header, rows())
+
+
+def aggregate_partition(grouped):
+    aggregated = metric_map()
+    for (module, instance, _, _, purpose), values in grouped.items():
+        add_metrics(aggregated[(module, instance, "", 0, purpose)], values)
+    return aggregated
+
+
+def scan_partition(args, mapper, lines, inline, symbols, index, bounds, samples):
+    analysis = scan_instructions(args, mapper, samples, lines, inline, symbols, bounds)
+    unresolved_samples(analysis, (("sample_address_unresolved", value) for value in samples.values()))
+    for suffix, grouped, locations in (("", analysis.grouped, analysis.locations),
+                                       ("-split", analysis.split, analysis.split_locations)):
+        write_partition(args.out / f"partition-{index}{suffix}.tsv", grouped, locations)
+    analysis.grouped = aggregate_partition(analysis.grouped)
+    analysis.split = aggregate_partition(analysis.split)
+    analysis.locations.clear()
+    analysis.split_locations.clear()
+    return analysis
+
+
+_scan_context = None
+
+
+def scan_work_item(work):
+    return scan_partition(*_scan_context, *work)
+
+
+def merge_metrics(destination, source):
+    for key, values in source.items():
+        add_metrics(destination[key], values)
+
+
+def execute_parallel(args, mapper, firrtl, tasks, lines, inline, symbols, segments, symbol_files,
+                     samples, other_samples):
+    global _scan_context
+    bounds = disassembly_bounds(segments, symbols, symbol_files, args.workers)
+    partitions = [{} for _ in bounds]
+    starts = [start for start, end in bounds]
+    for address, values in samples.items():
+        index = bisect_right(starts, address) - 1
+        if index < 0 or address >= bounds[index][1]:
+            other_samples.append(("sample_address_unresolved", values))
+        else:
+            partitions[index][address] = values
+    samples.clear()
+    analysis = Analysis()
+    sys.stderr.write(f"provenance: scanning {len(bounds)} executable ranges\n")
+    _scan_context = args, mapper, lines, inline, symbols
+    try:
+        with get_context("fork").Pool(len(bounds)) as pool:
+            for index, scanned in enumerate(pool.imap(scan_work_item, (
+                    (index, interval, partition)
+                    for index, (interval, partition) in enumerate(zip(bounds, partitions))))):
+                for field_name in ("grouped", "split", "totals", "attributed",
+                                   "multiple_by_method", "shared_totals"):
+                    merge_metrics(getattr(analysis, field_name), getattr(scanned, field_name))
+                add_metrics(analysis.multiple, scanned.multiple)
+                add_metrics(analysis.source_less, scanned.source_less)
+                analysis.sampled_modules.update(scanned.sampled_modules)
+                analysis.sampled_split_modules.update(scanned.sampled_split_modules)
+                analysis.sampled_shared.update(scanned.sampled_shared)
+                analysis.audit.update(scanned.audit)
+                analysis.ip_rows.extend(scanned.ip_rows)
+                sys.stderr.write(f"provenance: range {index + 1}/{len(bounds)} complete\n")
+    finally:
+        _scan_context = None
+    unresolved_samples(analysis, other_samples)
+    if not any(analysis.totals[role][0] for role in ("source", "module_source", "synthetic")):
+        raise ValueError("ELF line table contains no locations attributable with the provided source map")
+
+    # Shared dispatch uses all candidate nodes, including those in other ranges.
+    # Allocate once across the whole image and merge its statements like a range.
+    grouped, split = analysis.grouped, analysis.split
+    analysis.grouped, analysis.split = metric_map(), metric_map()
+    write_shared_dispatch(args, mapper, analysis)
+    for suffix, target, source, locations, sampled in (
+            ("", grouped, analysis.grouped, analysis.locations, analysis.sampled_modules),
+            ("-split", split, analysis.split, analysis.split_locations, analysis.sampled_split_modules)):
+        path = args.out / f"partition-dispatch{suffix}.tsv"
+        write_partition(path, source, locations)
+        merge_metrics(target, aggregate_partition(source))
+        paths = [args.out / f"partition-{index}{suffix}.tsv" for index in range(len(bounds))]
+        paths.append(path)
+        attributed_lines = write_partitioned_statements(args.out, paths, suffix)
+        write_tables(args, mapper, firrtl, target, {}, suffix, attributed_lines)
+        write_tsv(args.out / f"module-sampled-static{suffix}.tsv",
+                  ("module", "sampled_static_instructions"), sorted(sampled.items()))
+        for path in paths:
+            path.unlink()
+    write_paired_tables(args.out)
+    write_analysis_evidence(args, mapper, firrtl, analysis, tasks)
+
+
+def partition_rows(path):
+    with path.open(newline="") as stream:
+        rows = csv.reader(stream, delimiter="\t")
+        next(rows)
+        for module, file, line, purpose, *fields in rows:
+            values = tuple(map(float, fields[:4]))
+            weight = float(fields[4])
+            yield (module, file, int(line), purpose), values, weight, fields[5:]
+
+
+STATEMENT_SITE_COLUMNS = ("generated_file", "generated_line", "scala", "sources", "truncated", "nodes",
+                          "node_executions_per_cycle")
+
+
+def write_partitioned_statements(out, paths, suffix):
+    tables = merge(*(partition_rows(path) for path in paths), key=lambda row: row[0])
+    attributed_lines = Counter()
+    top_candidates = {2: [], 3: []}
+
+    def combine(rows):
+        values = empty_metrics()
+        best = (-1.0, ("", "", "", "", 0))
+        for _, metrics, weight, site in rows:
+            add_metrics(values, metrics)
+            if weight > best[0] or (weight == best[0] and site[0] and not best[1][0]):
+                best = weight, site
+        return values, best
+
+    def purposes():
+        for key, rows in groupby(tables, key=lambda row: row[0]):
+            values, (weight, site) = combine(rows)
+            yield key, values, weight, site
+
+    statement_path = out / f"statements{suffix}.tsv"
+    purpose_path = out / f"statement-purpose{suffix}.tsv"
+    statement_temp = statement_path.with_suffix(".tsv.partial")
+    purpose_temp = purpose_path.with_suffix(".tsv.partial")
+    columns = ("module", "fir_file", "fir_line")
+    header = (*columns, *METRICS, *STATEMENT_SITE_COLUMNS)
+    with statement_temp.open("w", newline="") as statement_stream, purpose_temp.open("w", newline="") as purpose_stream:
+        statements = csv.writer(statement_stream, delimiter="\t", lineterminator="\n")
+        purpose = csv.writer(purpose_stream, delimiter="\t", lineterminator="\n")
+        statements.writerow(header)
+        purpose.writerow((*columns, "purpose", *METRICS, *STATEMENT_SITE_COLUMNS))
+        for key, contributions in groupby(purposes(), key=lambda row: row[0][:3]):
+            def purpose_rows():
+                for row in contributions:
+                    purpose.writerow((*row[0], *row[1], *row[3], "", ""))
+                    yield row
+
+            values, (_, site) = combine(purpose_rows())
+            row = (*key, *values, *site, "", "")
+            statements.writerow(row)
+            attributed_lines[key[0]] += 1
+            for metric, candidates in top_candidates.items():
+                if values[metric] > 0 and not key[0].startswith("<"):
+                    candidates.append((-values[metric], key, row))
+                    if len(candidates) == 1024:
+                        top_candidates[metric] = nsmallest(100, candidates)
+    statement_temp.replace(statement_path)
+    purpose_temp.replace(purpose_path)
+    for metric, name in ((2, "instructions"), (3, "cycles")):
+        rows = [row for _, _, row in nsmallest(100, top_candidates[metric])]
+        for limit in (30, 100):
+            write_tsv(out / f"top{limit}-statements-{name}{suffix}.tsv", header, rows[:limit])
+    return attributed_lines
+
+
+def write_shared_dispatch(args, mapper, analysis):
+    if analysis.shared_totals:
+        shared_rows = allocate_shared_dispatch(
+            mapper, analysis.shared_totals, analysis.grouped, analysis.split, analysis.locations,
+            analysis.split_locations, analysis.multiple, analysis.multiple_by_method,
+            analysis.sampled_shared, analysis.sampled_modules, analysis.sampled_split_modules)
         write_tsv(args.out / "shared-dispatch.tsv",
                   ("function", "purpose", "node", "module", "instance", "fir_file", "fir_line",
                    "static_fraction", "dynamic_fraction", "sources", "truncated", *METRICS), shared_rows)
-    write_tables(args, mapper, firrtl, grouped, locations)
-    if split is not None:
-        write_tables(args, mapper, firrtl, split, split_locations, suffix="-split")
-        write_paired_tables(args.out)
+
+
+def write_analysis_evidence(args, mapper, firrtl, analysis, tasks):
     write_json(args.out / "coverage.json",
-               render_coverage(totals, tasks, attributed, multiple, multiple_by_method, source_less))
+               render_coverage(analysis.totals, tasks, analysis.attributed, analysis.multiple,
+                               analysis.multiple_by_method, analysis.source_less))
+    audit = analysis.audit
     evidence = ("attribution_method", "attribution_file", "attribution_line")
     audit_header = ("sample", "address", "instructions_per_cycle", "assembly", "symbol",
                     "dwarf_file", "dwarf_line", "category", "module", "instance", "fir_file",
@@ -1447,7 +1952,7 @@ def execute_analysis(args, mapper, firrtl=None):
                     *evidence, "contributor_fir_text", "shared_dispatch_function")
     choices = sorted(audit)
     weights = [audit[key][0] for key in choices]
-    for index, seed in enumerate(args.audit_seed or [53]):
+    for index, seed in enumerate((args.audit_seed or [53]) if args.audit_size else ()):
         selected = random.Random(seed).choices(choices, weights, k=args.audit_size) if choices else []
         rows = list(audit_rows(audit, firrtl, mapper, selected))
         write_tsv(args.out / f"audit-{seed}.tsv", audit_header, rows)
@@ -1457,11 +1962,12 @@ def execute_analysis(args, mapper, firrtl=None):
         header = ("address", "bytes", "symbol", "dwarf_file", "dwarf_line", "category",
                   "module", "instance", "fir_file", "fir_line", "purpose", *METRICS[2:], "assembly",
                   *evidence, "sources", "source_count", "shared_dispatch_function")
-        write_tsv(args.out / "sampled-ips.tsv", header, ip_rows)
+        write_tsv(args.out / "sampled-ips.tsv", header, analysis.ip_rows)
 
 
 def allocate_shared_dispatch(mapper, shared_totals, grouped, split, locations, split_locations,
-                             multiple, multiple_by_method):
+                             multiple, multiple_by_method, sampled_shared, sampled_modules,
+                             sampled_split_modules):
     for (function, purpose), metrics in shared_totals.items():
         allocations = mapper.shared_dispatch_allocations(function)
         shared_sources = set()
@@ -1473,10 +1979,15 @@ def allocate_shared_dispatch(mapper, shared_totals, grouped, split, locations, s
             locations.setdefault(key, (0.0, origin))
             sources = contributor_keys(origin.sources) or (key[:4],)
             shared_sources.update(sources)
+            hits = sampled_shared.get((function, purpose), 0) * static_ratio
+            if hits:
+                sampled_modules[key[0]] += hits
             for source in sources:
                 split_key = (*source, purpose)
                 add_metrics(split[split_key], tuple(value / len(sources) for value in values))
                 split_locations.setdefault(split_key, (0.0, origin))
+                if hits:
+                    sampled_split_modules[split_key[0]] += hits / len(sources)
             yield (function, purpose, node, *key[:4], static_ratio, dynamic_ratio,
                    origin.sources, origin.truncated, *values)
         if len(shared_sources) > 1:
@@ -1484,7 +1995,7 @@ def allocate_shared_dispatch(mapper, shared_totals, grouped, split, locations, s
             add_metrics(multiple_by_method["shared_dispatch_scope"], metrics)
 
 
-def write_tables(args, mapper, firrtl, grouped, locations, suffix=""):
+def write_tables(args, mapper, firrtl, grouped, locations, suffix="", partitioned_line_counts=None):
     names = {
         "modules": ("module",),
         "module-purpose": ("module", "purpose"),
@@ -1497,7 +2008,7 @@ def write_tables(args, mapper, firrtl, grouped, locations, suffix=""):
                               for key in columns) for name, columns in names.items()}
     tables = {name: defaultdict(empty_metrics) for name in names}
     statement_locations = {}
-    attributed_lines = Counter()
+    attributed_lines = Counter() if partitioned_line_counts is None else partitioned_line_counts
     module_overhead = defaultdict(empty_metrics)
     for key, values in grouped.items():
         module, instance, file, line, purpose = key
@@ -1562,6 +2073,8 @@ def write_tables(args, mapper, firrtl, grouped, locations, suffix=""):
     statement_extra = ("generated_file", "generated_line", "scala", "sources", "truncated", "nodes",
                        "node_executions_per_cycle")
     for name, metrics in tables.items():
+        if name.startswith("statement") and partitioned_line_counts is not None:
+            continue
         columns = (*names[name], *METRICS)
         if name == "modules":
             columns += module_extra
@@ -1580,13 +2093,24 @@ def write_tables(args, mapper, firrtl, grouped, locations, suffix=""):
 
 def write_paired_tables(out):
     for name, keys in (("modules", ("module",)), ("statements", ("module", "fir_file", "fir_line"))):
-        primary, split = ({tuple(row[key] for key in keys): row for row in tsv_rows(out / f"{name}{suffix}.tsv")}
-                          for suffix in ("", "-split"))
-        selected = primary.keys() | split.keys()
+        selected = None
         if name == "statements":
             selected = {tuple(row[key] for key in keys)
                         for suffix in ("", "-split")
                         for row in tsv_rows(out / f"top30-statements-instructions{suffix}.tsv")}
+        def paired_side(suffix):
+            rows = {}
+            for row in tsv_rows(out / f"{name}{suffix}.tsv"):
+                key = tuple(row[column] for column in keys)
+                if selected is None or key in selected:
+                    rows[key] = row
+                    if selected is not None and len(rows) == len(selected):
+                        break
+            return rows
+
+        primary, split = (paired_side(suffix) for suffix in ("", "-split"))
+        if selected is None:
+            selected = primary.keys() | split.keys()
         values = [(key, tuple(table.get(key, {}).get(metric, "0")
                               for metric in METRICS for table in (primary, split)))
                   for key in selected]
@@ -1630,11 +2154,15 @@ def comparison(before, after, out, compare, limit):
 
 
 def main():
+    csv.field_size_limit(sys.maxsize)
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     analyze = subparsers.add_parser("analyze", help="analyze an event-staged debug ELF")
     analyze.add_argument("--map", type=Path, required=True)
-    analyze.add_argument("--sites", type=Path, help="site table for per-statement scheduled node counts")
+    analyze.add_argument("--sites", type=Path,
+                         help="legacy site TSV or compact site directory for per-statement node counts")
+    analyze.add_argument("--workers", type=int, choices=range(1, 17),
+                         help="analyze a generated model in bounded parallel ranges")
     gsim = subparsers.add_parser("gsim", help="analyze GSIM assignments by FIRRTL instance")
     gsim.add_argument("--source-dir", type=Path, required=True)
     gsim.add_argument("--top")
@@ -1662,8 +2190,10 @@ def main():
         command.add_argument("--limit", type=int, default=40)
     args = parser.parse_args()
     if args.command == "analyze":
-        execute_analysis(args, ProvenanceMap(args.map, args.sites, args.node_counts),
-                         Firrtl(args.fir) if args.fir else None)
+        if args.workers and args.node_counts:
+            parser.error("--workers does not produce per-statement node execution counts")
+        execute_analysis(args, ProvenanceMap(args.map, args.sites, args.node_counts, indexed=bool(args.workers)),
+                         Firrtl(args.fir, declarations=False) if args.fir else None)
     elif args.command == "gsim":
         firrtl = Firrtl(args.fir, args.top)
         execute_analysis(args, GsimMap(args.source_dir, firrtl), firrtl)
