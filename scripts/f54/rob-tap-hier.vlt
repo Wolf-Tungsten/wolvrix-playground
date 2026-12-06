@@ -1,0 +1,5 @@
+`verilator_config
+hier_block -module "Frontend"
+hier_block -module "Region_1"
+hier_block -module "Region_2"
+hier_block -module "L2Cache"
