@@ -25,7 +25,7 @@ HDLBITS = ROOT / "testcase/hdlbits"
 F50_MAKEFILE = ROOT / "scripts/f50/semantics.mk"
 F50_FIXTURES = ROOT / "wolvrix/tests/emit/data/f50"
 MODELS = ("event", "event-staged")
-STEPS = ("local", "shape", "verify", "stats", "skeleton", "emit")
+STEPS = ("local", "shape", "verify-plan", "stats", "skeleton", "emit")
 GENERATION_SWITCHES = {
     "inline-limits": ("skeleton",),
     "activity-word-registers": ("shape", "skeleton"),
@@ -34,6 +34,7 @@ GENERATION_SWITCHES = {
 }
 # Keep the pass labels in the provenance records of model.json stable.
 PROVENANCE_PASS_NAMES = {
+    "grhsim-guide": "grhsim-guide-model",
     "grhsim-stage1-stats": "grhsim-stage1-model",
     "grhsim-stage2-stats": "grhsim-stage2-model",
     "grhsim-stage3-stats": "grhsim-stage3-model",
@@ -59,8 +60,8 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
             common = [f"-top={top}", f"-threads={args.threads}"]
             options = {
                 "shape": [f"-max-function-ops={args.max_function_ops}"],
-                "verify": [f"-checkpoint={output / 'stage3.json'}"] if checkpoint else [],
-                "stats": [f"-model-output={output / 'model.json'}"],
+                "verify-plan": [f"-checkpoint={output / 'stage3.json'}"] if checkpoint else [],
+                "stats": ["-part=emit", f"-model-output={output / 'model.json'}"],
                 "skeleton": [f"-max-function-ops={args.max_function_ops}",
                              f"-max-tu-functions={args.max_tu_functions}",
                              f"-max-eval-rounds={args.max_eval_rounds}"],
@@ -81,11 +82,15 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
             if dispatch is not None:
                 options["skeleton"].append(f"-dispatch={dispatch}")
             for name in (STEPS[:3] if verify_only else STEPS):
-                stage = "partition" if name in ("local", "shape", "skeleton") else "emit"
-                pass_name = f"grhsim-{stage}-{name}"
+                if name == "stats":
+                    pass_name = simplify.STATS_PASS
+                elif name == "emit":
+                    pass_name = "grhsim-emit"
+                else:
+                    pass_name = f"grhsim-partition-{name}"
                 simplify.run_pass(session, passes, pass_name, simplify.DESIGN,
                                 args.threads, [*common, *options.get(name, [])])
-                if name == "verify" and os.environ.get("F54_PROVENANCE") == "1":
+                if name == "verify-plan" and os.environ.get("F54_PROVENANCE") == "1":
                     coverage = passes[-1]["firrtl_provenance"]
                     if coverage["missing"]:
                         raise ValueError(f"FIRRTL provenance missing for {coverage['missing']} operations")

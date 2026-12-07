@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+from check_grhsim_rules import PASS_NAME
+
 
 Report = Callable[[str, str, str, str], None]
 RULE_ID = r"[SPE]-[0-9]+"
-PASS_NAME = r"(?<![\w-])grhsim-(?:simplify|guide|partition|emit)-[\w-]+"
+PASS_TOKEN = rf"(?<![\w-]){PASS_NAME}(?![\w-])"
 FILE_NAME = r"(?:lib|include|scripts)/[\w./-]+\.(?:cpp|hpp|h|py|mk)"
 IDENTIFIER = r"[A-Za-z_]\w*"
 SYMBOL = rf"(?:{IDENTIFIER}::)*(?:~?{IDENTIFIER}|operator(?:<|\(\)))"
@@ -80,13 +82,13 @@ def load_rule_table(
         report("编号", doc.name, rule, "正文有条目，总表缺少编号")
 
     pass_section = section(markdown, "Pass 清单")
-    listed_passes = set(re.findall(PASS_NAME, pass_section))
+    listed_passes = set(re.findall(PASS_TOKEN, pass_section))
     if not list(rows(pass_section))[2:]:
         report("pass", doc.name, "Pass 清单", "缺少清单行")
     for name in sorted(listed_passes - registered):
         report("pass", doc.name, "Pass 清单", f"未注册 {name}")
     for rule, cells in index.items():
-        for name in sorted(set(re.findall(PASS_NAME, cells[1])) - registered):
+        for name in sorted(set(re.findall(PASS_TOKEN, cells[1])) - registered):
             report("pass", doc.name, rule, f"总表引用未注册的 {name}")
     if not index:
         report("编号", doc.name, "总表", "缺少规则行")

@@ -102,10 +102,10 @@ def parser_options(source, factory, steps):
 def read_pass_options(root, report):
     parsed = defaultdict(set)
     for directory, filename, factory, standalone in (
-        ("simplify", "passes.cpp", "makeSimplifyPass", None),
-        ("guide", "passes.cpp", "makeGuideModelPass", "grhsim-guide-model"),
-        ("partition", "passes.cpp", "makePartitionPass", None),
-        ("emit", "passes.cpp", "makeEmitPass", None),
+        ("simplify", "passes.cpp", "makePassForStep", None),
+        ("guide", "passes.cpp", "makeGuideModelPass", "grhsim-guide"),
+        ("partition", "passes.cpp", "makePassForStep", None),
+        ("emit", "passes.cpp", "makePassForStep", None),
     ):
         relative = f"{TRANSFORM}/grhsim-{directory}/{filename}"
         try:
@@ -117,10 +117,13 @@ def read_pass_options(root, report):
             }
             if standalone:
                 steps = {"Standalone": standalone}
+            stats_step = re.search(rf"{directory}::makePassForStep\(statsPassName, {directory}::Step::(\w+)", source)
+            if stats_step:
+                steps[stats_step[1]] = "grhsim-stats"
             if not steps:
                 raise ValueError("找不到 pass 到 Step 的映射")
             options = parser_options(source, factory, steps)
-            if standalone == "grhsim-guide-model":
+            if standalone == "grhsim-guide":
                 # This parser matches a named prefix rather than the option key.
                 for prefix_name, option in re.findall(
                     rf'\b(\w+)\s*=\s*"({OPTION})="', source
@@ -133,6 +136,16 @@ def read_pass_options(root, report):
                 parsed[name].update(passes)
         except (OSError, ValueError) as error:
             report("开关", relative, str(error))
+
+    relative = f"{TRANSFORM}/pass_factory.cpp"
+    try:
+        factory = without_cpp_comments((root / relative).read_text(encoding="utf-8"))
+        selector = re.search(rf'\bselector\s*=\s*"({OPTION})="', factory)
+        if not selector:
+            raise ValueError("找不到 grhsim-stats 的分段参数")
+        parsed[selector[1]].add("grhsim-stats")
+    except (OSError, ValueError) as error:
+        report("开关", relative, str(error))
     return parsed
 
 

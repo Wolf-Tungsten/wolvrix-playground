@@ -19,13 +19,29 @@ SIMULATION_MODEL = "event-staged"
 DESIGN = "design.main"
 PREFIX = "grhsim-simplify-"
 DECODE_PASS = "grhsim-partition-decode"
+STATS_PASS = "grhsim-stats"
+STATS_LABELS = {
+    "-part=simplify": ("grhsim-simplify-stats", "grhsim-stage1-stats"),
+    "-part=partition": ("grhsim-partition-stats", "grhsim-stage2-stats"),
+    "-part=emit": ("grhsim-emit-stats", "grhsim-stage3-stats"),
+}
 # Preserve the pass labels stored in timing and provenance JSON.
 REPORT_PASS_PREFIXES = {
     "grhsim-simplify-": "grhsim-stage1-",
     "grhsim-partition-": "grhsim-stage2-",
-    "grhsim-emit-": "grhsim-stage3-",
 }
-OPTIMIZATION_PASSES = ("eliminate", "share", "cheapen", "state")
+REPORT_PASS_NAMES = {
+    DECODE_PASS: "grhsim-stage1-decode",
+    "grhsim-simplify-two-state": "grhsim-stage1-project-two-state",
+    "grhsim-simplify-fold": "grhsim-stage1-eliminate",
+    "grhsim-partition-merge": "grhsim-stage2-partition",
+    "grhsim-partition-local": "grhsim-stage3-local",
+    "grhsim-partition-shape": "grhsim-stage3-shape",
+    "grhsim-partition-verify-plan": "grhsim-stage3-verify",
+    "grhsim-partition-skeleton": "grhsim-stage3-skeleton",
+    "grhsim-emit": "grhsim-stage3-emit",
+}
+OPTIMIZATION_PASSES = ("fold", "share", "cheapen", "state")
 # Give rewrites from the first sweep one more chance to expose savings across passes.
 MAX_OPTIMIZATION_ROUNDS = 2
 CHECKPOINT = "stage1.json"
@@ -89,19 +105,17 @@ def run_pass(session, steps, name, design, threads, args, **details):
                     print(diagnostic["text"], flush=True)
         require_success(session, name)
 
-    report_name = name
-    if name == DECODE_PASS:
-        report_name = "grhsim-stage1-decode"
-    elif name == "grhsim-partition-local":
-        report_name = "grhsim-stage3-local"
-    elif name in ("grhsim-partition-shape", "grhsim-partition-skeleton"):
-        report_name = name.replace("grhsim-partition-", "grhsim-stage3-", 1)
+    log_name = report_name = name
+    if name == STATS_PASS:
+        log_name, report_name = next((STATS_LABELS[arg] for arg in args if arg in STATS_LABELS), (name, name))
+    elif name in REPORT_PASS_NAMES:
+        report_name = REPORT_PASS_NAMES[name]
     else:
         for current, recorded in REPORT_PASS_PREFIXES.items():
             if name.startswith(current):
                 report_name = recorded + name[len(current):]
                 break
-    measure(steps, name, threads, action, report_name=report_name, **details)
+    measure(steps, log_name, threads, action, report_name=report_name, **details)
     if os.environ.get("F54_PROVENANCE") == "1":
         top = next((arg.removeprefix("-top=") for arg in args if arg.startswith("-top=")), None)
         steps[-1]["firrtl_provenance"] = session.graph_metadata(design=design, top=top)["firrtl_provenance"]
@@ -138,7 +152,7 @@ def optimization_loop(session, stage_pass, stats_path):
         accepted = False
         edits = []
         for name in OPTIMIZATION_PASSES:
-            stage_pass(name, args=["-require-dead-operation"] if name == "eliminate" else [],
+            stage_pass(name, args=["-require-dead-operation"] if name == "fold" else [],
                        iteration=iteration)
             changed = session.history()[-1]["changed"]
             edit = {"pass": name, "accepted": changed}
@@ -212,13 +226,17 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
             stage_args = [f"-top={top}", f"-threads={threads}"]
 
             def stage_pass(name, args=(), **details):
-                run_pass(session, passes, PREFIX + name, DESIGN, threads, [*stage_args, *args], **details)
+                pass_name = PREFIX + name
+                if name == "stats":
+                    pass_name = STATS_PASS
+                    args = ["-part=simplify", *args]
+                run_pass(session, passes, pass_name, DESIGN, threads, [*stage_args, *args], **details)
 
             checkpoint_path = work / CHECKPOINT
             stats = work / MODEL
             try:
                 if project_two_state:
-                    stage_pass("project-two-state")
+                    stage_pass("two-state")
                 stage_pass("import")
                 stage_pass("normalize")
                 normalized_stats, iterations, stop_reason = optimization_loop(session, stage_pass, stats)
@@ -373,8 +391,8 @@ def check_checkpoint_replay(source, top, output, threads):
             measure(summary["passes"], "read-grh", 1, lambda: read_input(session, checkpoint, top))
             run_pass(session, summary["passes"], PREFIX + "verify", DESIGN, threads,
                      [*pass_args, f"-checkpoint={replay_checkpoint}"])
-            run_pass(session, summary["passes"], PREFIX + "stats", DESIGN, threads,
-                     [*pass_args, f"-model-output={replay_stats}"])
+            run_pass(session, summary["passes"], STATS_PASS, DESIGN, threads,
+                     [*pass_args, "-part=simplify", f"-model-output={replay_stats}"])
         summary["same_checkpoint"] = checkpoint.read_bytes() == replay_checkpoint.read_bytes()
         summary["same_model"] = result["model"] == json.loads(replay_stats.read_text(encoding="utf-8"))
         summary["success"] = summary["same_checkpoint"] and summary["same_model"]

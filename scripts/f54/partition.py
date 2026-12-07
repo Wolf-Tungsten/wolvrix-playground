@@ -19,7 +19,7 @@ CHECKPOINT = "stage2.json"
 MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
-STEPS = ("cones", "coarsen", "partition", "duplicate", "order", "verify", "stats")
+STEPS = ("cones", "coarsen", "merge", "duplicate", "order", "verify", "stats")
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 PARTITION_MODES = ("legacy", "equal", "adjacent", "graph")
 
@@ -65,16 +65,17 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
-            simplify.run_pass(session, guide_passes, "grhsim-guide-model", simplify.DESIGN, 1, [f"-top={top}"])
+            simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, [f"-top={top}"])
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
                 for name in STEPS:
+                    pass_name = "grhsim-partition-" + name
                     args = [f"-top={top}", f"-threads={threads}"]
                     if in_memory:
                         args.append("-in-memory")
                     if name == "cones" and activity_driven_outputs:
                         args.append("-activity-driven-outputs=1")
-                    elif name == "partition":
+                    elif name == "merge":
                         args.extend(partition_arguments(
                             capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
                             partition_mode=partition_mode, partition_profile=partition_profile,
@@ -87,10 +88,11 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
                     elif name == "verify" and checkpoint:
                         args.append(f"-checkpoint={work / CHECKPOINT}")
                     elif name == "stats":
-                        args.append(f"-model-output={work / MODEL}")
+                        pass_name = simplify.STATS_PASS
+                        args.extend(["-part=partition", f"-model-output={work / MODEL}"])
                         if cross_node_values:
                             args.append("-cross-node-values")
-                    simplify.run_pass(session, passes, "grhsim-partition-" + name, simplify.DESIGN, threads, args)
+                    simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
             finally:
                 timing["stage2"] = simplify.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
             timing["model"] = json.loads((work / MODEL).read_text(encoding="utf-8"))

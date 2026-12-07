@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "wolvrix/docs/grhsim-rules"
 TRANSFORM = ROOT / "wolvrix/lib/transform"
 PARTITION = TRANSFORM / "grhsim-partition"
-PASS_NAME = r"grhsim-(?:simplify|guide|partition|emit)-[a-z0-9-]+"
+PASS_NAME = r"grhsim-(?:(?:simplify|guide|partition|emit)-[a-z0-9-]+|guide|emit|stats)"
 IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
 
 # These preparation and follow-up steps run directly from StagePass.
@@ -144,14 +144,19 @@ def check_schedule(readme, registered, report):
             continue
         step_cell, pass_cell, action_cell = row[:3]
         location = f"README.md / 分图日程 v0 / {step_cell}"
-        passes = code_spans(pass_cell)
-        if len(passes) != 1 or passes[0] not in registered or not passes[0].startswith("grhsim-partition-"):
-            report("日程", location, f"无效的分图 pass {pass_cell}")
         names = code_spans(step_cell)
         if len(names) != 1:
             report("日程", location, "步名须用行内代码登记")
             continue
         step = names[0]
+        passes = code_spans(pass_cell)
+        if len(passes) != 1 or passes[0] not in registered:
+            report("日程", location, f"无效的分图 pass {pass_cell}")
+        elif step == "collectStats":
+            if passes[0] != "grhsim-stats":
+                report("日程", location, f"无效的统计 pass {pass_cell}")
+        elif not passes[0].startswith("grhsim-partition-"):
+            report("日程", location, f"无效的分图 pass {pass_cell}")
         if step in documented:
             report("日程", location, "步名重复")
         documented.add(step)
