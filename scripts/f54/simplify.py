@@ -18,7 +18,6 @@ import wolvrix
 SIMULATION_MODEL = "event-staged"
 DESIGN = "design.main"
 PREFIX = "grhsim-simplify-"
-STATIC_ACTIVITY_PASS = "grhsim-guide-static-activity"
 DECODE_PASS = "grhsim-partition-decode"
 # Preserve the pass labels stored in timing and provenance JSON.
 REPORT_PASS_PREFIXES = {
@@ -91,9 +90,7 @@ def run_pass(session, steps, name, design, threads, args, **details):
         require_success(session, name)
 
     report_name = name
-    if name == STATIC_ACTIVITY_PASS:
-        report_name = "grhsim-stage1-activity"
-    elif name == DECODE_PASS:
+    if name == DECODE_PASS:
         report_name = "grhsim-stage1-decode"
     elif name == "grhsim-partition-local":
         report_name = "grhsim-stage3-local"
@@ -224,7 +221,6 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
                     stage_pass("project-two-state")
                 stage_pass("import")
                 stage_pass("normalize")
-                run_pass(session, passes, STATIC_ACTIVITY_PASS, DESIGN, threads, stage_args)
                 normalized_stats, iterations, stop_reason = optimization_loop(session, stage_pass, stats)
                 timing["normalized_model"] = normalized_stats
                 timing["optimization_iterations"] = iterations

@@ -224,7 +224,8 @@ def main():
         command.add_argument("--top")
         if name == "run":
             command.add_argument("--input", type=Path, required=True)
-            command.add_argument("--duplicate-epsilon", type=float)
+            command.add_argument("--duplicate-epsilon", type=float,
+                                 help="copy budget as a fraction of the pre-duplication graph operation count")
             command.add_argument("--duplicate-decisions", action="store_true")
             command.add_argument("--activity-driven-outputs", type=int, choices=(0, 1))
         elif name == "suite":

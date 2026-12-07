@@ -103,7 +103,6 @@ def read_pass_options(root, report):
     parsed = defaultdict(set)
     for directory, filename, factory, standalone in (
         ("simplify", "passes.cpp", "makeSimplifyPass", None),
-        ("guide", "static-activity.cpp", "makeGuideStaticActivityPass", "grhsim-guide-static-activity"),
         ("guide", "passes.cpp", "makeGuideModelPass", "grhsim-guide-model"),
         ("partition", "passes.cpp", "makePartitionPass", None),
         ("emit", "passes.cpp", "makeEmitPass", None),

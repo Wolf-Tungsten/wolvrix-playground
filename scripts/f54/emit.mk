@@ -26,6 +26,7 @@ F54_SEGMENT_LARGE_SUPERNODES ?=
 F54_TRACE_CASES ?= event pending
 F54_TRACE_CAPACITIES ?= 1 35
 F54_FROZEN_EVENT_BASELINE ?=
+GRHSIM_RULES_CHECK ?= 1
 F54_STAGE3_SKIP_BUILD ?= 0
 F54_STAGE3_BUILD_DEP = $(if $(filter 1,$(F54_STAGE3_SKIP_BUILD)),,build_f54_stage3)
 F54_ENTRY_DISPATCH = $(if $(strip $(F54_DISPATCH)),--event-staged-dispatch "$(F54_DISPATCH)")
@@ -220,7 +221,7 @@ run_f54_stage3_traces: _f54_stage3_work $(F54_STAGE3_BUILD_DEP) $(if $(F54_FROZE
 check_grhsim_rules:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -S "$(REPO_ROOT)/scripts/check_grhsim_rules.py"
 
-test_f54_all: check_grhsim_rules
+test_f54_all: $(if $(filter 0,$(GRHSIM_RULES_CHECK)),,check_grhsim_rules)
 	+@status=0; \
 	$(MAKE) --no-print-directory test_f54 F54_WORK="$(F54_R03_WORK)/stage1-regression" || status=1; \
 	$(MAKE) --no-print-directory test_f54_stage2 F54_R02_WORK="$(F54_R03_WORK)/stage2-regression" || status=1; \
