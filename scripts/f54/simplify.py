@@ -19,6 +19,7 @@ SIMULATION_MODEL = "event-staged"
 DESIGN = "design.main"
 PREFIX = "grhsim-simplify-"
 STATIC_ACTIVITY_PASS = "grhsim-guide-static-activity"
+DECODE_PASS = "grhsim-partition-decode"
 # Preserve the pass labels stored in timing and provenance JSON.
 REPORT_PASS_PREFIXES = {
     "grhsim-simplify-": "grhsim-stage1-",
@@ -92,6 +93,8 @@ def run_pass(session, steps, name, design, threads, args, **details):
     report_name = name
     if name == STATIC_ACTIVITY_PASS:
         report_name = "grhsim-stage1-activity"
+    elif name == DECODE_PASS:
+        report_name = "grhsim-stage1-decode"
     elif name == "grhsim-partition-local":
         report_name = "grhsim-stage3-local"
     elif name in ("grhsim-partition-shape", "grhsim-partition-skeleton"):
@@ -226,7 +229,8 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
                 timing["normalized_model"] = normalized_stats
                 timing["optimization_iterations"] = iterations
                 timing["optimization_stop_reason"] = stop_reason
-                stage_pass("decode")
+                # Keep decoder annotations in the verified stage-one checkpoint.
+                run_pass(session, passes, DECODE_PASS, DESIGN, threads, stage_args)
                 stage_pass("verify", args=[f"-checkpoint={checkpoint_path}"] if checkpoint else [])
                 stage_pass("stats", args=[f"-model-output={stats}"], role="final")
             finally:
