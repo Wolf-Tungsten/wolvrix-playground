@@ -12,10 +12,10 @@ import struct
 import subprocess
 import time
 
-from f54 import stage1, stage3
+from f54 import simplify, emit
 
 
-ROOT = stage3.ROOT
+ROOT = emit.ROOT
 FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
             "array-reads", "decoder-families", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
@@ -135,9 +135,9 @@ def run_reference(args):
                 case_args.segment_large_supernodes = 1
                 case_args.max_function_ops = 4
                 case_args.activity_driven_outputs = 1
-            stage3.generate_staged(source, "top", output, model, case_args, from_stage2=replay)
+            emit.generate_staged(source, "top", output, model, case_args, from_partition=replay)
             row["generate_wall_s"] = time.perf_counter() - started
-            row["generated"] = stage3.emitted_sources(model)
+            row["generated"] = emit.emitted_sources(model)
             if name == "decoder-families":
                 rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
                 if rewrites["decode_families"] != 2 or rewrites["decode_comparisons"] != 16:
@@ -163,12 +163,12 @@ def run_reference(args):
                 other = copy(case_args)
                 other.threads = 1 if args.threads > 1 else 4
                 comparison = output / "thread-comparison"
-                stage3.generate_staged(source, "top", comparison, comparison / "model", other,
-                                       from_stage2=replay)
+                emit.generate_staged(source, "top", comparison, comparison / "model", other,
+                                       from_partition=replay)
                 if emit_hashes(model) != emit_hashes(comparison / "model"):
                     raise ValueError(f"Thread count changed generated code in {output}")
                 row["deterministic_threads"] = [args.threads, other.threads]
-            stage3.compile_model(row, model, output, args)
+            emit.compile_model(row, model, output, args)
             checkpoint = source if replay else output / "stage2/stage2.json"
             counters = case_args.dynamic_counts or case_args.elide_perf_counters == 0
             if case_args.elide_perf_counters is None and not case_args.dynamic_counts:
@@ -179,7 +179,7 @@ def run_reference(args):
                 baseline = output / "baseline"
                 baseline_args = copy(case_args)
                 baseline_args.activity_driven_outputs = 0
-                stage3.generate_staged(source, "top", baseline, baseline / "model", baseline_args)
+                emit.generate_staged(source, "top", baseline, baseline / "model", baseline_args)
                 write_reference(baseline_args, baseline / "stage2/stage2.json", baseline, "activity-outputs-baseline", False)
                 expected = (output / "expected.txt").read_bytes()
                 observed = b"".join(line for line in expected.splitlines(keepends=True) if not line.startswith(b"@compute "))
@@ -195,10 +195,10 @@ def run_reference(args):
                 for file in ("inputs.txt", "expected.txt"):
                     if (baseline / file).read_bytes() != (output / file).read_bytes():
                         raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
-            variables = [f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={stage3.model_archive(model)}",
+            variables = [f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={emit.model_archive(model)}",
                          f"F54_DRIVER={output / 'driver'}", f"F54_STAGE3_CXX={args.cxx}",
                          f"F54_STAGE3_CXXFLAGS={args.cxxflags}"]
-            stage3.require_command(row, "link", ["make", "--no-print-directory", "_f54_reference_driver", *variables],
+            emit.require_command(row, "link", ["make", "--no-print-directory", "_f54_reference_driver", *variables],
                                    output, threads=1)
             actual = output / "actual.txt"
             env = os.environ.copy()
@@ -228,7 +228,7 @@ def run_reference(args):
         rows.append(row)
         print(f"{'PASS' if row['success'] else 'FAIL'} {group}/{name} {row.get('error', '')}", flush=True)
     result = {"cases": rows, "passed": sum(row["success"] for row in rows), "total": len(rows)}
-    stage1.write_json(args.work / "summary.json", result)
+    simplify.write_json(args.work / "summary.json", result)
     return 0 if result["passed"] == result["total"] else 1
 
 
@@ -241,7 +241,7 @@ def run_determinism(args):
     inputs = ((ROOT / "testcase/hdlbits/dut/dut_118.v", "top_module"),
               (ROOT / "testcase/hdlbits/dut/dut_026.v", "top_module"),
               (ROOT / "testcase/hdlbits/dut/dut_126.v", "top_module"),
-              (ROOT / "wolvrix/tests/transform/data/grhsim-stage1-feedback.sv", "top_module"),
+              (ROOT / "wolvrix/tests/transform/data/grhsim-simplify-feedback.sv", "top_module"),
               (FIRRTL / "memory/multi-clock.fir", "top"))
     rows = []
     multiple = max(2, args.threads)
@@ -249,11 +249,11 @@ def run_determinism(args):
         for threads in (1, multiple):
             output = args.work / source.stem / str(threads)
             args.threads = threads
-            stage3.generate_staged(source, top, output, output / "model", args)
+            emit.generate_staged(source, top, output, output / "model", args)
         hashes = [emit_hashes(args.work / source.stem / str(threads) / "model") for threads in (1, multiple)]
         rows.append({"case": source.stem, "threads": [1, multiple], "pass": hashes[0] == hashes[1], "hashes": hashes})
         print(f"{source.stem}: {'equal' if hashes[0] == hashes[1] else 'different'} with 1 and {multiple} threads")
-    stage1.write_json(args.work / "summary.json", {"cases": rows})
+    simplify.write_json(args.work / "summary.json", {"cases": rows})
     return 0 if all(row["pass"] for row in rows) else 1
 
 
@@ -267,11 +267,11 @@ def main():
     parser.add_argument("--activity-outputs-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
-    stage3.add_partition_options(parser)
+    emit.add_partition_options(parser)
     parser.add_argument("--compile-jobs", type=int, default=1)
     parser.add_argument("--cxx", default="clang++")
     parser.add_argument("--cxxflags", default="-std=c++20 -O2 -Wno-psabi")
-    for switch in stage3.GENERATION_SWITCHES:
+    for switch in emit.GENERATION_SWITCHES:
         parser.add_argument(f"--{switch}", type=int, choices=(0, 1))
     parser.set_defaults(max_function_ops=64, max_tu_functions=32, max_eval_rounds=256)
     args = parser.parse_args()

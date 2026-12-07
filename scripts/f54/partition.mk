@@ -12,10 +12,10 @@ F54_PARTITION_SWITCHES = \
 	$(if $(strip $(F54_BOUNDARY_COST)),--$(1)boundary-cost "$(F54_BOUNDARY_COST)") \
 	$(if $(strip $(F54_PARTITION_MODE)),--$(1)partition-mode "$(F54_PARTITION_MODE)") \
 	$(if $(strip $(F54_PARTITION_PROFILE)),--$(1)partition-profile "$(F54_PARTITION_PROFILE)")
-F54_STAGE2_TEST_TARGETS := grhsim-stage2-pass-tests grhsim-stage2-order-test grhsim-stage2-verify-test grhsim-stage2-interpreter-test
-F54_STAGE2_ORACLE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-stage2-interpreter-test
+F54_STAGE2_TEST_TARGETS := grhsim-partition-pass-tests grhsim-partition-order-test grhsim-partition-verify-test grhsim-partition-interpreter-test
+F54_STAGE2_ORACLE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-partition-interpreter-test
 F54_RUN_STAGE2 = TMPDIR="$(abspath $(F54_R02_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
-	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/stage2.py" \
+	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/partition.py" \
 	--threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)" $(call F54_PARTITION_SWITCHES)
 
 .PHONY: build_f54_stage2 run_f54_stage2 test_f54_stage2 test_f54_stage2_passes test_f54_stage2_determinism
@@ -38,7 +38,7 @@ test_f54_stage2: test_f54_stage2_passes test_f54_stage2_determinism test_f54_sta
 
 test_f54_stage2_passes: build_f54_stage2
 	@set -o pipefail; TMPDIR="$(abspath $(F54_R02_WORK))/tmp" CCACHE_DIR="$(abspath $(F54_R02_WORK))/ccache" \
-		ctest --test-dir "$(WOLVRIX_BUILD_DIR)" --output-on-failure --no-tests=error -R '^grhsim-stage2-' \
+		ctest --test-dir "$(WOLVRIX_BUILD_DIR)" --output-on-failure --no-tests=error -R '^grhsim-partition-' \
 		2>&1 | tee "$(F54_R02_WORK)/test-f54-stage2-passes.log"
 
 test_f54_stage2_determinism: build_f54_stage2

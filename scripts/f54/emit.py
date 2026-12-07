@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from f54 import stage1, stage2
+from f54 import simplify, partition
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +36,7 @@ TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "c
                   "compile_wall_s", "compile_cpu_s", "test_driver_link_wall_s")
 
 
-def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
+def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                session=None, checkpoint=True, provenance_passes=()):
     passes = []
     wall, cpu = time.perf_counter(), time.process_time()
@@ -44,11 +44,11 @@ def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
               "passes": passes, "success": False}
     try:
         replay = session is None
-        with (stage1.wolvrix.Session() if replay else nullcontext(session)) as session:
+        with (simplify.wolvrix.Session() if replay else nullcontext(session)) as session:
             if replay:
-                stage1.measure(passes, "read-stage2", 1, lambda: stage1.read_input(session, source, top))
+                simplify.measure(passes, "read-stage2", 1, lambda: simplify.read_input(session, source, top))
             if replay or not top:
-                top = session.graph_metadata(design=stage1.DESIGN, top=top)["symbol"]
+                top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
             common = [f"-top={top}", f"-threads={args.threads}"]
             options = {
@@ -75,7 +75,7 @@ def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
             if dispatch is not None:
                 options["skeleton"].append(f"-dispatch={dispatch}")
             for name in (STEPS[:3] if verify_only else STEPS):
-                stage1.run_pass(session, passes, f"grhsim-stage3-{name}", stage1.DESIGN,
+                simplify.run_pass(session, passes, f"grhsim-emit-{name}", simplify.DESIGN,
                                 args.threads, [*common, *options.get(name, [])])
                 if name == "verify" and os.environ.get("F54_PROVENANCE") == "1":
                     coverage = passes[-1]["firrtl_provenance"]
@@ -88,18 +88,18 @@ def run_stage3(source, top, output, model_dir, args, *, verify_only=False,
                     {"pass": step["pass"], **step["firrtl_provenance"]}
                     for step in (*provenance_passes, *passes) if "firrtl_provenance" in step
                 ]
-                stage1.write_json(path, model)
+                simplify.write_json(path, model)
         timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)
         raise
     finally:
-        timing["pipeline"] = stage1.elapsed_metrics(passes, wall, cpu, args.threads)
-        stage1.write_json(output / "stage3-timing.json", timing)
+        timing["pipeline"] = simplify.elapsed_metrics(passes, wall, cpu, args.threads)
+        simplify.write_json(output / "stage3-timing.json", timing)
 
 
 def generate_staged(source, top, output, model_dir, args, *, frontend=None, ingest_threads=None, flat_output=None,
-                    overwrite=True, from_stage2=False, hdlbits_alias=False, checkpoints=True):
+                    overwrite=True, from_partition=False, hdlbits_alias=False, checkpoints=True):
     if model_dir == output or model_dir in output.parents:
         raise ValueError(f"Model output overlaps the checkpoint directory: {model_dir}")
     output.mkdir(parents=True, exist_ok=True)
@@ -108,16 +108,16 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
         raise ValueError(f"Model output must be a directory: {model_dir}")
     if model_dir.exists() and any(model_dir.iterdir()) and not overwrite:
         raise ValueError(f"Model output directory is not empty: {model_dir}")
-    with (nullcontext() if from_stage2 else stage1.wolvrix.Session()) as session, \
+    with (nullcontext() if from_partition else simplify.wolvrix.Session()) as session, \
             tempfile.TemporaryDirectory(dir=model_dir.parent, prefix=f".{model_dir.name}-") as work:
         provenance_passes = []
         if session is not None:
             first, second = output / "stage1", output / "stage2"
-            result = stage1.run_stage1(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
+            result = simplify.run_simplify(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
                                        project_two_state=True, flat_output=flat_output,
                                        session=session, checkpoint=checkpoints)
             top = result["top"]
-            second_result = stage2.run_stage2(source, top, second, args.threads, args.capacity,
+            second_result = partition.run_partition(source, top, second, args.threads, args.capacity,
                               session=session, checkpoint=checkpoints,
                               fixed_cost=getattr(args, "fixed_cost", 0),
                               boundary_cost=getattr(args, "boundary_cost", None),
@@ -132,7 +132,7 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                 provenance_passes = [*result["prefix"], *result["passes"], *second_result["passes"]]
         candidate = Path(work) / "generated"
         candidate.mkdir()
-        run_stage3(source, top, output, candidate, args, session=session, checkpoint=checkpoints,
+        run_emit(source, top, output, candidate, args, session=session, checkpoint=checkpoints,
                    provenance_passes=provenance_passes)
         if hdlbits_alias:
             write_hdlbits_alias(candidate)
@@ -170,7 +170,7 @@ def generate_from_existing_entry(source, top, output, model_dir, args, *, fronte
         if roundtrip_output is not None:
             replay = output / "roundtrip"
             replay.mkdir(exist_ok=True)
-            run_stage3(checkpoint, None, replay, model_dir, args, verify_only=True)
+            run_emit(checkpoint, None, replay, model_dir, args, verify_only=True)
             if not filecmp.cmp(checkpoint, replay / checkpoint.name, shallow=False):
                 raise ValueError("Stage-three checkpoint round trip changed stable GRH JSON bytes")
             copy_checkpoint(replay / checkpoint.name, roundtrip_output)
@@ -179,7 +179,7 @@ def generate_from_existing_entry(source, top, output, model_dir, args, *, fronte
         row["error"] = str(error)
         raise
     finally:
-        stage1.write_json(output / "timing.json", row)
+        simplify.write_json(output / "timing.json", row)
 
 
 def copy_checkpoint(source, destination):
@@ -248,7 +248,7 @@ def subprocess_metrics(command, log_path, *, threads, cwd=ROOT):
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     wall = time.perf_counter() - start
     cpu = usage.ru_utime + usage.ru_stime - usage_before.ru_utime - usage_before.ru_stime
-    return {**stage1.cpu_metrics(wall, cpu, threads), "peak_rss_kib": usage.ru_maxrss,
+    return {**simplify.cpu_metrics(wall, cpu, threads), "peak_rss_kib": usage.ru_maxrss,
             "peak_rss_scope": "child-process-high-water", "exit_status": status, "log": str(log_path)}
 
 
@@ -273,34 +273,34 @@ def run_hdlbits_driver(row, case, model, output, args):
         require_command(row, phase, command, output, threads=1)
 
 
-def staged_timings(output, from_stage2):
-    files = ("stage3-timing.json",) if from_stage2 else (
+def staged_timings(output, from_partition):
+    files = ("stage3-timing.json",) if from_partition else (
         "stage1/timing.json", "stage2/timing.json", "stage3-timing.json")
     return {path: path.stat().st_mtime_ns for file in files if (path := output / file).is_file()}
 
 
 @contextmanager
-def measure_staged_generation(row, output, wall, cpu, *, from_stage2=False):
-    previous = staged_timings(output, from_stage2)
+def measure_staged_generation(row, output, wall, cpu, *, from_partition=False):
+    previous = staged_timings(output, from_partition)
     try:
         yield
     finally:
-        paths = [path for path, stamp in staged_timings(output, from_stage2).items()
+        paths = [path for path, stamp in staged_timings(output, from_partition).items()
                  if previous.get(path) != stamp]
         row["pass_timings"] = [str(path) for path in paths]
         passes = []
         for path in paths:
             timing = read_json(path)
             passes.extend(step for group in ("prefix", "read", "passes") for step in timing.get(group, []))
-        row["generation"] = stage1.elapsed_metrics(passes, wall, cpu, None)
+        row["generation"] = simplify.elapsed_metrics(passes, wall, cpu, None)
 
 
 def begin_generation(row, source, output, model, args):
     started = time.perf_counter()
     cpu = time.process_time()
     if args.model == "event-staged":
-        with measure_staged_generation(row, output, started, cpu, from_stage2=args.from_stage2):
-            generate_staged(source, args.top, output, model, args, from_stage2=args.from_stage2,
+        with measure_staged_generation(row, output, started, cpu, from_partition=args.from_partition):
+            generate_staged(source, args.top, output, model, args, from_partition=args.from_partition,
                             hdlbits_alias=args.kind == "hdlbits", checkpoints=not args.no_checkpoints)
         return
     from f54.profile import profile_actions
@@ -324,7 +324,7 @@ def begin_generation(row, source, output, model, args):
 
                 emit_fixture(source, model, args.capacity, "split-compute-nba")
     finally:
-        row["generation"] = stage1.elapsed_metrics(passes, started, cpu, None)
+        row["generation"] = simplify.elapsed_metrics(passes, started, cpu, None)
 
 
 def run_case(args):
@@ -357,7 +357,7 @@ def run_case(args):
         row["error"] = str(error)
         print(f"{row['case']} {args.model}: {error}", file=sys.stderr, flush=True)
     finally:
-        stage1.write_json(output / "timing.json", row)
+        simplify.write_json(output / "timing.json", row)
     return 0 if row["success"] else 1
 
 
@@ -371,7 +371,7 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
     if args.dynamic_counts:
         command.append("--dynamic-counts")
     if args.model == "event-staged":
-        command.extend(stage2.partition_arguments(
+        command.extend(partition.partition_arguments(
             capacity, fixed_cost=args.fixed_cost, boundary_cost=args.boundary_cost,
             partition_mode=args.partition_mode, partition_profile=args.partition_profile,
             unbounded_same_source=args.unbounded_same_source, unbounded_writes=args.unbounded_writes,
@@ -413,16 +413,16 @@ def summarize(path, args, rows, elapsed):
         measured_passes.append({"passes": steps})
     result = {"schema": "wolvrix.f54.end-to-end-suite.v1", "model": args.model,
               "total": len(rows), "passed": len(passed), "failed": len(rows) - len(passed),
-              "wall_s": elapsed, "pass_totals": stage1.totals_by_pass(measured_passes, "passes"),
-              "generation_total": stage1.total_metrics([row["generation"] for row in rows
+              "wall_s": elapsed, "pass_totals": simplify.totals_by_pass(measured_passes, "passes"),
+              "generation_total": simplify.total_metrics([row["generation"] for row in rows
                                                         if "generation" in row], None),
-              "archive_compile_total": stage1.total_metrics([row["compile"] for row in rows
+              "archive_compile_total": simplify.total_metrics([row["compile"] for row in rows
                                                              if "compile" in row], args.compile_jobs),
-              "driver_compile_total": stage1.total_metrics([row["link"] for row in rows if "link" in row], 1),
+              "driver_compile_total": simplify.total_metrics([row["link"] for row in rows if "link" in row], 1),
               "generated_total": {name: sum(row.get("generated", {}).get(name, 0) for row in rows)
                                   for name in ("cpp_files", "cpp_lines")},
               "cases": rows}
-    stage1.write_json(path, result)
+    simplify.write_json(path, result)
     write_case_timings(path.parent / "case-timings.tsv", rows)
     print(f"{args.model}: {len(passed)}/{len(rows)} passed", flush=True)
     return 0 if len(passed) == len(rows) else 1
@@ -471,7 +471,7 @@ def compare_hdlbits(path):
               "passed": {name: sum(row["status"][name] == "pass" for row in rows) for name in MODELS},
               "differences": [row["case"] for row in rows if len(set(row["status"].values())) > 1],
               "cases": rows}
-    stage1.write_json(path / "comparison.json", result)
+    simplify.write_json(path / "comparison.json", result)
     with (path / "comparison.tsv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream, delimiter="\t")
         writer.writerow(["case", *(f"{model}_{column}" for model in MODELS for column in TIMING_COLUMNS)])
@@ -510,7 +510,7 @@ def compare_traces(output, rows):
         else:
             compared.append({"case": case, "capacity": row["capacity"], "status": "unavailable",
                              "event": str(baseline), "event-staged": str(staged)})
-    stage1.write_json(output / "comparison.json", {"schema": "wolvrix.f54.trace-comparison.v1",
+    simplify.write_json(output / "comparison.json", {"schema": "wolvrix.f54.trace-comparison.v1",
                                                   "passed": sum(row["status"] == "pass" for row in compared),
                                                   "total": len(compared), "cases": compared})
     return 0 if all(row["status"] == "pass" for row in compared) else 1
@@ -569,7 +569,7 @@ def check_entry_frontend(output):
 def add_partition_options(parser):
     parser.add_argument("--fixed-cost", type=int, default=0)
     parser.add_argument("--boundary-cost", type=int)
-    parser.add_argument("--partition-mode", choices=stage2.PARTITION_MODES)
+    parser.add_argument("--partition-mode", choices=partition.PARTITION_MODES)
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
@@ -603,7 +603,7 @@ def main():
     run.add_argument("--case")
     run.add_argument("--kind", choices=("hdlbits", "trace", "fixture"))
     run.add_argument("--generate-only", action="store_true")
-    run.add_argument("--from-stage2", action="store_true", help="load a checked stage-two GRH checkpoint")
+    run.add_argument("--from-stage2", dest="from_partition", action="store_true", help="load a checked stage-two GRH checkpoint")
     run.add_argument("--no-checkpoints", action="store_true", help="skip writing stage boundary checkpoints")
     hdlbits = commands.add_parser("hdlbits")
     hdlbits.add_argument("--duts", nargs="+", required=True)

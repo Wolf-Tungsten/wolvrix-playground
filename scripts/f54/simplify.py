@@ -17,7 +17,13 @@ import wolvrix
 
 SIMULATION_MODEL = "event-staged"
 DESIGN = "design.main"
-PREFIX = "grhsim-stage1-"
+PREFIX = "grhsim-simplify-"
+# Preserve the pass labels stored in timing and provenance JSON.
+REPORT_PASS_PREFIXES = {
+    "grhsim-simplify-": "grhsim-stage1-",
+    "grhsim-partition-": "grhsim-stage2-",
+    "grhsim-emit-": "grhsim-stage3-",
+}
 OPTIMIZATION_PASSES = ("eliminate", "share", "cheapen", "state")
 # Give rewrites from the first sweep one more chance to expose savings across passes.
 MAX_OPTIMIZATION_ROUNDS = 2
@@ -56,7 +62,7 @@ def cpu_metrics(wall, cpu, threads):
             "thread_utilization": average_cpus / threads if threads else None, "threads": threads}
 
 
-def measure(steps, name, threads, action, **details):
+def measure(steps, name, threads, action, *, report_name=None, **details):
     reset = reset_peak_rss()
     wall_start = time.perf_counter()
     cpu_start = time.process_time()
@@ -68,7 +74,7 @@ def measure(steps, name, threads, action, **details):
         cpu = time.process_time() - cpu_start
         wall = time.perf_counter() - wall_start
         rss, scope = peak_rss(reset)
-        steps.append({"pass": name, **details, "success": success, **cpu_metrics(wall, cpu, threads),
+        steps.append({"pass": report_name or name, **details, "success": success, **cpu_metrics(wall, cpu, threads),
                       "peak_rss_kib": rss, "peak_rss_scope": scope})
         print(f"{name} {wall:.6f}s wall {cpu:.6f}s CPU {rss} KiB RSS", flush=True)
 
@@ -76,13 +82,18 @@ def measure(steps, name, threads, action, **details):
 def run_pass(session, steps, name, design, threads, args, **details):
     def action():
         diagnostics = session.run_pass(name, design=design, args=args)
-        if name == "grhsim-stage2-order":
+        if name == "grhsim-partition-order":
             for diagnostic in diagnostics:
                 if diagnostic.get("kind") == "info" and "stage-two " in diagnostic.get("text", ""):
                     print(diagnostic["text"], flush=True)
         require_success(session, name)
 
-    measure(steps, name, threads, action, **details)
+    report_name = name
+    for current, recorded in REPORT_PASS_PREFIXES.items():
+        if name.startswith(current):
+            report_name = recorded + name[len(current):]
+            break
+    measure(steps, name, threads, action, report_name=report_name, **details)
     if os.environ.get("F54_PROVENANCE") == "1":
         top = next((arg.removeprefix("-top=") for arg in args if arg.startswith("-top=")), None)
         steps[-1]["firrtl_provenance"] = session.graph_metadata(design=design, top=top)["firrtl_provenance"]
@@ -156,7 +167,7 @@ def elapsed_metrics(steps, wall_start, cpu_start, threads):
     return {**cpu_metrics(wall, cpu, threads), "peak_rss_kib": rss}
 
 
-def run_stage1(source, top, output, threads, *, frontend=None, ingest_threads=None, project_two_state=False,
+def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=None, project_two_state=False,
                flat_output=None, session=None, checkpoint=True):
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -397,7 +408,7 @@ def main():
     if args.threads < 1:
         parser.error("--threads must be positive")
     if args.command == "run":
-        run_stage1(args.input, args.top, args.output, args.threads)
+        run_simplify(args.input, args.top, args.output, args.threads)
         return 0
     if args.command == "hdlbits":
         return run_suite(sorted(args.dut_dir.glob("dut_*.v")), "top_module", args.output, args.threads, "hdlbits")

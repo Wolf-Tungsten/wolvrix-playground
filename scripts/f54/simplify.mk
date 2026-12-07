@@ -5,11 +5,11 @@ F54_THREADS ?= 4
 F54_OUTPUT ?= $(F54_WORK)/stage1
 F54_HDLBITS_DUTS ?= $(REPO_ROOT)/testcase/hdlbits/dut
 F54_BUILD_JOBS ?= 8
-F54_TEST_TARGETS := grhsim-stage1-import-test grhsim-stage1-normalize-test grhsim-stage1-pass-tests
+F54_TEST_TARGETS := grhsim-simplify-import-test grhsim-simplify-normalize-test grhsim-simplify-pass-tests
 F54_FIRRTL_FIXTURES := $(addprefix $(WOLVRIX_DIR)/tests/ingest/data/firrtl/,comb/basic.fir state/priority.fir memory/multi-clock.fir effects/ordered.fir)
-F54_FEEDBACK_FIXTURE := $(WOLVRIX_DIR)/tests/transform/data/grhsim-stage1-feedback.sv
+F54_FEEDBACK_FIXTURE := $(WOLVRIX_DIR)/tests/transform/data/grhsim-simplify-feedback.sv
 
-F54_STAGE1_DRIVER := $(REPO_ROOT)/scripts/f54/stage1.py
+F54_STAGE1_DRIVER := $(REPO_ROOT)/scripts/f54/simplify.py
 F54_RUN_STAGE1 = TMPDIR="$(abspath $(F54_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S "$(F54_STAGE1_DRIVER)" \
 	--simulation-model event-staged --threads "$(F54_THREADS)"
@@ -27,7 +27,7 @@ test_f54: test_f54_passes test_f54_determinism test_f54_checkpoint test_f54_firr
 
 test_f54_passes: build_f54
 	@set -o pipefail; TMPDIR="$(abspath $(F54_WORK))/tmp" CCACHE_DIR="$(abspath $(F54_WORK))/ccache" \
-		ctest --test-dir "$(WOLVRIX_BUILD_DIR)" --output-on-failure --no-tests=error -R '^grhsim-stage1-' \
+		ctest --test-dir "$(WOLVRIX_BUILD_DIR)" --output-on-failure --no-tests=error -R '^grhsim-simplify-' \
 		2>&1 | tee "$(F54_WORK)/test-f54-passes.log"
 
 run_f54_stage1: build_f54

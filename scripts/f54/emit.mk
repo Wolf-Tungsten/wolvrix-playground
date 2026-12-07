@@ -36,7 +36,7 @@ F54_GENERATION_SWITCHES = \
 	$(if $(strip $(F54_SEGMENT_LARGE_SUPERNODES)),--$(1)segment-large-supernodes "$(F54_SEGMENT_LARGE_SUPERNODES)")
 
 F54_RUN_STAGE3 = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
-	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python:$(REPO_ROOT)/scripts" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/stage3.py" \
+	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python:$(REPO_ROOT)/scripts" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/emit.py" \
 	--threads "$(F54_THREADS)" --capacity "$(F54_CAPACITY)" \
 	--max-function-ops "$(F54_MAX_FUNCTION_OPS)" --max-tu-functions "$(F54_MAX_TU_FUNCTIONS)" \
 	$(if $(strip $(F54_DISPATCH)),--dispatch "$(F54_DISPATCH)") \

@@ -10,9 +10,9 @@ import tempfile
 import time
 
 if __package__:
-    from . import stage1
+    from . import simplify
 else:
-    import stage1
+    import simplify
 
 
 CHECKPOINT = "stage2.json"
@@ -43,7 +43,7 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
     return args
 
 
-def run_stage2(source, top, output, threads, capacity=64, *, session=None, checkpoint=True, in_memory=True,
+def run_partition(source, top, output, threads, capacity=64, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
                duplicate_decisions=False, activity_driven_outputs=None):
@@ -57,13 +57,13 @@ def run_stage2(source, top, output, threads, capacity=64, *, session=None, check
     wall, cpu = time.perf_counter(), time.process_time()
     try:
         replay = session is None
-        with (stage1.wolvrix.Session() if replay else nullcontext(session)) as session, \
+        with (simplify.wolvrix.Session() if replay else nullcontext(session)) as session, \
                 tempfile.TemporaryDirectory(dir=output, prefix="stage2-") as work:
             work = Path(work)
             if replay:
-                stage1.measure(loads, "read-stage1", 1, lambda: stage1.read_input(session, source, top))
+                simplify.measure(loads, "read-stage1", 1, lambda: simplify.read_input(session, source, top))
             if replay or not top:
-                top = session.graph_metadata(design=stage1.DESIGN, top=top)["symbol"]
+                top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
@@ -89,9 +89,9 @@ def run_stage2(source, top, output, threads, capacity=64, *, session=None, check
                         args.append(f"-model-output={work / MODEL}")
                         if cross_node_values:
                             args.append("-cross-node-values")
-                    stage1.run_pass(session, passes, "grhsim-stage2-" + name, stage1.DESIGN, threads, args)
+                    simplify.run_pass(session, passes, "grhsim-partition-" + name, simplify.DESIGN, threads, args)
             finally:
-                timing["stage2"] = stage1.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
+                timing["stage2"] = simplify.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
             timing["model"] = json.loads((work / MODEL).read_text(encoding="utf-8"))
             if checkpoint:
                 (work / CHECKPOINT).replace(output / CHECKPOINT)
@@ -104,8 +104,8 @@ def run_stage2(source, top, output, threads, capacity=64, *, session=None, check
         timing["error"] = str(error)
         raise
     finally:
-        timing["pipeline"] = stage1.elapsed_metrics(loads + passes, wall, cpu, threads)
-        stage1.write_json(output / TIMING, timing)
+        timing["pipeline"] = simplify.elapsed_metrics(loads + passes, wall, cpu, threads)
+        simplify.write_json(output / TIMING, timing)
     print(f"Verified {top} with {timing['model']['node_count']} supernodes", flush=True)
     return timing
 
@@ -116,8 +116,8 @@ def run_case(source, top, output, threads, capacity, oracle, **partition_options
     second.mkdir(parents=True, exist_ok=True)
     row = {"case": source.stem, "source": str(source), "success": False}
     print(f"Running {source.name}", flush=True)
-    row["stage1"] = stage1.run_case(source, top, first, threads)
-    row["stage1_checkpoint"] = str(first / stage1.CHECKPOINT)
+    row["stage1"] = simplify.run_case(source, top, first, threads)
+    row["stage1_checkpoint"] = str(first / simplify.CHECKPOINT)
     if not row["stage1"]["success"]:
         row["error"] = "stage1 failed"
         return row
@@ -158,16 +158,16 @@ def run_suite(sources, args):
     differential = {key: 0 for key in ("pass", "not-applicable", "fail", "not-run")}
     for row in rows:
         differential[row.get("differential", {}).get("status", "not-run")] += 1
-    stage2 = [row["stage2"] for row in verified]
+    partition_results = [row["stage2"] for row in verified]
     aggregate = {
-        "stage1_passes": stage1.totals_by_pass([row["stage1"] for row in verified], "passes"),
-        "stage1_total": stage1.total_metrics([row["stage1"]["stage1"] for row in verified], args.threads),
-        "stage2_passes": stage1.totals_by_pass(stage2, "passes"),
-        "stage2_total": stage1.total_metrics([row["stage2"] for row in stage2], args.threads),
-        "pipeline_total": stage1.total_metrics(
+        "stage1_passes": simplify.totals_by_pass([row["stage1"] for row in verified], "passes"),
+        "stage1_total": simplify.total_metrics([row["stage1"]["stage1"] for row in verified], args.threads),
+        "stage2_passes": simplify.totals_by_pass(partition_results, "passes"),
+        "stage2_total": simplify.total_metrics([row["stage2"] for row in partition_results], args.threads),
+        "pipeline_total": simplify.total_metrics(
             [p for row in verified for p in (row["stage1"]["pipeline"], row["stage2"]["pipeline"])], None),
     }
-    stage1.write_json(args.output / "summary.json", {
+    simplify.write_json(args.output / "summary.json", {
         "schema": "wolvrix.f54.stage2-suite.v1", "threads": args.threads, "capacity": args.capacity,
         "wall_s": time.perf_counter() - wall, "total": len(rows), "verified": len(verified),
         "differential": differential, "timing_totals": aggregate, "cases": rows,
@@ -189,11 +189,11 @@ def check_determinism(sources, args):
             data = [path.read_bytes() for path in paths]
             identical = data[0] == data[1]
             for row, path, contents in zip(runs, paths, data):
-                row["checkpoint_identity"] = stage1.checkpoint_identity(path, contents)
-            with stage1.wolvrix.Session() as session:
+                row["checkpoint_identity"] = simplify.checkpoint_identity(path, contents)
+            with simplify.wolvrix.Session() as session:
                 replay = output / "replay.json"
-                stage1.read_input(session, paths[0], runs[0]["stage2"]["top"])
-                stage1.run_pass(session, [], "grhsim-stage2-verify", stage1.DESIGN, args.threads,
+                simplify.read_input(session, paths[0], runs[0]["stage2"]["top"])
+                simplify.run_pass(session, [], "grhsim-partition-verify", simplify.DESIGN, args.threads,
                                 [f"-threads={args.threads}", f"-checkpoint={replay}"])
                 replay_identical = replay.read_bytes() == data[0]
             identical = identical and replay_identical
@@ -202,7 +202,7 @@ def check_determinism(sources, args):
         print(f"{source.name}: {'identical' if identical else 'different or failed'}", flush=True)
         results.append({"source": str(source), "identical": identical, "replay_identical": replay_identical,
                         "runs": runs})
-    stage1.write_json(args.output / "summary.json", {"threads": [1, args.threads], "results": results})
+    simplify.write_json(args.output / "summary.json", {"threads": [1, args.threads], "results": results})
     return 0 if all(row["identical"] for row in results) else 1
 
 
@@ -245,7 +245,7 @@ def main():
         "unbounded_writes": args.unbounded_writes,
     }
     if args.command == "run":
-        run_stage2(args.input, args.top, args.output, args.threads, args.capacity,
+        run_partition(args.input, args.top, args.output, args.threads, args.capacity,
                    duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions,
                    activity_driven_outputs=args.activity_driven_outputs, **args.partition_options)
         return 0

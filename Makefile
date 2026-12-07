@@ -4567,9 +4567,9 @@ analyze_f29_name_collisions:
 		--unmatched-reasons "$(abspath $(F29_COLLISION_REASONS))" \
 		--output "$(abspath $(F29_COLLISION_WORK))" 2>&1 | tee "$(abspath $(F29_COLLISION_WORK))/analysis.log"
 
-include $(REPO_ROOT)/scripts/f54/stage1.mk
-include $(REPO_ROOT)/scripts/f54/stage2.mk
-include $(REPO_ROOT)/scripts/f54/stage3.mk
+include $(REPO_ROOT)/scripts/f54/simplify.mk
+include $(REPO_ROOT)/scripts/f54/partition.mk
+include $(REPO_ROOT)/scripts/f54/emit.mk
 include $(REPO_ROOT)/scripts/f54/runtime.mk
 include $(REPO_ROOT)/scripts/f54/reference.mk
 include $(REPO_ROOT)/scripts/f54/difftest.mk

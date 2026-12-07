@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import os
 
-from .stage1 import measure
+from .simplify import measure
 
 
 _STEPS = ContextVar("f54_profile_steps", default=None)

@@ -1,5 +1,5 @@
 F54_REFERENCE_WORK ?= $(F54_R03_WORK)/reference
-F54_REFERENCE_EXECUTABLE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-stage3-reference
+F54_REFERENCE_EXECUTABLE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-emit-reference
 F54_REFERENCE_RUN = TMPDIR="$(abspath $(F54_R03_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python:$(REPO_ROOT)/scripts" $(PYTHON) -S "$(REPO_ROOT)/scripts/f54/reference.py"
 
@@ -11,7 +11,7 @@ build_f54_stage3_reference: _f54_stage3_work
 	@set -o pipefail; TMPDIR="$(abspath $(F54_R03_WORK))/tmp" CCACHE_DIR="$(abspath $(F54_R03_WORK))/ccache" \
 		CMAKE_BUILD_PARALLEL_LEVEL="$(F54_BUILD_JOBS)" $(MAKE) --no-print-directory build \
 		WOLVRIX_CMAKE_ARGS='$(WOLVRIX_CMAKE_ARGS) -DSKBUILD_PLATLIB_DIR=.' \
-		WOLVRIX_BUILD_TARGETS='wolvrix_python grhsim-stage3-reference' 2>&1 | tee "$(F54_R03_WORK)/build-f54-stage3-reference.log"
+		WOLVRIX_BUILD_TARGETS='wolvrix_python grhsim-emit-reference' 2>&1 | tee "$(F54_R03_WORK)/build-f54-stage3-reference.log"
 
 f54_stage3_reference: _f54_stage3_work $(if $(filter 1,$(F54_STAGE3_SKIP_BUILD)),,build_f54_stage3_reference)
 	@set -o pipefail; $(F54_REFERENCE_RUN) compare --work "$(F54_REFERENCE_WORK)" \

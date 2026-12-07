@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from f54 import stage1
+from f54 import simplify
 
 
 STATE = re.compile(rb"^(?:state/)?q=([0-9a-f]+)$", re.MULTILINE)
@@ -50,7 +50,7 @@ def main():
     same_state = all(results[f"event/{case}"]["state"] == results[f"event-staged/{case}"]["state"]
                      and results[f"event/{case}"]["state"] is not None for case in ("stop", "assert"))
     success = same_state and all(row["success"] for row in results.values())
-    stage1.write_json(args.work / "summary.json", {"success": success, "same_commit_state": same_state,
+    simplify.write_json(args.work / "summary.json", {"success": success, "same_commit_state": same_state,
                                                   "schedule_interpreter": reference, "cases": results})
     print(json.dumps(results, indent=2), file=sys.stdout)
     return 0 if success else 1
