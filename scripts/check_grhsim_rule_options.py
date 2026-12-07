@@ -19,6 +19,7 @@ README_OPTIONS = "README.md 开关汇总"
 CORE_DRIVERS = ("simplify", "partition", "emit", "reference")
 CORE_MAKEFILES = (*CORE_DRIVERS, "xiangshan")
 XS_DRIVER = "scripts/wolvrix_xs_grhsim.py"
+PARTITION_INTERPRETER = "wolvrix/tests/transform/test_grhsim_partition_interpreter.cpp"
 RULE_TABLES = ("README.md", "simplify-rules.md", "partition-rules.md", "emit-rules.md")
 VARIABLE_SITE = rf'\b(?:getenv|environ\.get|dynamicCountEnv)\(\\?"({VARIABLE})\\?"'
 
@@ -386,6 +387,11 @@ def check_options(root, readme, report):
     try:
         sources = {path: (root / path).read_text(encoding="utf-8") for path in paths}
         scripts, required_scripts, xs_options = script_arguments(sources, report)
+        interpreter = without_cpp_comments((root / PARTITION_INTERPRETER).read_text(encoding="utf-8"))
+        interpreter_options = set(re.findall(rf'\bstd::string_view\(argv\[\d+\]\)\s*==\s*"({SCRIPT_OPTION})"',
+                                             interpreter))
+        scripts.update(interpreter_options)
+        required_scripts.update(interpreter_options)
         variables, required_variables, make_source = variable_names(root, sources, xs_options)
         markdowns = {"README.md": readme}
         for filename in RULE_TABLES[1:]:

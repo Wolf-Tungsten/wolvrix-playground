@@ -46,7 +46,7 @@ OUTPUT_LITERALS = (
     (WRITER, r'schema\\t([^"\\]+)\\n', "来源 TSV 格式"),
     (PARTITION_HEADER, rf"\bstatsVersion\s*=\s*{LITERAL}", "分图统计版本"),
     ("wolvrix/lib/transform/grhsim-emit/passes.cpp", r'\\"version\\"\s*:\s*\\"([^"\\]+)\\"', "发射统计版本"),
-    ("scripts/grhsim/emit.py", rf'"\w+-plan":\s*\[f"-checkpoint=\{{output\s*/\s*{LITERAL}\}}"', "计划检查点路径"),
+    ("scripts/grhsim/emit.py", rf"^PARTITION_PLAN\s*=\s*{LITERAL}", "计划检查点路径"),
     ("scripts/grhsim/emit.py", rf"\bfirst, second\s*=\s*output\s*/\s*{LITERAL}", "化简产物目录"),
     ("scripts/grhsim/emit.py", rf"\bfirst, second\s*=[^\n]+,\s*output\s*/\s*{LITERAL}", "分图产物目录"),
 )
@@ -135,6 +135,10 @@ def check_output_names(report):
     outputs = {
         label: read_literal(path, pattern, label) for path, pattern, label in OUTPUT_LITERALS
     }
+    emit_path = "scripts/grhsim/emit.py"
+    if not re.search(r'"verify-plan":\s*\[f"-checkpoint=\{output\s*/\s*PARTITION_PLAN\}"',
+                     sources[emit_path]):
+        report("源码名称", emit_path, "找不到使用 PARTITION_PLAN 的计划检查点输出")
     for stage in ("simplify", "partition", "emit"):
         path = f"scripts/grhsim/{stage}.py"
         label = f"{stage} 计时 schema"
