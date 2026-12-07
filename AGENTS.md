@@ -14,6 +14,9 @@
   - `wolvrix/lib/emit/*.cpp` - Concrete emit implementations
   - `wolvrix/lib/core/store.cpp` - Store GRH as JSON
   - `wolvrix/lib/core/load.cpp` - Load GRH from JSON
+- GRHSIM event pipeline passes live in `wolvrix/lib/transform/grhsim-{simplify,guide,partition,emit}/`.
+- The GRHSIM event model writer lives in `wolvrix/lib/emit/grhsim-emit/` and pipeline drivers live in `scripts/grhsim/`.
+- The rule tables live in `wolvrix/docs/grhsim-rules/`. Run `make check_grhsim_rules` to check them against the implementation.
 - Documentation and design notes are in `wolvrix/docs/` (e.g., GRH spec, overview); keep feature-level docs there.
 - External dependencies are vendored as git submodules under `wolvrix/external/` (notably `wolvrix/external/slang`); ensure `git submodule update --init --recursive` before building.
 - Generated outputs land in `wolvrix/build/bin` (wolvrix binaries) and `build/hdlbits` (HDLBits sims); avoid committing these.
