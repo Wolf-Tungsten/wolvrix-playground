@@ -45,9 +45,9 @@ def run(args):
         row["generated"] = emit.emitted_sources(model)
         row["generated"]["public_header_bytes"] = (model / f"grhsim_{TOP}.hpp").stat().st_size
         emit.compile_model(row, model, output, args)
-        variables = [f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={emit.model_archive(model)}",
-                     f"F54_DRIVER={output / 'driver'}", f"F54_STAGE3_CXX={args.cxx}",
-                     f"F54_STAGE3_CXXFLAGS={args.cxxflags}"]
+        variables = [f"GRHSIM_TEST_MODEL_DIR={model}", f"GRHSIM_TEST_MODEL_ARCHIVE={emit.model_archive(model)}",
+                     f"GRHSIM_TEST_DRIVER={output / 'driver'}", f"GRHSIM_TEST_CXX={args.cxx}",
+                     f"GRHSIM_TEST_CXXFLAGS={args.cxxflags}"]
         emit.require_command(row, "link", ["make", "--no-print-directory", "_f54_medium_driver", *variables],
                                output, threads=1)
         emit.require_command(row, "trace", ["make", "--no-print-directory", "-s", "_f54_reference_eval", *variables],

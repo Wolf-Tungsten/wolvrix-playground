@@ -22,7 +22,7 @@ compare:
 
 compare-many:
 	$(if $(filter file,$(origin OUT)),$(error compare-many requires an explicit OUT))
-	@F54_MEASUREMENT_LOCK="$(abspath $(dir $(OUT)))/measurement.lock" \
+	@GRHSIM_MEASUREMENT_LOCK="$(abspath $(dir $(OUT)))/measurement.lock" \
 	    $(MEASURE) --out "$(OUT)" --start "$(START)" --end "$(END)" \
 	    --samples "$(SAMPLES)" --rotate --frontend-counters \
 	    $(foreach side,$(SIDES),--side "$(call SIDE_LABEL,$(side))" "$(patsubst $(call SIDE_LABEL,$(side))=%,%,$(side))") \

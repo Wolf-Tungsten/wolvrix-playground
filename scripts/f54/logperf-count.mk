@@ -26,13 +26,13 @@ logperf_count_staged_build: _logperf_counts_dirs
 	    $(logperf_recursive) _logperf_generate LOGPERF_ROOT="$(LOGPERF_COUNTS_ROOT)" \
 	    LOGPERF_ROUND="$(LOGPERF_COUNTS_OUT)" LOGPERF_INPUT="$(LOGPERF_REPLAY_R60)/input" \
 	    LOGPERF_STAGED_BUILD="$(LOGPERF_R62_ROUND)/../R56/build" LOGPERF_ROUTE=event-staged \
-	    F54_DYNAMIC_COUNTS=1 LOGPERF_DYNAMIC=1 LOGPERF_PROVENANCE=0 >"$(LOGPERF_COUNTS_OUT)/staged-generate.log" 2>&1
+	    GRHSIM_EVENT_DYNAMIC_COUNTS=1 LOGPERF_DYNAMIC=1 LOGPERF_PROVENANCE=0 >"$(LOGPERF_COUNTS_OUT)/staged-generate.log" 2>&1
 	+@$(call logperf_counts_cap,staged-prepare,120,$(LOGPERF_TASK_MEMORY)) \
 	    $(logperf_recursive) _logperf_count_staged_prepare >"$(LOGPERF_COUNTS_OUT)/staged-prepare.log" 2>&1
 	+@$(call logperf_counts_cap,staged-compile,247,$(LOGPERF_TASK_MEMORY)) \
 	    $(logperf_recursive) _logperf_compile LOGPERF_ROOT="$(LOGPERF_COUNTS_ROOT)" \
 	    LOGPERF_ROUND="$(LOGPERF_COUNTS_OUT)" LOGPERF_ROUTE=event-staged \
-	    F54_DYNAMIC_COUNTS=1 LOGPERF_DYNAMIC=1 LOGPERF_PROVENANCE=0 >"$(LOGPERF_COUNTS_OUT)/staged-compile.log" 2>&1
+	    GRHSIM_EVENT_DYNAMIC_COUNTS=1 LOGPERF_DYNAMIC=1 LOGPERF_PROVENANCE=0 >"$(LOGPERF_COUNTS_OUT)/staged-compile.log" 2>&1
 	+@$(call logperf_counts_cap,staged-link,120,$(LOGPERF_TASK_MEMORY)) \
 	    $(logperf_recursive) _logperf_count_link LOGPERF_COUNTS_ROUTE=event-staged >"$(LOGPERF_COUNTS_OUT)/staged-link.log" 2>&1
 	@$(call logperf_counts_note,event-staged 动态计数构建完成)
@@ -98,8 +98,8 @@ _logperf_count_run:
 	    copy="$$(mktemp -d "$(LOGPERF_COUNTS_ROOT)/tmp/run.XXXXXXXX")"; \
 	    test "$$(findmnt -T "$$copy" -n -o FSTYPE)" = ext4; \
 	    cp --reflink=never "$(LOGPERF_COUNTS_BINARY)" "$$copy/measure"; \
-	    taskset -c 2 setarch -R env WOLVRIX_F54_COUNTS_PATH="$$output/counts" \
-	        WOLVRIX_F54_COUNTS_EVAL_OFFSET=98 WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE=2 \
+	    taskset -c 2 setarch -R env WOLVRIX_GRHSIM_COUNTS_PATH="$$output/counts" \
+	        WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET=98 WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE=2 \
 	        EMU_RUNTIME_PROFILE=0 GSIM_SUPERNODE_TSV="$$output/fires.tsv" \
 	        "$$copy/measure" "$(LOGPERF_R62_INPUT)" "$(LOGPERF_R62_EDGES)" --plain; \
 	    "$(LOGPERF_PYTHON)" -S "$(LOGPERF_SCRIPTS)/logperf_counts.py" \

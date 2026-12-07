@@ -251,7 +251,7 @@ def main():
         schedule_record["baseline"] = args.side[0][0]
     write_json(output / "schedule.json", schedule_record)
     complete = True
-    lock_path = Path(os.environ.get("F54_MEASUREMENT_LOCK", ROUNDS / "R33/measurement.lock"))
+    lock_path = Path(os.environ.get("GRHSIM_MEASUREMENT_LOCK", ROUNDS / "R33/measurement.lock"))
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for ordinal, label in enumerate(schedule, 1):

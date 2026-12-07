@@ -8,7 +8,7 @@ LOGPERF_SCRIPTS := $(REPO_ROOT)/scripts/f54
 LOGPERF_STAGED_BUILD ?= $(LOGPERF_ROUND)/../R56/build
 LOGPERF_EVENT_PACKAGE ?= $(ROB_FRONTIER_PACKAGE)
 LOGPERF_GSIM ?= $(ROB_GSIM)
-LOGPERF_CXX ?= $(F54_XS_CXX)
+LOGPERF_CXX ?= $(GRHSIM_XS_CXX)
 LOGPERF_JOBS ?= 28
 LOGPERF_THREADS ?= 16
 LOGPERF_TU_FUNCTIONS ?= 256
@@ -36,8 +36,8 @@ LOGPERF_REGRESSION_CMAKE = -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
     -DFETCHCONTENT_SOURCE_DIR_TBB=$(LOGPERF_REGRESSION_DEPS)/tbb-src
 logperf_model_root = $(abspath $(LOGPERF_ROOT))/$(1)$(if $(and $(filter 1,$(LOGPERF_DYNAMIC)),$(filter event-staged,$(1))),-counts)$(LOGPERF_ATTEMPT)
 LOGPERF_MODEL := $(call logperf_model_root,$(LOGPERF_ROUTE))
-LOGPERF_CXXFLAGS := $(F54_XS_OPTIMIZE)
-LOGPERF_EVENT_CXXFLAGS := $(F54_XS_MODEL_OPTIMIZE) $(if $(filter 1,$(LOGPERF_PROVENANCE)),-gline-tables-only)
+LOGPERF_CXXFLAGS := $(GRHSIM_XS_OPTIMIZE)
+LOGPERF_EVENT_CXXFLAGS := $(GRHSIM_XIANGSHAN_BENCH_MODEL_CXXFLAGS) $(if $(filter 1,$(LOGPERF_PROVENANCE)),-gline-tables-only)
 LOGPERF_GSIM_CXXFLAGS := $(LOGPERF_CXXFLAGS) -gline-tables-only -DGSIM -fbracket-depth=2048 -Wno-parentheses-equality
 LOGPERF_ENV = env TMPDIR="$(abspath $(LOGPERF_ROOT))/tmp" LC_ALL=C PYTHONDONTWRITEBYTECODE=1 CCACHE_DISABLE=1 DEBUGINFOD_URLS=
 logperf_cap = $(LOGPERF_ENV) flock $(if $(filter 1,$(LOGPERF_WAIT_LOCK)),-w 120,-n) "$(LOGPERF_ROUND)/workflow.lock" \
@@ -99,7 +99,7 @@ else ifneq ($(filter $(LOGPERF_ROUTE),event-staged event),)
 	@/usr/bin/time -v -o "$(LOGPERF_MODEL)/generation.time" \
 	    env WOLVRIX_INGEST_TRANSACTION_DIR="$(LOGPERF_MODEL)/transactions" \
 	    $(if $(filter event-staged,$(LOGPERF_ROUTE)),\
-	        F54_PROVENANCE=$(LOGPERF_PROVENANCE) WOLVRIX_F54_CROSS_NODE_VALUES=1 PYTHONPATH="$(abspath $(LOGPERF_STAGED_BUILD))/python",\
+	        GRHSIM_TRACK_PROVENANCE=$(LOGPERF_PROVENANCE) WOLVRIX_GRHSIM_CROSS_NODE_VALUES=1 PYTHONPATH="$(abspath $(LOGPERF_STAGED_BUILD))/python",\
 	        WOLVRIX_GRHSIM_ELIDE_REDUNDANT_MASKS=1 WOLVRIX_GRHSIM_STANDALONE_SUPERNODE_MAX_LINES=8192 \
 	        WOLVRIX_GRHSIM_SHARED_COMPUTE_BYTES=all WOLVRIX_GRHSIM_SHARED_PENDING_COMPUTE_BYTES=all \
 	        WOLVRIX_GRHSIM_SHARED_SCALAR_WRITERS=all PYTHONPATH="$(abspath $(LOGPERF_EVENT_PACKAGE))") \
@@ -110,9 +110,9 @@ else ifneq ($(filter $(LOGPERF_ROUTE),event-staged event),)
 	    --no-roundtrip-verify --no-store-grh-checkpoints --no-inspection-artifacts \
 	    --emit-cpp-dir "$(LOGPERF_MODEL)/model" \
 	    $(if $(filter event-staged,$(LOGPERF_ROUTE)),\
-	        $(F54_ENTRY_FLAGS) --checkpoint-dir "$(LOGPERF_MODEL)" --max-supernode-nodes "$(F54_CAPACITY)" \
-	        --event-staged-duplicate-epsilon 0 --max-round "$(F54_MAX_EVAL_ROUNDS)",\
-	        --simulation-model event --flatten-threads "$(F54_THREADS)" $(ROB_FRONTIER_FLAGS))
+	        $(GRHSIM_EVENT_ENTRY_FLAGS) --checkpoint-dir "$(LOGPERF_MODEL)" --max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)" \
+	        --event-staged-duplicate-epsilon 0 --max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)",\
+	        --simulation-model event --flatten-threads "$(GRHSIM_PIPELINE_THREADS)" $(ROB_FRONTIER_FLAGS))
 	@test -s "$(LOGPERF_MODEL)/model/grhsim_LogPerfEndpoint.hpp"
 ifeq ($(LOGPERF_ROUTE)$(LOGPERF_PROVENANCE),event-staged1)
 	@test -s "$(LOGPERF_MODEL)/model/provenance.tsv"
@@ -122,8 +122,8 @@ else
 endif
 	@mv "$(LOGPERF_MODEL)/.generation-incomplete" "$(LOGPERF_MODEL)/.generated"
 
-_logperf_generate: private F54_THREADS = $(LOGPERF_THREADS)
-_logperf_generate: private F54_MAX_TU_FUNCTIONS = $(LOGPERF_TU_FUNCTIONS)
+_logperf_generate: private GRHSIM_PIPELINE_THREADS = $(LOGPERF_THREADS)
+_logperf_generate: private GRHSIM_EMIT_MAX_TU_FUNCTIONS = $(LOGPERF_TU_FUNCTIONS)
 
 logperf_compile:
 	@mkdir -p "$(abspath $(LOGPERF_ROOT))/tmp"
@@ -150,7 +150,7 @@ ifeq ($(LOGPERF_ROUTE),gsim)
 else ifneq ($(filter $(LOGPERF_ROUTE),event-staged event),)
 	+@/usr/bin/time -v -o "$(LOGPERF_MODEL)/compile.time" \
 	    $(MAKE) --no-print-directory -C "$(LOGPERF_MODEL)/model" -j"$(LOGPERF_JOBS)" \
-	    F54_MODEL_PCH="$(F54_MODEL_PCH)" CXX="$(LOGPERF_CXX)" CXXFLAGS="$(LOGPERF_EVENT_CXXFLAGS)"
+	    GRHSIM_MODEL_PCH="$(GRHSIM_MODEL_PCH)" CXX="$(LOGPERF_CXX)" CXXFLAGS="$(LOGPERF_EVENT_CXXFLAGS)"
 	@set -o pipefail; ar t "$(LOGPERF_MODEL)/model/libgrhsim_LogPerfEndpoint.a" | \
 	    sed 's|^|$(LOGPERF_MODEL)/model/|' >"$(LOGPERF_MODEL)/objects.rsp"
 endif
@@ -170,14 +170,14 @@ logperf_regression:
 	@mkdir -p "$(abspath $(LOGPERF_ROOT))/tmp" "$(LOGPERF_REGRESSION)"
 	@status=0; $(call logperf_note,开始 make test_f54_all); \
 	    $(call logperf_cap,regression,1000,$(LOGPERF_TASK_MEMORY)) \
-	    env F54_PROVENANCE=0 PATH="$(dir $(LOGPERF_PYTHON)):$(dir $(LOGPERF_CXX)):$$PATH" taskset -c 24-31 \
+	    env GRHSIM_TRACK_PROVENANCE=0 PATH="$(dir $(LOGPERF_PYTHON)):$(dir $(LOGPERF_CXX)):$$PATH" taskset -c 24-31 \
 	    $(logperf_recursive) test_f54_all PYTHON="$(LOGPERF_PYTHON)" \
-	    CC="$(F54_XS_CC)" CXX="$(LOGPERF_CXX)" \
-	    F54_R03_WORK="$(LOGPERF_REGRESSION)" WOLVRIX_BUILD_DIR="$(LOGPERF_REGRESSION)/build" \
+	    CC="$(GRHSIM_XS_CC)" CXX="$(LOGPERF_CXX)" \
+	    GRHSIM_EMIT_WORK="$(LOGPERF_REGRESSION)" WOLVRIX_BUILD_DIR="$(LOGPERF_REGRESSION)/build" \
 	    WOLVRIX_CMAKE_ARGS="$(LOGPERF_REGRESSION_CMAKE)" \
 	    WOLVRIX_TEST_TMP="$(LOGPERF_REGRESSION)/tmp" WOLVRIX_TEST_CCACHE="$(LOGPERF_REGRESSION)/ccache" \
-	    F54_FROZEN_EVENT_BASELINE="$(LOGPERF_ROUND)/../R50/regression" \
-	    F54_BUILD_JOBS=8 F54_STAGE3_CASE_JOBS=1 >"$(LOGPERF_REGRESSION)/test_f54_all.log" 2>&1 || status=$$?; \
+	    GRHSIM_FROZEN_EVENT_BASELINE="$(LOGPERF_ROUND)/../R50/regression" \
+	    GRHSIM_BUILD_JOBS=8 GRHSIM_TEST_CASE_JOBS=1 >"$(LOGPERF_REGRESSION)/test_f54_all.log" 2>&1 || status=$$?; \
 	    $(call logperf_note,make test_f54_all 退出 $$status，$(call logperf_result,regression)); \
 	    exit $$status
 

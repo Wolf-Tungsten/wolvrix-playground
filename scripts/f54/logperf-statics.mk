@@ -5,9 +5,9 @@ SHELL := /bin/bash
 .NOTPARALLEL:
 
 REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
-F54_ROOT := $(REPO_ROOT)/ptmp/firrtl-ingest/F54
-ROUND := $(F54_ROOT)/rounds/R60
-LOGPERF_ROOT ?= $(F54_ROOT)/logperf/r60
+GRHSIM_LOGPERF_ARCHIVE_ROOT := $(REPO_ROOT)/ptmp/firrtl-ingest/F54
+ROUND := $(GRHSIM_LOGPERF_ARCHIVE_ROOT)/rounds/R60
+LOGPERF_ROOT ?= $(GRHSIM_LOGPERF_ARCHIVE_ROOT)/logperf/r60
 LOGPERF_GSIM_ROOT ?= $(LOGPERF_ROOT)/gsim
 LOGPERF_STAGED_ROOT ?= $(LOGPERF_ROOT)/event-staged
 LOGPERF_GSIM_ELF ?= $(LOGPERF_GSIM_ROOT)/smoke
@@ -66,7 +66,7 @@ logperf-static-provenance:
 	$(call CAP,provenance) $(ANALYSIS) provenance \
 	    --model "$(LOGPERF_STAGED_ROOT)" --elf "$(LOGPERF_STAGED_ELF)" \
 	    --fir "$(LOGPERF_STATIC_INPUT)" --out "$(LOGPERF_STATIC_OUTPUT)" \
-	    --whole "$(F54_ROOT)/rounds/R57/whole" \
+	    --whole "$(GRHSIM_LOGPERF_ARCHIVE_ROOT)/rounds/R57/whole" \
 	    >"$(LOGPERF_STATIC_OUTPUT)/provenance.log" 2>&1 || status=$$?
 	$(call FINISH,provenance)
 	exit "$$status"

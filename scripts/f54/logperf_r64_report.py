@@ -309,7 +309,7 @@ def render(args):
     check = next((row["default_compare"] for row in rows if "default_compare" in row), {})
     if check and not check["differences"]:
         lines.extend(["", f"默认配置的 {check['files']} 个生成文件与 R62 逐字节一致。 [逐文件比对](variants/default/default-compare.json)"])
-    lines.extend(["", "单变体入口为 `make -f scripts/f54/logperf-r64.mk logperf_r64_variant WOLF_ENV_SOURCED=1 R64_VARIANT=<名称>`，另传所需 `F54_*` 环境变量。 [进度与原始日志](progress.md)", ""])
+    lines.extend(["", "单变体入口为 `make -f scripts/f54/logperf-r64.mk logperf_r64_variant WOLF_ENV_SOURCED=1 R64_VARIANT=<名称>`，另传所需 `GRHSIM_*` 或 `WOLVRIX_GRHSIM_*` 变量。 [进度与原始日志](progress.md)", ""])
     return "\n".join(lines)
 
 

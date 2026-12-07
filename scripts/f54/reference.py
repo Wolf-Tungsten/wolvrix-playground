@@ -195,9 +195,9 @@ def run_reference(args):
                 for file in ("inputs.txt", "expected.txt"):
                     if (baseline / file).read_bytes() != (output / file).read_bytes():
                         raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
-            variables = [f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={emit.model_archive(model)}",
-                         f"F54_DRIVER={output / 'driver'}", f"F54_STAGE3_CXX={args.cxx}",
-                         f"F54_STAGE3_CXXFLAGS={args.cxxflags}"]
+            variables = [f"GRHSIM_TEST_MODEL_DIR={model}", f"GRHSIM_TEST_MODEL_ARCHIVE={emit.model_archive(model)}",
+                         f"GRHSIM_TEST_DRIVER={output / 'driver'}", f"GRHSIM_TEST_CXX={args.cxx}",
+                         f"GRHSIM_TEST_CXXFLAGS={args.cxxflags}"]
             emit.require_command(row, "link", ["make", "--no-print-directory", "_f54_reference_driver", *variables],
                                    output, threads=1)
             actual = output / "actual.txt"
@@ -206,8 +206,8 @@ def run_reference(args):
                 (output / "counts.latest.bin").unlink(missing_ok=True)
                 evals = len((output / "inputs.txt").read_text().splitlines())
                 offset = evals - 1 if group == "switch-counts" else 15
-                env.update(WOLVRIX_F54_COUNTS_PATH=str(output / "counts"),
-                           WOLVRIX_F54_COUNTS_EVAL_OFFSET=str(offset), WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE="1")
+                env.update(WOLVRIX_GRHSIM_COUNTS_PATH=str(output / "counts"),
+                           WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET=str(offset), WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE="1")
             with actual.open("wb") as stream, (output / "simulate.log").open("wb") as log:
                 subprocess.run(["make", "--no-print-directory", "-s", "_f54_reference_eval", *variables],
                                check=True, stdout=stream, stderr=log, env=env)

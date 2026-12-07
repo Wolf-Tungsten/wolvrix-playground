@@ -60,12 +60,12 @@ _logperf_r64_build:
 	    ln -s "$(R64_FROZEN)/$$name" "$(R64_WORK)/replay/$$name" || exit; \
 	done
 	@$(call r64_note,开始构建)
-	+@$(call r64_phase,generate,60,$(R64_BUILD) _logperf_generate LOGPERF_DYNAMIC=0 F54_DYNAMIC_COUNTS=0 LOGPERF_PROVENANCE=1)
+	+@$(call r64_phase,generate,60,$(R64_BUILD) _logperf_generate LOGPERF_DYNAMIC=0 GRHSIM_EVENT_DYNAMIC_COUNTS=0 LOGPERF_PROVENANCE=1)
 	@$(if $(filter default,$(R64_VARIANT)),$(r64_env) $(R64_PY) compare "$(R64_MODEL)" \
 	    "$(R64_F54)/logperf/r62/iteration/event-staged/model" "$(R64_LOG)/default-compare.json",:)
 	@$(r64_env) $(R64_PY) registers "$(R64_MODEL)" "$(R64_FROZEN)/registers.tsv" \
 	    "$(R64_WORK)/replay/registers.tsv" >"$(R64_LOG)/register-map.log" 2>&1
-	+@$(call r64_phase,compile,120,$(R64_BUILD) _logperf_compile LOGPERF_DYNAMIC=0 F54_DYNAMIC_COUNTS=0 LOGPERF_PROVENANCE=1)
+	+@$(call r64_phase,compile,120,$(R64_BUILD) _logperf_compile LOGPERF_DYNAMIC=0 GRHSIM_EVENT_DYNAMIC_COUNTS=0 LOGPERF_PROVENANCE=1)
 	+@status=0; $(logperf_recursive) logperf_replay LOGPERF_REPLAY_ROUTE=event-staged \
 	    LOGPERF_REPLAY_ROOT="$(R64_WORK)" LOGPERF_REPLAY_ROUND="$(R64_LOG)" \
 	    LOGPERF_REPLAY_STAGED="$(R64_MODEL)" LOGPERF_REPLAY_LIMIT=120 \
@@ -73,9 +73,9 @@ _logperf_r64_build:
 	    $(call r64_note,严格回放退出 $$status $$(rg -m1 '^LOGPERF_DIFF ' "$(R64_WORK)/replay/replay-event-staged.log" 2>/dev/null || :)); exit $$status
 	@rg -q '^LOGPERF_VERIFY status=pass mode=strict records=20049 .*mismatch_values=0 .*assertions=0 ' \
 	    "$(R64_WORK)/replay/replay-event-staged.log"
-	+@$(call r64_phase,count-generate,60,$(R64_BUILD) _logperf_generate LOGPERF_DYNAMIC=1 F54_DYNAMIC_COUNTS=1 LOGPERF_PROVENANCE=0)
+	+@$(call r64_phase,count-generate,60,$(R64_BUILD) _logperf_generate LOGPERF_DYNAMIC=1 GRHSIM_EVENT_DYNAMIC_COUNTS=1 LOGPERF_PROVENANCE=0)
 	+@$(call r64_phase,count-prepare,60,$(R64_BUILD) _logperf_count_staged_prepare $(R64_COUNTS))
-	+@$(call r64_phase,count-compile,120,$(R64_BUILD) _logperf_compile LOGPERF_DYNAMIC=1 F54_DYNAMIC_COUNTS=1 LOGPERF_PROVENANCE=0)
+	+@$(call r64_phase,count-compile,120,$(R64_BUILD) _logperf_compile LOGPERF_DYNAMIC=1 GRHSIM_EVENT_DYNAMIC_COUNTS=1 LOGPERF_PROVENANCE=0)
 	+@$(call r64_phase,count-link,120,$(R64_LOCAL_MAKE) _logperf_r64_count_link)
 	+@$(call r64_phase,count-run,120,$(R64_LOCAL_MAKE) _logperf_r64_count_run)
 	+@$(call r64_phase,measure-build,120,$(logperf_recursive) _logperf_measure_build $(R64_MEASURE))
@@ -99,8 +99,8 @@ _logperf_r64_count_run:
 	    copy="$$(mktemp -d "$(R64_WORK)/tmp/run.XXXXXXXX")"; \
 	    test "$$(findmnt -T "$$copy" -n -o FSTYPE)" = ext4; \
 	    cp --reflink=never "$$model/measure" "$$copy/measure"; \
-	    taskset -c "$(R64_COUNT_CPU)" setarch -R env WOLVRIX_F54_COUNTS_PATH="$$output/counts" \
-	        WOLVRIX_F54_COUNTS_EVAL_OFFSET=98 WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE=2 \
+	    taskset -c "$(R64_COUNT_CPU)" setarch -R env WOLVRIX_GRHSIM_COUNTS_PATH="$$output/counts" \
+	        WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET=98 WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE=2 \
 	        "$$copy/measure" "$(LOGPERF_R62_INPUT)" "$(R64_FROZEN)/state-edges.tsv" --plain; \
 	    "$(LOGPERF_PYTHON)" -S "$(LOGPERF_SCRIPTS)/logperf_counts.py" summarize-event "$$model/model" "$$output"
 

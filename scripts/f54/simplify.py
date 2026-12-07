@@ -116,7 +116,7 @@ def run_pass(session, steps, name, design, threads, args, **details):
                 report_name = recorded + name[len(current):]
                 break
     measure(steps, log_name, threads, action, report_name=report_name, **details)
-    if os.environ.get("F54_PROVENANCE") == "1":
+    if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
         top = next((arg.removeprefix("-top=") for arg in args if arg.startswith("-top=")), None)
         steps[-1]["firrtl_provenance"] = session.graph_metadata(design=design, top=top)["firrtl_provenance"]
 
@@ -146,7 +146,7 @@ def optimization_loop(session, stage_pass, stats_path):
 
     probe_stats(0)
     normalized_stats = json.loads(stats_path.read_text(encoding="utf-8"))
-    track_provenance = os.environ.get("F54_PROVENANCE") == "1"
+    track_provenance = os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1"
     iterations = []
     for iteration in range(1, MAX_OPTIMIZATION_ROUNDS + 1):
         accepted = False
@@ -204,7 +204,7 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
 
             measure(prefix_steps, "read-grh" if is_checkpoint else "ingest", 1 if is_checkpoint else ingest_threads,
                     ingest)
-            if os.environ.get("F54_PROVENANCE") == "1":
+            if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
                 prefix_steps[-1]["firrtl_provenance"] = session.graph_metadata(
                     design=DESIGN, top=top)["firrtl_provenance"]
             if not is_checkpoint:

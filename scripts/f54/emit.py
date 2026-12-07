@@ -90,11 +90,11 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                     pass_name = f"grhsim-partition-{name}"
                 simplify.run_pass(session, passes, pass_name, simplify.DESIGN,
                                 args.threads, [*common, *options.get(name, [])])
-                if name == "verify-plan" and os.environ.get("F54_PROVENANCE") == "1":
+                if name == "verify-plan" and os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
                     coverage = passes[-1]["firrtl_provenance"]
                     if coverage["missing"]:
                         raise ValueError(f"FIRRTL provenance missing for {coverage['missing']} operations")
-            if os.environ.get("F54_PROVENANCE") == "1" and not verify_only:
+            if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1" and not verify_only:
                 path = output / "model.json"
                 stats = json.loads(path.read_text(encoding="utf-8"))
                 stats["firrtl_provenance"] = [
@@ -141,8 +141,8 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               unbounded_writes=getattr(args, "unbounded_writes", False),
                               duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
                               activity_driven_outputs=getattr(args, "activity_driven_outputs", None),
-                              cross_node_values=os.environ.get("WOLVRIX_F54_CROSS_NODE_VALUES") == "1")
-            if os.environ.get("F54_PROVENANCE") == "1":
+                              cross_node_values=os.environ.get("WOLVRIX_GRHSIM_CROSS_NODE_VALUES") == "1")
+            if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
                 provenance_passes = [*result["prefix"], *result["passes"], *second_result["passes"]]
         candidate = Path(work) / "generated"
         candidate.mkdir()
@@ -279,9 +279,9 @@ def compile_model(row, model, output, args):
 
 
 def run_hdlbits_driver(row, case, model, output, args):
-    variables = [f"DUT={case}", f"F54_MODEL_DIR={model}", f"F54_MODEL_ARCHIVE={model_archive(model)}",
-                 f"F54_DRIVER={output / 'driver'}", f"F54_STAGE3_CXX={args.cxx}",
-                 f"F54_STAGE3_CXXFLAGS={args.cxxflags}"]
+    variables = [f"DUT={case}", f"GRHSIM_TEST_MODEL_DIR={model}", f"GRHSIM_TEST_MODEL_ARCHIVE={model_archive(model)}",
+                 f"GRHSIM_TEST_DRIVER={output / 'driver'}", f"GRHSIM_TEST_CXX={args.cxx}",
+                 f"GRHSIM_TEST_CXXFLAGS={args.cxxflags}"]
     for phase, make_target in (("link", "_f54_stage3_hdlbits_driver"), ("simulate", "_f54_stage3_hdlbits_run")):
         command = ["make", "--no-print-directory", make_target, *variables]
         require_command(row, phase, command, output, threads=1)

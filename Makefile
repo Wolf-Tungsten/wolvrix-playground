@@ -3989,7 +3989,7 @@ xs_grhsim: $(XS_GRHSIM_FILELIST_ABS) $(XS_GRHSIM_DEPS)
 	exit $$status
 
 xs_firrtl_grhsim: XS_GRHSIM_MODEL_OUTPUT = $(XS_FIRRTL_BUILD)/model
-xs_firrtl_grhsim: private XS_GRHSIM_PARTITION_CAPACITY = $(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),$(F54_CAPACITY))
+xs_firrtl_grhsim: private XS_GRHSIM_PARTITION_CAPACITY = $(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),$(GRHSIM_EVENT_PARTITION_CAPACITY))
 xs_firrtl_grhsim: private XS_GRHSIM_MAX_TU_BYTES := $(XS_FIRRTL_GRHSIM_MAX_TU_BYTES)
 xs_firrtl_grhsim: private XS_GRHSIM_MAX_OUTPUT_FILE_BYTES := $(XS_FIRRTL_GRHSIM_MAX_OUTPUT_FILE_BYTES)
 xs_firrtl_grhsim: xs_firrtl_inputs xs_firrtl_pipeline_manifest $(XS_GRHSIM_DEPS)
@@ -4005,7 +4005,7 @@ xs_firrtl_grhsim: xs_firrtl_inputs xs_firrtl_pipeline_manifest $(XS_GRHSIM_DEPS)
 		"$(abspath $(XS_FIRRTL_MANIFEST))" "$(WOLF_LOG)" \
 		--sources-manifest "$(abspath $(XS_FIRRTL_MANIFEST))" \
 		--simulation-model "$(XS_FIRRTL_SIMULATION_MODEL)" \
-		$(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),--event-staged-max-function-ops "$(F54_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(F54_MAX_TU_FUNCTIONS)" $(F54_ENTRY_DISPATCH) $(call F54_PARTITION_SWITCHES,event-staged-) $(if $(strip $(F54_SEGMENT_LARGE_SUPERNODES)),--event-staged-segment-large-supernodes "$(F54_SEGMENT_LARGE_SUPERNODES)"),) \
+		$(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),--event-staged-max-function-ops "$(GRHSIM_EMIT_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(GRHSIM_EMIT_MAX_TU_FUNCTIONS)" $(GRHSIM_EVENT_ENTRY_DISPATCH) $(call GRHSIM_PARTITION_SWITCHES,event-staged-) $(if $(strip $(GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES)),--event-staged-segment-large-supernodes "$(GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES)"),) \
 		--clock-port "$(XS_FIRRTL_CLOCK_PORT)" --reset-port "$(XS_FIRRTL_RESET_PORT)" \
 		$(if $(strip $(XS_FIRRTL_FLATTEN_THREADS)),--flatten-threads "$(XS_FIRRTL_FLATTEN_THREADS)",) \
 		$(XS_GRHSIM_FLAGS) \

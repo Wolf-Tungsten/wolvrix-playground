@@ -13,8 +13,8 @@ ROB_F49 ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F49
 ROB_FROZEN_RTL ?= $(ROB_F49)/inputs/rtl-build/rtl
 ROB_GSIM ?= $(ROB_F49)/gsim/tool/gsim/gsim
 ROB_GSIM_FLAGS := --supernode-max-size=15 --cpp-max-size-KB=8192 --sep-mod=__DOT__ --sep-aggr=__DOT__
-ROB_MODEL_CXX ?= $(F54_XS_CXX)
-ROB_MODEL_CXXFLAGS ?= $(F54_XS_OPTIMIZE)
+ROB_MODEL_CXX ?= $(GRHSIM_XS_CXX)
+ROB_MODEL_CXXFLAGS ?= $(GRHSIM_XS_OPTIMIZE)
 ROB_EVENT_CXXFLAGS ?= $(ROB_MODEL_CXXFLAGS) -DWOLVRIX_GRHSIM_PERF=0 -DWOLVRIX_GRHSIM_SN_TIMING=0 -DWOLVRIX_GRHSIM_WAVEFORM=0
 ROB_GSIM_CXXFLAGS ?= $(ROB_MODEL_CXXFLAGS) -DGSIM -fbracket-depth=2048 -Wno-parentheses-equality
 ROB_MODEL_JOBS ?= 12
@@ -82,13 +82,13 @@ rob_model_generate-gsim: | rob_extract
 
 rob_model_generate-event-staged: private ROB_EVENT_ROOT = $(ROB_MODEL_ROOT_event-staged)
 rob_model_generate-event-staged: private ROB_EVENT_PACKAGE = $(abspath $(WOLVRIX_BUILD_DIR))/python
-rob_model_generate-event-staged: private ROB_EVENT_FLAGS = $(F54_ENTRY_FLAGS) --checkpoint-dir "$(ROB_EVENT_ROOT)" \
-	$(if $(filter-out 0,$(F54_FIXED_COST)),--event-staged-fixed-cost "$(F54_FIXED_COST)") \
-	$(if $(F54_DUPLICATE_EPSILON),--event-staged-duplicate-epsilon "$(F54_DUPLICATE_EPSILON)") \
-	$(if $(strip $(F54_CAPACITY)),--max-supernode-nodes "$(F54_CAPACITY)") --max-round "$(F54_MAX_EVAL_ROUNDS)" $(ROB_CANDIDATE_FLAGS)
+rob_model_generate-event-staged: private ROB_EVENT_FLAGS = $(GRHSIM_EVENT_ENTRY_FLAGS) --checkpoint-dir "$(ROB_EVENT_ROOT)" \
+	$(if $(filter-out 0,$(GRHSIM_PARTITION_FIXED_COST)),--event-staged-fixed-cost "$(GRHSIM_PARTITION_FIXED_COST)") \
+	$(if $(GRHSIM_PARTITION_DUPLICATE_EPSILON),--event-staged-duplicate-epsilon "$(GRHSIM_PARTITION_DUPLICATE_EPSILON)") \
+	$(if $(strip $(GRHSIM_EVENT_PARTITION_CAPACITY)),--max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)") --max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)" $(ROB_CANDIDATE_FLAGS)
 rob_model_generate-event: private ROB_EVENT_ROOT = $(ROB_MODEL_ROOT_event)
 rob_model_generate-event: private ROB_EVENT_PACKAGE = $(abspath $(ROB_FRONTIER_PACKAGE))
-rob_model_generate-event: private ROB_EVENT_FLAGS = --simulation-model event --flatten-threads "$(F54_THREADS)" \
+rob_model_generate-event: private ROB_EVENT_FLAGS = --simulation-model event --flatten-threads "$(GRHSIM_PIPELINE_THREADS)" \
 	$(ROB_FRONTIER_FLAGS)
 rob_model_generate-event: private ROB_EVENT_ENV = WOLVRIX_GRHSIM_ELIDE_REDUNDANT_MASKS=1 \
 	WOLVRIX_GRHSIM_STANDALONE_SUPERNODE_MAX_LINES=8192 \
