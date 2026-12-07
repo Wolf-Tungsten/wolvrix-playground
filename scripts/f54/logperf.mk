@@ -185,3 +185,6 @@ include $(LOGPERF_SCRIPTS)/logperf-gsim.mk
 include $(LOGPERF_SCRIPTS)/logperf-r61.mk
 -include $(LOGPERF_SCRIPTS)/logperf-trace.mk
 include $(LOGPERF_SCRIPTS)/logperf-replay.mk
+include $(LOGPERF_SCRIPTS)/logperf-measure.mk
+include $(LOGPERF_SCRIPTS)/logperf-count.mk
+include $(LOGPERF_SCRIPTS)/logperf-r62-iteration.mk
