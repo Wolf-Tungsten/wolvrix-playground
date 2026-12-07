@@ -373,7 +373,7 @@ def resolve_flat_prefix(path: Path, *, top: str) -> tuple[bool, dict]:
 
 
 def run_event_staged(args) -> int:
-    from f54.emit import generate_from_existing_entry
+    from grhsim.emit import generate_from_existing_entry
 
     flat = Path(args.flat_grh_json).resolve()
     final = Path(args.grhsim_json).resolve()

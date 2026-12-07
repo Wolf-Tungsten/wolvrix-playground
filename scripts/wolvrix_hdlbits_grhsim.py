@@ -7,7 +7,7 @@ from pathlib import Path
 import wolvrix
 
 from grhsim_flow import checked, emit_cpp, finish_simulation_graph, store_checkpoint
-from f54.profile import profile_session
+from grhsim.profile import profile_session
 from wolvrix_xs_grhsim import default_flow_options
 
 

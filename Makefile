@@ -4567,14 +4567,14 @@ analyze_f29_name_collisions:
 		--unmatched-reasons "$(abspath $(F29_COLLISION_REASONS))" \
 		--output "$(abspath $(F29_COLLISION_WORK))" 2>&1 | tee "$(abspath $(F29_COLLISION_WORK))/analysis.log"
 
-include $(REPO_ROOT)/scripts/f54/simplify.mk
-include $(REPO_ROOT)/scripts/f54/partition.mk
-include $(REPO_ROOT)/scripts/f54/emit.mk
-include $(REPO_ROOT)/scripts/f54/runtime.mk
-include $(REPO_ROOT)/scripts/f54/reference.mk
-include $(REPO_ROOT)/scripts/f54/difftest.mk
-include $(REPO_ROOT)/scripts/f54/xiangshan.mk
-include $(REPO_ROOT)/scripts/f54/xiangshan-build.mk
-include $(REPO_ROOT)/scripts/f54/rob.mk
-include $(REPO_ROOT)/scripts/f54/logperf.mk
-include $(REPO_ROOT)/scripts/f54/provenance.mk
+include $(REPO_ROOT)/scripts/grhsim/simplify.mk
+include $(REPO_ROOT)/scripts/grhsim/partition.mk
+include $(REPO_ROOT)/scripts/grhsim/emit.mk
+include $(REPO_ROOT)/scripts/grhsim/runtime.mk
+include $(REPO_ROOT)/scripts/grhsim/reference.mk
+include $(REPO_ROOT)/scripts/grhsim/difftest.mk
+include $(REPO_ROOT)/scripts/grhsim/xiangshan.mk
+include $(REPO_ROOT)/scripts/grhsim/xiangshan-build.mk
+include $(REPO_ROOT)/scripts/grhsim/rob.mk
+include $(REPO_ROOT)/scripts/grhsim/logperf.mk
+include $(REPO_ROOT)/scripts/grhsim/provenance.mk

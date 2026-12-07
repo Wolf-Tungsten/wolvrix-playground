@@ -152,7 +152,7 @@ def read_pass_options(root, report):
 def script_arguments(root):
     options = set()
     for name in ("simplify", "partition", "emit", "reference"):
-        source = (root / f"scripts/f54/{name}.py").read_text(encoding="utf-8")
+        source = (root / f"scripts/grhsim/{name}.py").read_text(encoding="utf-8")
         options.update(re.findall(r'\.add_argument\(\s*"(--[a-z][a-z0-9-]*)"', source))
     xs = (root / "scripts/wolvrix_xs_grhsim.py").read_text(encoding="utf-8")
     for name, action in re.findall(
@@ -162,7 +162,7 @@ def script_arguments(root):
         if name.startswith("--") and "BooleanOptionalAction" in action:
             options.add("--no-" + name[2:])
     # These two drivers declare a short loop of related switches.
-    emit = (root / "scripts/f54/emit.py").read_text(encoding="utf-8")
+    emit = (root / "scripts/grhsim/emit.py").read_text(encoding="utf-8")
     switches = re.search(r"^GENERATION_SWITCHES\s*=\s*\{([^}]+)\}", emit, re.MULTILINE)
     if switches and 'add_argument(f"--{switch}"' in emit:
         options.update("--" + name for name in re.findall(r'"([a-z0-9-]+)"\s*:', switches[1]))
@@ -174,14 +174,14 @@ def script_arguments(root):
 
 
 def variable_names(root):
-    paths = [root / "Makefile", *sorted((root / "scripts/f54").glob("*.mk"))]
+    paths = [root / "Makefile", *sorted((root / "scripts/grhsim").glob("*.mk"))]
     makefiles = "\n".join(path.read_text(encoding="utf-8") for path in paths)
     variables = set(re.findall(r"\$\(([A-Z_][A-Z_0-9]*)\)", makefiles))
     variables.update(re.findall(r"^([A-Z_][A-Z_0-9]*)\s*[?:+]?=", makefiles, re.MULTILINE))
     # Includes emitted Makefile variables, environment knobs, and build macros.
     sources = [
         root / "wolvrix/lib/core/wolvrix.cpp",
-        root / "scripts/f54/emit.py",
+        root / "scripts/grhsim/emit.py",
         root / f"{TRANSFORM}/grhsim-emit/skeleton.cpp",
         *sorted((root / "wolvrix/lib/emit/grhsim-emit").glob("*.[ch]pp")),
     ]

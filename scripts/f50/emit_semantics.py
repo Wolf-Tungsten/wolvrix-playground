@@ -6,7 +6,7 @@ from pathlib import Path
 import wolvrix
 
 from grhsim_flow import checked, emit_cpp, run_pass
-from f54.profile import profile_session
+from grhsim.profile import profile_session
 
 
 def emit_fixture(source, output, capacity, partition_pass):
