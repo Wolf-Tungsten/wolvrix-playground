@@ -591,7 +591,8 @@ def main():
     parser.add_argument("--capacity", type=int, default=64)
     add_partition_options(parser)
     parser.add_argument("--max-function-ops", type=int, default=64)
-    parser.add_argument("--max-tu-functions", type=int, default=32)
+    parser.add_argument("--max-tu-functions", type=int, default=32,
+                        help="limit functions or activity tables per translation unit in the skeleton plan")
     parser.add_argument("--max-eval-rounds", type=int, default=256)
     parser.add_argument("--dispatch", choices=("switch", "straight"),
                         help="event-staged activity-word dispatch (default: switch)")

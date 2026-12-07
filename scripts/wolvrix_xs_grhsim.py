@@ -177,7 +177,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--simulation-model", choices=("single-clock", "event", "event-staged"),
                         help="select the FIRRTL execution model; checkpoints retain their model")
     parser.add_argument("--event-staged-max-function-ops", type=int, default=argparse.SUPPRESS)
-    parser.add_argument("--event-staged-max-tu-functions", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--event-staged-max-tu-functions", type=int, default=argparse.SUPPRESS,
+                        help="limit functions or activity tables per translation unit in the skeleton plan")
     parser.add_argument("--event-staged-fixed-cost", type=int, default=argparse.SUPPRESS,
                         help="fixed cost per event-staged supernode execution (default: 0)")
     parser.add_argument("--event-staged-boundary-cost", type=int,
