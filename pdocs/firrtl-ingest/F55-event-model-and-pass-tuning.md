@@ -86,11 +86,11 @@ simplify  →  model  →  partition（含放大型改写）  →  emit
 
 | 表 | 内容 | 文件 |
 | --- | --- | --- |
-| 化简规则表 | 化简段的每一条改写规则 | `F55-simplify-rules.md`（待建立） |
-| 分图规则表 | 分图段的每一条规则：合并、拆分、复制、写分组、放大型改写、排序 | `F55-partition-rules.md`（待建立） |
-| 发射规则表 | 每一条“什么样的图结构生成什么样的 C++”的规则 | `F55-emit-rules.md`（待建立） |
+| 化简规则表 | 化简段的每一条改写规则 | `wolvrix/docs/grhsim-rules/simplify-rules.md`（待建立） |
+| 分图规则表 | 分图段的每一条规则：合并、拆分、复制、写分组、放大型改写、排序 | `wolvrix/docs/grhsim-rules/partition-rules.md`（待建立） |
+| 发射规则表 | 每一条“什么样的图结构生成什么样的 C++”的规则 | `wolvrix/docs/grhsim-rules/emit-rules.md`（待建立） |
 
-三张表尚未建立。初始清单（把现有代码里的规则逐条登记）由后续的 Codex 轮次完成。
+三张表放在 `wolvrix/docs/grhsim-rules/` 目录下，随 `wolvrix` 子模块与代码一同提交。三张表尚未建立。初始清单（把现有代码里的规则逐条登记）由后续的 Codex 轮次完成。
 
 ### 4.1 各表的列
 
