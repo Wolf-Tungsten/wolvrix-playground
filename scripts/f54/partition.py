@@ -19,7 +19,7 @@ CHECKPOINT = "stage2.json"
 MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
-STEPS = ("cones", "coarsen", "partition", "duplicate", "order", "verify", "model")
+STEPS = ("cones", "coarsen", "partition", "duplicate", "order", "verify", "stats")
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 PARTITION_MODES = ("legacy", "equal", "adjacent", "graph")
 
@@ -86,7 +86,7 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
                             args.append(f"-decisions-output={work / DUPLICATE_DECISIONS}")
                     elif name == "verify" and checkpoint:
                         args.append(f"-checkpoint={work / CHECKPOINT}")
-                    elif name == "model":
+                    elif name == "stats":
                         args.append(f"-model-output={work / MODEL}")
                         if cross_node_values:
                             args.append("-cross-node-values")

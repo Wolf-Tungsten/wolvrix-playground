@@ -25,12 +25,18 @@ HDLBITS = ROOT / "testcase/hdlbits"
 F50_MAKEFILE = ROOT / "scripts/f50/semantics.mk"
 F50_FIXTURES = ROOT / "wolvrix/tests/emit/data/f50"
 MODELS = ("event", "event-staged")
-STEPS = ("local", "shape", "verify", "model", "skeleton", "emit")
+STEPS = ("local", "shape", "verify", "stats", "skeleton", "emit")
 GENERATION_SWITCHES = {
     "inline-limits": ("skeleton",),
     "activity-word-registers": ("shape", "skeleton"),
     "elide-perf-counters": ("shape", "skeleton"),
     "segment-large-supernodes": ("shape",),
+}
+# Keep the pass labels in the provenance records of model.json stable.
+PROVENANCE_PASS_NAMES = {
+    "grhsim-stage1-stats": "grhsim-stage1-model",
+    "grhsim-stage2-stats": "grhsim-stage2-model",
+    "grhsim-stage3-stats": "grhsim-stage3-model",
 }
 TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "cpp_lines",
                   "compile_wall_s", "compile_cpu_s", "test_driver_link_wall_s")
@@ -54,7 +60,7 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
             options = {
                 "shape": [f"-max-function-ops={args.max_function_ops}"],
                 "verify": [f"-checkpoint={output / 'stage3.json'}"] if checkpoint else [],
-                "model": [f"-model-output={output / 'model.json'}"],
+                "stats": [f"-model-output={output / 'model.json'}"],
                 "skeleton": [f"-max-function-ops={args.max_function_ops}",
                              f"-max-tu-functions={args.max_tu_functions}",
                              f"-max-eval-rounds={args.max_eval_rounds}"],
@@ -83,12 +89,13 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                         raise ValueError(f"FIRRTL provenance missing for {coverage['missing']} operations")
             if os.environ.get("F54_PROVENANCE") == "1" and not verify_only:
                 path = output / "model.json"
-                model = json.loads(path.read_text(encoding="utf-8"))
-                model["firrtl_provenance"] = [
-                    {"pass": step["pass"], **step["firrtl_provenance"]}
+                stats = json.loads(path.read_text(encoding="utf-8"))
+                stats["firrtl_provenance"] = [
+                    {"pass": PROVENANCE_PASS_NAMES.get(step["pass"], step["pass"]),
+                     **step["firrtl_provenance"]}
                     for step in (*provenance_passes, *passes) if "firrtl_provenance" in step
                 ]
-                simplify.write_json(path, model)
+                simplify.write_json(path, stats)
         timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)

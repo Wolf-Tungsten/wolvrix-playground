@@ -117,47 +117,37 @@ def read_input(session, source, top):
     require_success(session, "Read input")
 
 
-def optimization_loop(session, stage_pass, model_path):
-    def model_cost(iteration, after=None):
-        stage_pass("model", args=[f"-model-output={model_path}"], role="optimization-probe",
+def optimization_loop(session, stage_pass, stats_path):
+    def probe_stats(iteration, after=None):
+        stage_pass("stats", args=[f"-model-output={stats_path}"], role="optimization-probe",
                    iteration=iteration, after=after)
-        return json.loads(model_path.read_text(encoding="utf-8"))
 
-    normalized_model = model_cost(0)
-    baseline = normalized_model["c_op"]
+    probe_stats(0)
+    normalized_stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    track_provenance = os.environ.get("F54_PROVENANCE") == "1"
     iterations = []
     for iteration in range(1, MAX_OPTIMIZATION_ROUNDS + 1):
         accepted = False
-        cost = baseline
         edits = []
         for name in OPTIMIZATION_PASSES:
-            stage_pass(name, args=["-require-model-decrease"] if name == "eliminate" else [],
+            stage_pass(name, args=["-require-dead-operation"] if name == "eliminate" else [],
                        iteration=iteration)
             changed = session.history()[-1]["changed"]
-            previous = cost
-            state = None
-            if changed or name == "state":
-                model = model_cost(iteration, after=name)
-                cost = model["c_op"]
-                state = model.get("state") if name == "state" else None
-                if cost > previous or (changed and cost == previous and name not in ("cheapen", "state")):
-                    raise RuntimeError(f"Stage-one {name} exceeded its C_op budget")
-            if changed:
-                print(f"stage1 iteration {iteration} {name} C_op {previous:g} -> {cost:g}", flush=True)
-            edit = {"pass": name, "before": previous, "after": cost, "accepted": changed}
-            if state is not None:
-                edit["state"] = state
+            edit = {"pass": name, "accepted": changed}
+            if name == "state":
+                probe_stats(iteration, after=name)
+                state = json.loads(stats_path.read_text(encoding="utf-8")).get("state")
+                if state is not None:
+                    edit["state"] = state
+            elif changed and track_provenance:
+                stage_pass("stats", role="optimization-probe", iteration=iteration, after=name)
             edits.append(edit)
             accepted |= changed
-        if cost > baseline:
-            raise RuntimeError("Stage-one optimization increased C_op")
-        iterations.append({"iteration": iteration, "before": baseline, "after": cost,
-                           "accepted": accepted, "passes": edits})
+        iterations.append({"iteration": iteration, "accepted": accepted, "passes": edits})
         if not accepted:
-            return normalized_model, iterations, "fixed-point"
-        baseline = cost
-    print(f"stage1 iteration limit {MAX_OPTIMIZATION_ROUNDS} reached with C_op {baseline:g}", flush=True)
-    return normalized_model, iterations, "round-limit"
+            return normalized_stats, iterations, "fixed-point"
+    print(f"stage1 iteration limit {MAX_OPTIMIZATION_ROUNDS} reached", flush=True)
+    return normalized_stats, iterations, "round-limit"
 
 
 def elapsed_metrics(steps, wall_start, cpu_start, threads):
@@ -217,28 +207,28 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
                 run_pass(session, passes, PREFIX + name, DESIGN, threads, [*stage_args, *args], **details)
 
             checkpoint_path = work / CHECKPOINT
-            model = work / MODEL
+            stats = work / MODEL
             try:
                 if project_two_state:
                     stage_pass("project-two-state")
                 for name in ("import", "normalize", "activity"):
                     stage_pass(name)
-                normalized_model, iterations, stop_reason = optimization_loop(session, stage_pass, model)
-                timing["normalized_model"] = normalized_model
+                normalized_stats, iterations, stop_reason = optimization_loop(session, stage_pass, stats)
+                timing["normalized_model"] = normalized_stats
                 timing["optimization_iterations"] = iterations
                 timing["optimization_stop_reason"] = stop_reason
                 stage_pass("decode")
                 stage_pass("verify", args=[f"-checkpoint={checkpoint_path}"] if checkpoint else [])
-                stage_pass("model", args=[f"-model-output={model}"], role="final")
+                stage_pass("stats", args=[f"-model-output={stats}"], role="final")
             finally:
                 timing["stage1"] = elapsed_metrics(passes, stage_wall, stage_cpu, threads)
 
-            timing["model"] = json.loads(model.read_text(encoding="utf-8"))
+            timing["model"] = json.loads(stats.read_text(encoding="utf-8"))
             timing["operation_count"] = timing["model"]["operation_count"]
             if checkpoint:
                 checkpoint_path.replace(output / CHECKPOINT)
                 timing["checkpoint"] = str(output / CHECKPOINT)
-            model.replace(output / MODEL)
+            stats.replace(output / MODEL)
             timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)
@@ -368,22 +358,22 @@ def check_checkpoint_replay(source, top, output, threads):
         summary["body_operation_count"] = len(bodies[0]["ops"])
 
         replay_checkpoint = output / CHECKPOINT
-        replay_model = output / MODEL
+        replay_stats = output / MODEL
         pass_args = [f"-top={top}", f"-threads={threads}"]
         with wolvrix.Session() as session:
             measure(summary["passes"], "read-grh", 1, lambda: read_input(session, checkpoint, top))
             run_pass(session, summary["passes"], PREFIX + "verify", DESIGN, threads,
                      [*pass_args, f"-checkpoint={replay_checkpoint}"])
-            run_pass(session, summary["passes"], PREFIX + "model", DESIGN, threads,
-                     [*pass_args, f"-model-output={replay_model}"])
+            run_pass(session, summary["passes"], PREFIX + "stats", DESIGN, threads,
+                     [*pass_args, f"-model-output={replay_stats}"])
         summary["same_checkpoint"] = checkpoint.read_bytes() == replay_checkpoint.read_bytes()
-        summary["same_model"] = result["model"] == json.loads(replay_model.read_text(encoding="utf-8"))
+        summary["same_model"] = result["model"] == json.loads(replay_stats.read_text(encoding="utf-8"))
         summary["success"] = summary["same_checkpoint"] and summary["same_model"]
         if not summary["success"]:
-            raise RuntimeError("Checkpoint replay changed the serialized graph or model")
+            raise RuntimeError("Checkpoint replay changed the serialized graph or statistics")
     finally:
         write_json(output / "summary.json", summary)
-    print("Fixed-point checkpoint replay preserved graph and model", flush=True)
+    print("Fixed-point checkpoint replay preserved graph and statistics", flush=True)
 
 
 def main():
