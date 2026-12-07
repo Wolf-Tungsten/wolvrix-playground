@@ -18,6 +18,7 @@ import wolvrix
 SIMULATION_MODEL = "event-staged"
 DESIGN = "design.main"
 PREFIX = "grhsim-simplify-"
+STATIC_ACTIVITY_PASS = "grhsim-guide-static-activity"
 # Preserve the pass labels stored in timing and provenance JSON.
 REPORT_PASS_PREFIXES = {
     "grhsim-simplify-": "grhsim-stage1-",
@@ -88,7 +89,7 @@ def run_pass(session, steps, name, design, threads, args, **details):
                     print(diagnostic["text"], flush=True)
         require_success(session, name)
 
-    report_name = name
+    report_name = "grhsim-stage1-activity" if name == STATIC_ACTIVITY_PASS else name
     for current, recorded in REPORT_PASS_PREFIXES.items():
         if name.startswith(current):
             report_name = recorded + name[len(current):]
@@ -211,8 +212,9 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
             try:
                 if project_two_state:
                     stage_pass("project-two-state")
-                for name in ("import", "normalize", "activity"):
-                    stage_pass(name)
+                stage_pass("import")
+                stage_pass("normalize")
+                run_pass(session, passes, STATIC_ACTIVITY_PASS, DESIGN, threads, stage_args)
                 normalized_stats, iterations, stop_reason = optimization_loop(session, stage_pass, stats)
                 timing["normalized_model"] = normalized_stats
                 timing["optimization_iterations"] = iterations
