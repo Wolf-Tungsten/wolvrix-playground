@@ -89,11 +89,16 @@ def run_pass(session, steps, name, design, threads, args, **details):
                     print(diagnostic["text"], flush=True)
         require_success(session, name)
 
-    report_name = "grhsim-stage1-activity" if name == STATIC_ACTIVITY_PASS else name
-    for current, recorded in REPORT_PASS_PREFIXES.items():
-        if name.startswith(current):
-            report_name = recorded + name[len(current):]
-            break
+    report_name = name
+    if name == STATIC_ACTIVITY_PASS:
+        report_name = "grhsim-stage1-activity"
+    elif name == "grhsim-partition-local":
+        report_name = "grhsim-stage3-local"
+    else:
+        for current, recorded in REPORT_PASS_PREFIXES.items():
+            if name.startswith(current):
+                report_name = recorded + name[len(current):]
+                break
     measure(steps, name, threads, action, report_name=report_name, **details)
     if os.environ.get("F54_PROVENANCE") == "1":
         top = next((arg.removeprefix("-top=") for arg in args if arg.startswith("-top=")), None)
