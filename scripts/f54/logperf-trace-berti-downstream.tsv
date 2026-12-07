@@ -1,0 +1,14 @@
+name	width	expression	classification	evidence
+perfCnt_bore_8519	1	c:1:0	constant	F49 SimTop.fir:8099924-8099928 and 8103800-8103802 disable Berti. Line 8097205 propagates that enable to NewTrainFilter. Lines 8083145-8083180 default trainReq.valid low with every assignment gated by enable. The expression at 8083266 feeds the probe at 8083371.
+perfCnt_bore_8616	1	c:1:0	constant	The disabled trainReq.valid from perfCnt_bore_8519 gates demandMiss and demandPfHit at F49 SimTop.fir:8098589-8098593. The HistoryTable access-valid probe is their OR.
+perfCnt_bore_8617	1	c:1:0	constant	The HistoryTable replacement probe is gated by io.access.valid. F49 SimTop.fir:8098591-8098593 derives it from disabled demandMiss and demandPfHit.
+perfCnt_bore_8628	1	c:1:0	constant	F49 SimTop.fir:8098607-8098609 disables DeltaTable training with Berti enable. The prefetch valid has a zero default at 8094716 and its only override at 8095361 is inside the train-valid condition of 8094721.
+perfCnt_bore_8635	1	c:1:0	constant	The disabled DeltaTable train-valid from perfCnt_bore_8628 prevents the only assignment of one to stat_prefetch_isEntryHit under 8094721 at F49 SimTop.fir:8094986. Its default is zero at 8084429.
+perfCnt_bore_8636	1	c:1:0	constant	F49 SimTop.fir:8098620 forwards the zero DeltaTable prefetch valid to prefetchBuffer.io.srcReq.valid. Line 8096162 drives the request-fire probe with this valid.
+perfCnt_bore_8637	1	c:1:0	constant	The disabled prefetchBuffer request-fire from perfCnt_bore_8636 gates the update probe at F49 SimTop.fir:8096264.
+perfCnt_bore_8638	1	c:1:0	constant	The disabled prefetchBuffer request-fire from perfCnt_bore_8636 gates the allocation probe at F49 SimTop.fir:8096266.
+perfCnt_bore_8648	1	c:1:0	constant	F49 SimTop.fir:8098589 gates the demandMiss probe with the disabled NewTrainFilter trainReq.valid from perfCnt_bore_8519.
+perfCnt_bore_8649	1	c:1:0	constant	F49 SimTop.fir:8098591 gates the demandPfHit probe with the disabled NewTrainFilter trainReq.valid from perfCnt_bore_8519.
+perfCnt_bore_8652	1	c:1:0	constant	The disabled demandPfHit from perfCnt_bore_8649 gates the history-table learning probe with search response valid.
+perfCnt_bore_8653	1	c:1:0	constant	The disabled demandMiss and DeltaTable prefetch valid from perfCnt_bore_8648 and perfCnt_bore_8628 gate this prefetch probe.
+perfCnt_bore_8654	1	c:1:0	constant	The disabled demandPfHit and DeltaTable prefetch valid from perfCnt_bore_8649 and perfCnt_bore_8628 gate this prefetch probe.

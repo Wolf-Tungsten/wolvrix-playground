@@ -1,0 +1,58 @@
+name	width	classification	expression	evidence
+perfCnt_bore_1292	1	constant	c:1:0	F49 SimTop.fir:1655625 Ftq drives second fetch valid to zero through Frontend:1716571. Ifu:1606143-1606154,1608186-1608192,1613875-1613881 hold the second-valid stages at zero after reset. Ifu:1619006-1619008 updates wbSecondValid at every wbValid-producing wbEnable. IfuPerfAnalysis:1598940-1598954 gates the second-fetch fault flags with wbValid and wbSecondValid.
+perfCnt_bore_1293	1	constant	c:1:0	Same second-fetch valid chain as perfCnt_bore_1292. IfuPerfAnalysis:1598943-1598945 gates JALR fault.
+perfCnt_bore_1294	1	constant	c:1:0	Same second-fetch valid chain as perfCnt_bore_1292. IfuPerfAnalysis:1598946-1598948 gates return fault.
+perfCnt_bore_1296	1	constant	c:1:0	Same second-fetch valid chain as perfCnt_bore_1292. IfuPerfAnalysis:1598949-1598951 gates non-CFI fault.
+perfCnt_bore_1297	1	constant	c:1:0	Same second-fetch valid chain as perfCnt_bore_1292. IfuPerfAnalysis:1598952-1598954 gates invalid-taken fault.
+perfCnt_bore_1489	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:1697939-1697943 computes result_ok_0 AND portTranslateEnable_0 AND r. ICachePrefetchPipe:1035180 invalidates io.itlb.req.bits.debug.isFirstIssue. Historical TLB.sv removes r and its first-issue counter input. Zero is the historical two-state concretization of the invalid source.
+perfCnt_bore_1491	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:1697945-1697950 computes result_ok_0 AND portTranslateEnable_0 AND miss_read_0 AND r_1. Same invalid first-issue input as perfCnt_bore_1489. The similar non-first-issue perfCnt_bore_1492 still exists in the historical RTL.
+perfCnt_bore_6535	1	constant	c:1:0	F49 SimTop.fir:6866411,6866542-6866552 StreamMonitor depth is assigned 32 on both branches and on reset. Bin 1 equality is false.
+perfCnt_bore_6536	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 2 equality is false.
+perfCnt_bore_6537	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 4 equality is false.
+perfCnt_bore_6538	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 8 equality is false.
+perfCnt_bore_6539	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 16 equality is false.
+perfCnt_bore_6540	1	constant	c:1:1	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 32 equality is true.
+perfCnt_bore_6541	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 64 equality is false.
+perfCnt_bore_6542	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 128 equality is false.
+perfCnt_bore_6543	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 256 equality is false.
+perfCnt_bore_6544	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 512 equality is false.
+perfCnt_bore_6545	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 1024 equality is false.
+perfCnt_bore_6546	1	constant	c:1:0	Same StreamMonitor depth assignment as perfCnt_bore_6535. Bin 2048 equality is false.
+perfCnt_bore_6562	1	constant	c:1:0	F49 SimTop.fir:6866643,6866774-6866784 StrideMonitor depth is assigned 32 on both branches and on reset. Bin 1 equality is false.
+perfCnt_bore_6563	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 2 equality is false.
+perfCnt_bore_6564	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 4 equality is false.
+perfCnt_bore_6565	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 8 equality is false.
+perfCnt_bore_6566	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 16 equality is false.
+perfCnt_bore_6567	1	constant	c:1:1	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 32 equality is true.
+perfCnt_bore_6568	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 64 equality is false.
+perfCnt_bore_6569	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 128 equality is false.
+perfCnt_bore_6570	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 256 equality is false.
+perfCnt_bore_6571	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 512 equality is false.
+perfCnt_bore_6572	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 1024 equality is false.
+perfCnt_bore_6573	1	constant	c:1:0	Same StrideMonitor depth assignment as perfCnt_bore_6562. Bin 2048 equality is false.
+perfCnt_bore_6607	1	constant	c:1:0	F49 SimTop.fir:6942008,6942388-6942390,6942883-6942885. Way prediction is disabled. The response fire qualifies the zero captured by the s1_fire-gated prediction failure register.
+perfCnt_bore_6627	1	constant	c:1:0	Same disabled predictor path as perfCnt_bore_6607 for load port 1. F49 SimTop.fir:6943671,6944051-6944053,6944548.
+perfCnt_bore_6647	1	constant	c:1:0	Same disabled predictor path as perfCnt_bore_6607 for load port 2. F49 SimTop.fir:6945334,6945714-6945716,6946211.
+perfCnt_bore_7376	1	constant	c:1:0	F49 SimTop.fir:7170623,7172339,8128346. LoadUnit_0 fast-replay output delayedLoadError is hardwired zero and loops into fast_rep_in. A valid fast replay captures that zero before it can count, per 7168761-7168764.
+perfCnt_bore_7438	1	constant	c:1:0	Same fast replay feedback path as perfCnt_bore_7376 for LoadUnit_1. F49 SimTop.fir:7179259,7180975,8129102.
+perfCnt_bore_7500	1	constant	c:1:0	Same fast replay feedback path as perfCnt_bore_7376 for LoadUnit_2. F49 SimTop.fir:7187895,7189611,8129618.
+perfCnt_bore_7695	1	constant	c:1:0	F49 SimTop.fir modules StorePfWrapper and Serializer. Both serializer enqueue valids are ANDed with zero. All 12 request valid registers reset to zero and only set on enqueue, so the output fire stays low.
+perfCnt_bore_7696	1	constant	c:1:0	Same disabled serializer as perfCnt_bore_7695. F49 SimTop.fir:7751177-7751199 counts the 12 reset-zero request valids and tests whether the queue is full.
+perfCnt_bore_7699	1	constant	c:1:0	F49 SimTop.fir modules StorePfWrapper, StorePrefetchBursts and PrefetchBurstGenerator. Disabled serializer leaves the store count at reset zero, so the count threshold for burst alloc never fires. Both burst entry valids stay zero and full stays low.
+perfCnt_bore_7700	2	constant	c:2:0	Same no-allocation invariant as perfCnt_bore_7699. The population count of the burst entry valids is zero.
+perfCnt_bore_7701	2	constant	c:2:0	Same no-allocation invariant as perfCnt_bore_7699. Neither output can assert valid, so the sum of both ready/valid handshake bits is zero.
+perfCnt_bore_8052	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:7997443-7997447 computes result_ok_0 AND portTranslateEnable_0 AND r. MemBlock:8128204 connects this port to io.l2_tlb_req. L2Top:8432311 invalidates req.bits.debug.isFirstIssue and 8432331-8432336 only connect other fields. Historical TLBNonBlock_2.sv removes r and the first-issue input.
+perfCnt_bore_8054	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:7997449-7997454 computes result_ok_0 AND portTranslateEnable_0 AND miss_read_0 AND r_1 with the same invalid first-issue source as perfCnt_bore_8052. The non-first-issue perfCnt_bore_8055 remains in the historical RTL.
+perfCnt_bore_8662	1	constant	c:1:0	F49 SimTop.fir:8105237-8105241 ties L2 pipeline output ready to one. Both Queue1 L2 stages set enq.ready to one when deq.ready is one (8098954-8098955 and preceding Queue1_L2PrefetchReq module). Readiness propagates backward through Pipeline_1. Arbiter port 0 has highest priority and inherits output ready, so its valid AND NOT ready probe is zero.
+perfCnt_bore_8668	1	constant	c:1:0	Same ready propagation as perfCnt_bore_8662 through all four Queue1 L3 stages in Pipeline_2. F49 SimTop.fir:8098982-8099220,8105245-8105249 ties L3 output ready to one.
+x1_bore_457	1	constant	c:1:0	F49 SimTop.fir:3385887,3779274-3779282,3110115. Dispatch hardwires slot 0 replayInst to zero. CtrlBlock captures it before asserting the registered enqueue valid. ROB gates the assertion with canEnqueue.
+x1_bore_458	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 1. F49 SimTop.fir:3385961,3779440,3110206.
+x1_bore_459	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 2. F49 SimTop.fir:3386035,3779600,3110297.
+x1_bore_460	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 3. F49 SimTop.fir:3386109,3779760,3110388.
+x1_bore_461	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 4. F49 SimTop.fir:3386183,3779920,3110479.
+x1_bore_462	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 5. F49 SimTop.fir:3386257,3780080,3110570.
+x1_bore_463	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 6. F49 SimTop.fir:3386331,3780240,3110661.
+x1_bore_464	1	constant	c:1:0	Same dispatch/capture/valid chain as x1_bore_457 for slot 7. F49 SimTop.fir:3386405,3780400,3110752.
+x1_bore_604	1	constant	c:1:0	F49 SimTop.fir:7094580-7094582 hardwires l1eccError to zero. At 7098201-7098239 the response register captures a zero ECC flag. Its valid register is reset and enabled by the same capture (7090285-7090294). The gated l1eccFlush at 7114422 is therefore zero throughout the trace.
+x1_bore_605	1	constant	c:1:0	F49 SimTop.fir:7095098-7095100 hardwires l0eccError to zero. At 7098214-7098239 the response register captures a zero ECC flag. Its valid register is reset and enabled by the same capture (7090295-7090303). The gated l0eccFlush at 7114423 is therefore zero throughout the trace.
+x1_bore_802	1	constant	c:1:0	F49 SimTop.fir:8128519 connects DTLB requester 0 to LoadUnit_0.io.tlb. Its response ready is literal one at 7168841. The x1 probe compares the ready signal to zero.

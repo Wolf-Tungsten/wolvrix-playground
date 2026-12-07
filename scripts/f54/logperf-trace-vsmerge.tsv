@@ -1,0 +1,5 @@
+name	width	classification	expression	evidence
+x1_bore_646	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:8139802 and 7216349 trace to _T_67, gated by fromPipeline[1].valid at 7214642. MemBlock:8133045 invalidates this valid and supplies no connection. The historical MemBlock.sv VSMergeBufferImp instance at 23160, its module interface, and FST omit pipeline 1. Its two-state reference log gate is absent.
+x1_bore_647	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:8139803 and 7216350 trace to _T_71, gated by the same invalid fromPipeline[1].valid at 7214654. The historical VSMergeBufferImp pipeline-1 log gate is absent.
+x1_bore_650	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:8139806 and 7219449 trace to _T_67, gated by fromPipeline[1].valid at 7217742. MemBlock:8133517 invalidates this valid and supplies no connection. The historical independent VSMergeBufferImp_1 was merged into VSMergeBufferImp with no pipeline-1 port or log gate.
+x1_bore_651	1	reference_invalid_zero	c:1:0	F49 SimTop.fir:8139807 and 7219450 trace to _T_71, gated by the same invalid fromPipeline[1].valid at 7217754. Historical reference keeps pipeline 0 only.

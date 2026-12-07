@@ -182,4 +182,6 @@ logperf_regression:
 	    exit $$status
 
 include $(LOGPERF_SCRIPTS)/logperf-gsim.mk
+include $(LOGPERF_SCRIPTS)/logperf-r61.mk
 -include $(LOGPERF_SCRIPTS)/logperf-trace.mk
+include $(LOGPERF_SCRIPTS)/logperf-replay.mk
