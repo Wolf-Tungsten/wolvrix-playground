@@ -26,23 +26,28 @@ def prepare_event(model):
     """Count changed persistent combinational results at native change probes."""
     api = model / "grhsim_LogPerfEndpoint_api.cpp"
     source = api.read_text()
-    source = replace_once(source, "{1, f54_count_exec_.size(), evals / stride,",
-                          "{2, f54_count_exec_.size(), evals / stride,")
-    source = replace_once(source, "f54_count_transitions_};",
-                          "f54_count_transitions_, f54_count_publications_};")
+    # The historical workflows can also instrument models from a frozen build.
+    prefix = "grh" if "{1, grh_count_exec_.size(), evals / stride," in source else "f54"
+    counter = f"{prefix}_count_"
+    source = replace_once(source, f"{{1, {counter}exec_.size(), evals / stride,",
+                          f"{{2, {counter}exec_.size(), evals / stride,")
+    source = replace_once(source, f"{counter}transitions_}};",
+                          f"{counter}transitions_, {counter}publications_}};")
     api.write_text(source)
 
     header = model / "grhsim_LogPerfEndpoint_internal.hpp"
     source = header.read_text()
-    source = replace_once(source, "f54_count_attempts_{}, f54_count_transitions_{};",
-                          "f54_count_attempts_{}, f54_count_transitions_{}, f54_count_publications_{};")
+    source = replace_once(source, f"{counter}attempts_{{}}, {counter}transitions_{{}};",
+                          f"{counter}attempts_{{}}, {counter}transitions_{{}}, {counter}publications_{{}};")
     header.write_text(source)
 
     # The first two forms appear only on combinational result stores. The third
     # also appears on state writes, which lack a nearby `next` declaration.
+    mask_probe = "f54_count_changed |= change_mask != 0;"
+    decode_probe = "const auto publish = [&](std::size_t row, std::uint8_t value) {"
     patterns = (
-        ("f54_count_changed |= change_mask != 0;", "f54_count_publications_ += change_mask != 0;"),
-        ("const auto publish = [&](std::size_t row, std::uint8_t value) {", "++f54_count_publications_;"),
+        (mask_probe, f"{counter}changed |= change_mask != 0;", f"{counter}publications_ += change_mask != 0;"),
+        (decode_probe, decode_probe, f"++{counter}publications_;"),
     )
     probes = Counter()
     for path in model.glob("grhsim_LogPerfEndpoint_tu*.cpp"):
@@ -51,27 +56,27 @@ def prepare_event(model):
         previous = []
         for line in statements:
             stripped = line.strip()
-            if stripped == "f54_count_exec_.fill(0);":
-                result.append(line.replace(stripped, "f54_count_publications_ = 0;"))
+            if stripped == f"{counter}exec_.fill(0);":
+                result.append(line.replace(stripped, f"{counter}publications_ = 0;"))
                 probes["initialization"] += 1
-            if stripped.startswith("f54_count_changed |= next != "):
-                result.append(line.replace("f54_count_changed |= ", "f54_count_publications_ += "))
+            if stripped.startswith(f"{counter}changed |= next != "):
+                result.append(line.replace(f"{counter}changed |= ", f"{counter}publications_ += "))
                 probes["plain_result"] += 1
-            if (stripped == "f54_count_changed = true;" and len(previous) >= 2
+            if (stripped == f"{counter}changed = true;" and len(previous) >= 2
                     and previous[-1].startswith("if (next != ")
                     and previous[-2].startswith("const auto& next = ")):
-                result.append(line.replace(stripped, "++f54_count_publications_;"))
+                result.append(line.replace(stripped, f"++{counter}publications_;"))
                 probes["guarded_result"] += 1
             result.append(line)
-            for statement, addition in patterns:
+            for label, statement, addition in patterns:
                 if stripped == statement:
                     result.append(line.replace(stripped, addition))
-                    probes[statement] += 1
+                    probes[label] += 1
             if stripped and not stripped.startswith("#line "):
                 previous = [*previous[-1:], stripped]
         if result != statements:
             path.write_text("".join(result))
-    if probes["initialization"] != 1 or not probes[patterns[0][0]]:
+    if probes["initialization"] != 1 or not probes[mask_probe]:
         raise ValueError(f"missing expected staged publication probes: {probes}")
     (model / "dynamic-count-publications.json").write_text(json.dumps(probes, indent=2) + "\n")
 

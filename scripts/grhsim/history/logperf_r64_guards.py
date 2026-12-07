@@ -5,10 +5,10 @@ from pathlib import Path
 import re
 
 
-ENTER = re.compile(r"\+\+f54_count_exec_\[(\d+)\];")
-EXIT = re.compile(r"f54_count_changed_\[(\d+)\] \+= f54_count_changed;")
+ENTER = re.compile(r"\+\+(?:grh|f54)_count_exec_\[(\d+)\];")
+EXIT = re.compile(r"(?P<prefix>grh|f54)_count_changed_\[\d+\] \+= (?P=prefix)_count_changed;")
 SEGMENT = re.compile(r"\bImpl::compute_node_(\d+)_segment_\w+\(")
-FRAME_ENABLE = re.compile(r"if \(frame\.f54_write_enabled_\d+\) \{")
+FRAME_ENABLE = re.compile(r"if \(frame\.(?:grh|f54)_write_enabled_\d+\) \{")
 
 
 def summarize(model: Path, counts: Path, cycles: int):
@@ -48,7 +48,8 @@ def summarize(model: Path, counts: Path, cycles: int):
                     continue
                 control = None
                 if statement.startswith("if (") and statement.endswith(" {"):
-                    if statement.startswith(("if (next !=", "if (f54_runtime::stateDiffers")):
+                    if statement.startswith(("if (next !=", "if (grh_runtime::stateDiffers",
+                                             "if (f54_runtime::stateDiffers")):
                         control = "change"
                     elif FRAME_ENABLE.fullmatch(statement):
                         control = "frame"

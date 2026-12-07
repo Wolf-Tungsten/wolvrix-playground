@@ -10,8 +10,9 @@ import re
 
 PREFIX = "TOP.SimTop.logEndpoint."
 REGISTER = re.compile(r"^    reg(?:reset)? (\w+) : [US]Int<(\d+)>")
-DUMP = re.compile(r'f54_runtime::dump\(stream, "(\w+)", '
-                  r'f54_runtime::arg\(f54_state_0\[(\d+)\], (\d+), (?:false|true)\)\);')
+DUMP = re.compile(r'(?P<prefix>grh|f54)_runtime::dump\(stream, "(?P<name>\w+)", '
+                  r'(?P=prefix)_runtime::arg\((?P=prefix)_state_0\[(?P<offset>\d+)\], '
+                  r'(?P<width>\d+), (?:false|true)\)\);')
 
 
 def main() -> None:
@@ -32,10 +33,8 @@ def main() -> None:
     for source in sorted(args.staged_model.glob("grhsim_LogPerfEndpoint_tu*.cpp")):
         with source.open() as stream:
             for line in stream:
-                if 'f54_runtime::dump(stream, "' not in line:
-                    continue
                 if match := DUMP.search(line):
-                    name, offset, width = match.groups()
+                    name, offset, width = match.group("name", "offset", "width")
                     if name in storage:
                         raise ValueError(f"duplicate staged state name {name}")
                     storage[name] = (int(offset), int(width))

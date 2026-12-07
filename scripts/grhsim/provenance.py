@@ -50,8 +50,11 @@ GSIM_FILE = re.compile(r"^\w+\d+\.cpp$")
 OVERHEAD = {"schedule", "dispatch", "scheduler", "dispatch_schedule", "boundary",
             "boundary_compare_store", "activation", "activity", "active_bit", "call",
             "function", "function_prologue_call"}
-VIRTUAL_SOURCE = "f54_provenance.fir"
-COMPACT_PROVENANCE = b"schema\tf54-compact-v1\n"
+VIRTUAL_SOURCE = "grhsim_provenance.fir"
+COMPACT_PROVENANCE = b"schema\tgrhsim-emit-compact-v1\n"
+LEGACY_VIRTUAL_SOURCE = "f54_provenance.fir"
+LEGACY_COMPACT_PROVENANCE = b"schema\tf54-compact-v1\n"
+VIRTUAL_SOURCES = {VIRTUAL_SOURCE, LEGACY_VIRTUAL_SOURCE}
 COMPACT_SITE = Struct("<III")
 METRICS = ("static_instructions", "static_bytes", "instructions_per_cycle", "cpu_cycles_per_cycle")
 MODEL_CATEGORIES = ("source", "module_source", "synthetic", "model_unmapped", "model_compiler_glue")
@@ -63,13 +66,14 @@ OPERAND = re.compile(rb",\s*(?![^()]*\))")
 STACK_OPERAND = re.compile(rb"(?:-?0x[0-9a-f]+)?\(%rsp\)$")
 STACK_ADJUST = re.compile(rb"(?:add|sub|and)q\s+\$[^,]+,\s*%rsp$")
 FIXED_MEMORY = re.compile(rb"(?P<offset>-?0x[0-9a-f]+)?\((?P<base>%r[a-z0-9]+)\)$")
-STORAGE_REFERENCE = re.compile(r"\b(f54_(?:storage|state)_\d+)\[(\d+)\](?:\[(\d+)\])?")
-CPP_MARK = re.compile(r'^#line (\d+) "f54_provenance\.fir"$')
+STORAGE_REFERENCE = re.compile(r"\b((?:grh|f54)_(?:storage|state)_\d+)\[(\d+)\](?:\[(\d+)\])?")
+CPP_MARK = re.compile(r'^#line (\d+) "(?:grhsim|f54)_provenance\.fir"$')
 STORAGE_DECLARATION = re.compile(r"^\s*(\S.*) (\w+)(?:\{.*\})?;$")
 BITINT_TYPE = re.compile(r"(?:unsigned )?_BitInt\((\d+)\)$")
 FIXED_WIDTH_TYPE = re.compile(r"std::u?int(8|16|32|64)_t$")
 VECTOR_REGISTER = re.compile(rb"%(xmm|ymm|zmm)\d+(?:\s*\{.*\})?$")
-LOCAL_VALUE = re.compile(r"\bf54_l_\d+\b")
+LOCAL_VALUE = re.compile(r"\b(?:grh|f54)_l_\d+\b")
+LOCAL_LOAD = re.compile(r"\b(?:grh|f54)_load_\d+\b")
 ZERO_MASKED_VECTOR = re.compile(rb"(%(?:xmm|ymm|zmm)\d+)\s*\{(%k\d+)\}\s*\{z\}$")
 
 
@@ -164,7 +168,7 @@ class StorageLayout:
                 except ValueError:
                     break
                 position = align_up(position, alignment)
-                if field.startswith(("f54_storage_", "f54_state_")):
+                if field.startswith(("grh_storage_", "grh_state_", "f54_storage_", "f54_state_")):
                     self.fields[field] = position, strides
                 position += size
 
@@ -241,7 +245,7 @@ class IndexedOrigins:
             self.data = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
         self.header = self.data.readline().decode().rstrip("\n").split("\t")
         if self.header[0] == "line":
-            self.file = VIRTUAL_SOURCE
+            self.file = LEGACY_VIRTUAL_SOURCE
             self.line_column = 0
         elif self.header[:2] == ["virtual_file", "virtual_line"]:
             first_field_end = self.data.find(b"\t", self.data.tell())
@@ -424,16 +428,19 @@ class ProvenanceMap:
     def __init__(self, path, sites=None, node_counts=None, indexed=False):
         self.entries = {}
         with path.open("rb") as stream:
-            compact = stream.readline() == COMPACT_PROVENANCE
+            schema = stream.readline()
+        self.virtual_source = VIRTUAL_SOURCE if schema == COMPACT_PROVENANCE else LEGACY_VIRTUAL_SOURCE
+        compact = schema in (COMPACT_PROVENANCE, LEGACY_COMPACT_PROVENANCE)
         self.compact = CompactOrigins(path.with_name("provenance"), sites) if compact else None
         if self.compact:
-            self.entries[VIRTUAL_SOURCE] = self.compact
+            self.entries[self.virtual_source] = self.compact
         elif indexed:
             entries = IndexedOrigins(path)
+            self.virtual_source = entries.file
             self.entries[entries.file] = entries
         else:
             for row in tsv_rows(path):
-                virtual_file = Path(row.get("virtual_file") or VIRTUAL_SOURCE).name
+                virtual_file = Path(row.get("virtual_file") or self.virtual_source).name
                 virtual_line = int(row.get("virtual_line") or row["line"])
                 entries = self.entries.setdefault(virtual_file, {})
                 if virtual_line in entries:
@@ -466,10 +473,10 @@ class ProvenanceMap:
                     raw_file = raw_file.decode()
                 self.function_files[function] = sys.intern(raw_file)
                 line = int(raw_line)
-                origin = self.at(VIRTUAL_SOURCE, line)
+                origin = self.at(self.virtual_source, line)
                 if function and origin and origin.purpose == "call":
                     origin = replace(origin, generated_file=raw_file, generated_line=int(cpp_line))
-                    self.functions[function] = (origin, (VIRTUAL_SOURCE, line))
+                    self.functions[function] = (origin, (self.virtual_source, line))
         self.dispatch = defaultdict(dict)
         dispatch = path.with_name("provenance-dispatch.tsv")
         if dispatch.is_file():
@@ -501,7 +508,7 @@ class ProvenanceMap:
         if not matching:
             return ()
         return tuple((node, line, origin) for node, line in matching.items()
-                     if (origin := self.at(VIRTUAL_SOURCE, line)) and origin.line)
+                     if (origin := self.at(self.virtual_source, line)) and origin.line)
 
     @lru_cache(maxsize=32)
     def compute_batch_words(self, filename):
@@ -538,7 +545,7 @@ class ProvenanceMap:
             origin = replace(origin, generated_file=location.generated_file, generated_line=location.generated_line,
                              node="")
             return origin, site
-        return replace(origin, node=""), (VIRTUAL_SOURCE, line)
+        return replace(origin, node=""), (self.virtual_source, line)
 
     @lru_cache(maxsize=2)
     def storage_sites(self, file):
@@ -560,7 +567,7 @@ class ProvenanceMap:
                     pending_loads.clear()
                     local_reductions.clear()
                     continue
-                origin = self.at(VIRTUAL_SOURCE, virtual_line)
+                origin = self.at(self.virtual_source, virtual_line)
                 if not origin or not origin.line or not function:
                     continue
                 assignment = GSIM_ASSIGNMENT.search(code)
@@ -594,12 +601,12 @@ class ProvenanceMap:
                         continue
                     write = assignment and reference.start() < assignment.start()
                     if not write and origin.purpose == "persistent_load" and assignment:
-                        if local.startswith("f54_load_"):
+                        if LOCAL_LOAD.fullmatch(local):
                             pending_loads[local] = (offset, width, virtual_line)
                     target = references[function][offset][write is not None and bool(write)]
                     target[width].add(virtual_line)
-                if origin.purpose in ("operation", "boundary", "array_memory") and "f54_load_" in code:
-                    for local in re.findall(r"\bf54_load_\d+", code):
+                if origin.purpose in ("operation", "boundary", "array_memory") and pending_loads:
+                    for local in LOCAL_LOAD.findall(code):
                         if local in pending_loads:
                             offset, width, line = pending_loads[local]
                             sources = references[function][offset][0][width]
@@ -611,7 +618,7 @@ class ProvenanceMap:
         if function not in self.function_files:
             return ()
         _, reductions = self.storage_sites(self.function_files[function])
-        return tuple(self.at(VIRTUAL_SOURCE, contributor)
+        return tuple(self.at(self.virtual_source, contributor)
                      for contributor in sorted(reductions.get(function, {}).get(line, ())))
 
     def vector_storage_origins(self, symbol, origin, opcode, operands, model_base=b"%rdi"):
@@ -651,7 +658,7 @@ class ProvenanceMap:
             cursor += element
         if cursor != offset + width or len(matched) < 2:
             return ()
-        origins = tuple(self.at(VIRTUAL_SOURCE, line) for line in sorted(matched))
+        origins = tuple(self.at(self.virtual_source, line) for line in sorted(matched))
         if not any((candidate.module, candidate.file, candidate.line) == (origin.module, origin.file, origin.line)
                    for candidate in origins):
             return ()
@@ -667,7 +674,7 @@ class ProvenanceMap:
         if self.sites:
             for row in tsv_rows(self.sites):
                 if row["node"]:
-                    origin = self.at(VIRTUAL_SOURCE, int(row["line"]))
+                    origin = self.at(self.virtual_source, int(row["line"]))
                     if origin:
                         yield origin, row["node"]
             return
@@ -970,14 +977,15 @@ def category(origin, file, section, symbol):
     if section.startswith(".plt") or section in (".init", ".fini"):
         return "compiler_glue"
     lower_file, lower_symbol = file.lower(), symbol.lower()
-    if ("f54_runtime" in lower_symbol or lower_file.endswith(("_runtime.cpp", "_runtime.hpp"))
+    if (any(namespace in lower_symbol for namespace in ("grh_runtime", "f54_runtime"))
+            or lower_file.endswith(("_runtime.cpp", "_runtime.hpp"))
             or lower_file in {"stl_algobase.h", "stl_iterator.h", "string_view", "bit", "array"}):
         return "runtime_library"
     if "grhsim_" in lower_symbol and (lower_file.endswith("_api.cpp") or "4impl" not in lower_symbol):
         return "compiler_glue"
     if ("grhsim_" in lower_file or "grhsim_" in lower_symbol or GSIM_FILE.fullmatch(file)
             or "ssimtop" in lower_symbol or "srob" in lower_symbol):
-        return "model_unmapped" if file and file != VIRTUAL_SOURCE else "model_compiler_glue"
+        return "model_unmapped" if file and file not in VIRTUAL_SOURCES else "model_compiler_glue"
     if lower_symbol.startswith(("_start", "_init", "_fini", "__cxa_", "__libc_", "_dl_",
                                  "__do_global", "deregister_tm_", "register_tm_", "frame_dummy")):
         return "compiler_glue"
@@ -1573,7 +1581,7 @@ def audit_rows(audit, firrtl, mapper, selected):
     fir_text = {file: fir_lines(firrtl.path if firrtl and firrtl.path.name == Path(file).name
                                 else Path(file), locations)
                 for file, locations in fir_locations.items() if file}
-    virtual_lines = {audit[key][9] for key in selected if audit[key][8] == VIRTUAL_SOURCE}
+    virtual_lines = {audit[key][9] for key in selected if audit[key][8] == mapper.virtual_source}
     sites = defaultdict(list)
     wanted = defaultdict(set)
     for row in mapper.site_rows(virtual_lines):
@@ -1587,7 +1595,7 @@ def audit_rows(audit, firrtl, mapper, selected):
     for index, key in enumerate(selected, 1):
         weight, asm, origin, file, line, symbol, role, method, source_file, source_line, shared = audit[key]
         generated = ""
-        candidates = sites.get(source_line, ()) if source_file == VIRTUAL_SOURCE else ()
+        candidates = sites.get(source_line, ()) if source_file == mapper.virtual_source else ()
         matches = [row for row in candidates if row["function"] == function_name(symbol)]
         if matches:
             generated = " | ".join(

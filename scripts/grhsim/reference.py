@@ -150,8 +150,8 @@ def run_reference(args):
                     raise ValueError(f"Missing guarded private computations in {output}")
             markers = {
                 "activity-words": ("compute_word_0(", "switch ("),
-                "local-rewrites": ("const auto f54_load_", "const bool f54_condition_"),
-                "segmented-nodes": ("_segment_0(", "frame.f54_l_", "frame.f54_write_enabled_"),
+                "local-rewrites": ("const auto grh_load_", "const bool grh_condition_"),
+                "segmented-nodes": ("_segment_0(", "frame.grh_l_", "frame.grh_write_enabled_"),
             }.get(name)
             if name == "word-dispatch" and case_args.dispatch == "straight":
                 markers = ("compute_word_0_part_0(", "compute_word_0_part_1(", "if (active_[0] & 0xffULL) {")

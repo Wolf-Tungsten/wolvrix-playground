@@ -186,12 +186,17 @@ void step(Dut &dut, [[maybe_unused]] bool reset) {
 #endif
 }
 
-Word register_value(const Dut &dut, std::size_t index, const State &state) {
+template<class Model>
+Word register_value(const Model &dut, std::size_t index, const State &state) {
 #if defined(LOGPERF_GSIM)
     // GSIM commits these values at the start of its next step.
     return dut.*state_fields[index];
 #else
-    return dut.impl_->f54_state_0[state.offset];
+    if constexpr (requires { dut.impl_->grh_state_0; }) {
+        return dut.impl_->grh_state_0[state.offset];
+    } else {
+        return dut.impl_->f54_state_0[state.offset];
+    }
 #endif
 }
 
