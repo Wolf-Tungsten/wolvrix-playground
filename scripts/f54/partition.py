@@ -51,9 +51,9 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    loads, passes = [], []
+    loads, guide_passes, passes = [], [], []
     timing = {"schema": "wolvrix.f54.stage2-timing.v1", "input": str(source),
-              "read": loads, "passes": passes, "success": False}
+              "read": loads, "guide": guide_passes, "passes": passes, "success": False}
     wall, cpu = time.perf_counter(), time.process_time()
     try:
         replay = session is None
@@ -65,6 +65,7 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
+            simplify.run_pass(session, guide_passes, "grhsim-guide-model", simplify.DESIGN, 1, [f"-top={top}"])
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
                 for name in STEPS:
@@ -104,7 +105,7 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
         timing["error"] = str(error)
         raise
     finally:
-        timing["pipeline"] = simplify.elapsed_metrics(loads + passes, wall, cpu, threads)
+        timing["pipeline"] = simplify.elapsed_metrics(loads + guide_passes + passes, wall, cpu, threads)
         simplify.write_json(output / TIMING, timing)
     print(f"Verified {top} with {timing['model']['node_count']} supernodes", flush=True)
     return timing
