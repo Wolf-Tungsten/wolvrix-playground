@@ -60,7 +60,7 @@ F54_ENTRY_FLAGS = --simulation-model event-staged --flatten-threads "$(F54_THREA
 
 .PHONY: build_f54_stage3 run_f54_stage3 run_f54_stage3_hdlbits run_all_f54_stage3_hdlbits
 .PHONY: run_f54_event_hdlbits compare_f54_stage3_hdlbits run_f54_stage3_traces run_f54_event_traces test_f54_all
-.PHONY: _f54_use_frozen_event_baseline
+.PHONY: _f54_use_frozen_event_baseline check_grhsim_rules
 .PHONY: test_f54_stage3_entry
 .PHONY: probe_f54_xiangshan
 .PHONY: run_f54_medium _f54_medium_driver
@@ -217,7 +217,10 @@ run_f54_stage3_traces: _f54_stage3_work $(F54_STAGE3_BUILD_DEP) $(if $(F54_FROZE
 		--cases $(F54_TRACE_CASES) --capacities $(F54_TRACE_CAPACITIES) \
 		2>&1 | tee "$(F54_R03_WORK)/traces-event-staged.log"
 
-test_f54_all:
+check_grhsim_rules:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -S "$(REPO_ROOT)/scripts/check_grhsim_rules.py"
+
+test_f54_all: check_grhsim_rules
 	+@status=0; \
 	$(MAKE) --no-print-directory test_f54 F54_WORK="$(F54_R03_WORK)/stage1-regression" || status=1; \
 	$(MAKE) --no-print-directory test_f54_stage2 F54_R02_WORK="$(F54_R03_WORK)/stage2-regression" || status=1; \
