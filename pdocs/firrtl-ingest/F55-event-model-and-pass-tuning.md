@@ -114,7 +114,7 @@ simplify  →  model  →  partition（含放大型改写）  →  emit
 | 化简 | 条件 | 适用条件 |
 | 分图 | 动作 | 这条规则改变什么结构 |
 | 分图 | 依据 | 做决定时用到分图指导模型结果里的哪些量 |
-| 分图 | 约束 | 涉及调度分图指导模型的哪些正确性条款 |
+| 分图 | 约束 | 涉及调度模型的哪些正确性条款 |
 | 发射 | 图结构 | 规则适用的结构 |
 | 发射 | 生成的 C++ | 生成代码的片段或模板 |
 
@@ -148,7 +148,7 @@ simplify  →  model  →  partition（含放大型改写）  →  emit
 ## 6. 从 F54 继承的条件
 
 - **流水线和门限。** 生成不超过 671 秒 / 96 GiB，冷编译不超过 247 秒 / 48 GiB，CoreMark 50k 不超过 300 秒 / 16 GiB 且完整比较通过。 [F54 第 7.3 节](F54-event-three-stage-methodology.md#73-编译速度)
-- **调度分图指导模型和正确性条款。** [F54 第 2 节](F54-event-three-stage-methodology.md#2-调度分图指导模型) · [F54 第 5.1 节](F54-event-three-stage-methodology.md#51-正确性性质与条款)
+- **调度模型和正确性条款。** [F54 第 2 节](F54-event-three-stage-methodology.md#2-调度模型) · [F54 第 5.1 节](F54-event-three-stage-methodology.md#51-正确性性质与条款)
 - **独立基准。** ROB（`scripts/f54/rob.mk`）和 `LogPerfEndpoint`（`scripts/f54/logperf*.mk`），都有整机真实输入的 trace、严格回放、GSIM 对照、计数构建和测量入口。`LogPerfEndpoint` 一次迭代约 134 秒，链接顺序对指令数无影响，对 CPU 周期影响约 1%。
 - **来源追踪。** `F54_PROVENANCE=1` 把每条机器指令归到 FIRRTL 模块、语句和用途；整机全部模块的表和与 GSIM 的并列表已有一版。 [R57 报告](../../ptmp/firrtl-ingest/F54/rounds/R57/report.md) · [R58 报告](../../ptmp/firrtl-ingest/F54/rounds/R58/report.md)
 - **测量口径。** 固定 CPU、关 ASLR、8k–20k 窗口、三种链接顺序、GSIM 同批取样；整机上小于 3%–4% 的差异不计为收益或回退。
