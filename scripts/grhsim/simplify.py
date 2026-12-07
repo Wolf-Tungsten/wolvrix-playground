@@ -21,30 +21,14 @@ PREFIX = "grhsim-simplify-"
 DECODE_PASS = "grhsim-partition-decode"
 STATS_PASS = "grhsim-stats"
 STATS_LABELS = {
-    "-part=simplify": ("grhsim-simplify-stats", "grhsim-stage1-stats"),
-    "-part=partition": ("grhsim-partition-stats", "grhsim-stage2-stats"),
-    "-part=emit": ("grhsim-emit-stats", "grhsim-stage3-stats"),
-}
-# Preserve the pass labels stored in timing and provenance JSON.
-REPORT_PASS_PREFIXES = {
-    "grhsim-simplify-": "grhsim-stage1-",
-    "grhsim-partition-": "grhsim-stage2-",
-}
-REPORT_PASS_NAMES = {
-    DECODE_PASS: "grhsim-stage1-decode",
-    "grhsim-simplify-two-state": "grhsim-stage1-project-two-state",
-    "grhsim-simplify-fold": "grhsim-stage1-eliminate",
-    "grhsim-partition-merge": "grhsim-stage2-partition",
-    "grhsim-partition-local": "grhsim-stage3-local",
-    "grhsim-partition-shape": "grhsim-stage3-shape",
-    "grhsim-partition-verify-plan": "grhsim-stage3-verify",
-    "grhsim-partition-skeleton": "grhsim-stage3-skeleton",
-    "grhsim-emit": "grhsim-stage3-emit",
+    "-part=simplify": ("grhsim-simplify-stats", "grhsim-stats/simplify"),
+    "-part=partition": ("grhsim-partition-stats", "grhsim-stats/partition"),
+    "-part=emit": ("grhsim-emit-stats", "grhsim-stats/emit"),
 }
 OPTIMIZATION_PASSES = ("fold", "share", "cheapen", "state")
 # Give rewrites from the first sweep one more chance to expose savings across passes.
 MAX_OPTIMIZATION_ROUNDS = 2
-CHECKPOINT = "stage1.json"
+CHECKPOINT = "simplify.json"
 MODEL = "model.json"
 TIMING = "timing.json"
 
@@ -101,20 +85,13 @@ def run_pass(session, steps, name, design, threads, args, **details):
         diagnostics = session.run_pass(name, design=design, args=args)
         if name == "grhsim-partition-order":
             for diagnostic in diagnostics:
-                if diagnostic.get("kind") == "info" and "stage-two " in diagnostic.get("text", ""):
+                if diagnostic.get("kind") == "info" and diagnostic.get("message", "").startswith("partition "):
                     print(diagnostic["text"], flush=True)
         require_success(session, name)
 
     log_name = report_name = name
     if name == STATS_PASS:
         log_name, report_name = next((STATS_LABELS[arg] for arg in args if arg in STATS_LABELS), (name, name))
-    elif name in REPORT_PASS_NAMES:
-        report_name = REPORT_PASS_NAMES[name]
-    else:
-        for current, recorded in REPORT_PASS_PREFIXES.items():
-            if name.startswith(current):
-                report_name = recorded + name[len(current):]
-                break
     measure(steps, log_name, threads, action, report_name=report_name, **details)
     if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
         top = next((arg.removeprefix("-top=") for arg in args if arg.startswith("-top=")), None)
@@ -135,7 +112,7 @@ def read_input(session, source, top):
     elif suffix == ".json":
         session.read_json_file(str(source), out_design=DESIGN)
     else:
-        raise ValueError(f"Unsupported stage-one input extension {suffix!r}")
+        raise ValueError(f"Unsupported simplify input extension {suffix!r}")
     require_success(session, "Read input")
 
 
@@ -168,7 +145,7 @@ def optimization_loop(session, stage_pass, stats_path):
         iterations.append({"iteration": iteration, "accepted": accepted, "passes": edits})
         if not accepted:
             return normalized_stats, iterations, "fixed-point"
-    print(f"stage1 iteration limit {MAX_OPTIMIZATION_ROUNDS} reached", flush=True)
+    print(f"simplify iteration limit {MAX_OPTIMIZATION_ROUNDS} reached", flush=True)
     return normalized_stats, iterations, "round-limit"
 
 
@@ -185,13 +162,13 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
     output.mkdir(parents=True, exist_ok=True)
     prefix_steps = []
     passes = []
-    timing = {"schema": "wolvrix.f54.stage1-timing.v1", "simulation_model": SIMULATION_MODEL,
+    timing = {"schema": "wolvrix.grhsim.simplify-timing.v1", "simulation_model": SIMULATION_MODEL,
               "input": str(source), "top": top, "prefix": prefix_steps, "passes": passes, "success": False}
     wall_start = time.perf_counter()
     cpu_start = time.process_time()
     try:
         with (wolvrix.Session() if session is None else nullcontext(session)) as session, \
-                tempfile.TemporaryDirectory(dir=output, prefix="stage1-") as work:
+                tempfile.TemporaryDirectory(dir=output, prefix="simplify-") as work:
             work = Path(work)
             is_checkpoint = frontend is None and source.suffix.lower() == ".json"
 
@@ -243,12 +220,12 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
                 timing["normalized_model"] = normalized_stats
                 timing["optimization_iterations"] = iterations
                 timing["optimization_stop_reason"] = stop_reason
-                # Keep decoder annotations in the verified stage-one checkpoint.
+                # Keep decoder annotations in the verified simplify checkpoint.
                 run_pass(session, passes, DECODE_PASS, DESIGN, threads, stage_args)
                 stage_pass("verify", args=[f"-checkpoint={checkpoint_path}"] if checkpoint else [])
                 stage_pass("stats", args=[f"-model-output={stats}"], role="final")
             finally:
-                timing["stage1"] = elapsed_metrics(passes, stage_wall, stage_cpu, threads)
+                timing["simplify"] = elapsed_metrics(passes, stage_wall, stage_cpu, threads)
 
             timing["model"] = json.loads(stats.read_text(encoding="utf-8"))
             timing["operation_count"] = timing["model"]["operation_count"]
@@ -279,7 +256,7 @@ def run_case(source, top, output, threads):
     with log_path.open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if not timing_path.is_file() or timing_path.stat().st_mtime_ns == previous_time:
-        timing = {"success": False, "error": f"stage-one process exited with status {result.returncode}"}
+        timing = {"success": False, "error": f"simplify exited with status {result.returncode}"}
     else:
         timing = json.loads(timing_path.read_text(encoding="utf-8"))
         timing["success"] = result.returncode == 0 and timing["success"]
@@ -317,14 +294,14 @@ def run_suite(cases, top, output, threads, suite):
         print(f"{'PASS' if row['success'] else 'FAIL'} {case.stem} {row['log']}", flush=True)
 
     passed = [row for row in results if row["success"]]
-    write_json(output / "summary.json", {"schema": f"wolvrix.f54.{suite}.v1", "simulation_model": SIMULATION_MODEL,
+    write_json(output / "summary.json", {"schema": f"wolvrix.grhsim.simplify-{suite}.v1", "simulation_model": SIMULATION_MODEL,
                                         "threads": threads, "total": len(cases), "passed": len(passed),
                                         "failed": len(cases) - len(passed), "wall_s": time.perf_counter() - wall_start,
                                         "operation_count_total": sum(row["operation_count"] for row in passed),
                                         "prefix_pass_totals": totals_by_pass(passed, "prefix"),
                                         "prefix_total": total_metrics([step for row in passed for step in row["prefix"]], None),
                                         "pass_totals": totals_by_pass(passed, "passes"),
-                                        "stage1_total": total_metrics([row["stage1"] for row in passed], threads),
+                                        "simplify_total": total_metrics([row["simplify"] for row in passed], threads),
                                         "pipeline_total": total_metrics([row["pipeline"] for row in passed], None),
                                         "cases": results})
     print(f"{suite} {len(passed)}/{len(cases)} passed", flush=True)
@@ -354,7 +331,7 @@ def check_determinism(source, top, output, threads, expected_fixed_points):
             fixed_points = sum(op["kind"] == "grhsim.fixedPoint"
                                for graph in json.loads(documents[0])["graphs"] for op in graph["ops"])
     success = identical and (expected_fixed_points is None or fixed_points == expected_fixed_points)
-    write_json(output / "summary.json", {"schema": "wolvrix.f54.determinism.v1", "simulation_model": SIMULATION_MODEL,
+    write_json(output / "summary.json", {"schema": "wolvrix.grhsim.simplify-determinism.v1", "simulation_model": SIMULATION_MODEL,
                                         "input": str(source), "threads": [1, threads], "identical": identical,
                                         "success": success, "fixed_points": fixed_points,
                                         "expected_fixed_points": expected_fixed_points,
@@ -369,10 +346,10 @@ def check_determinism(source, top, output, threads, expected_fixed_points):
 def check_checkpoint_replay(source, top, output, threads):
     original = output / "original"
     result = run_case(source, top, original, threads)
-    summary = {"schema": "wolvrix.f54.checkpoint-replay.v1", "run": result, "passes": [], "success": False}
+    summary = {"schema": "wolvrix.grhsim.simplify-checkpoint-replay.v1", "run": result, "passes": [], "success": False}
     try:
         if not result["success"]:
-            raise RuntimeError(f"Stage one failed, see {result['log']}")
+            raise RuntimeError(f"Simplify failed, see {result['log']}")
 
         checkpoint = original / CHECKPOINT
         graphs = json.loads(checkpoint.read_text(encoding="utf-8"))["graphs"]
@@ -404,7 +381,7 @@ def check_checkpoint_replay(source, top, output, threads):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run the F54 stage-one compiler")
+    parser = argparse.ArgumentParser(description="Run the GRHSIM simplify passes")
     parser.add_argument("--simulation-model", choices=[SIMULATION_MODEL], default=SIMULATION_MODEL)
     parser.add_argument("--threads", type=int, default=4)
     commands = parser.add_subparsers(dest="command", required=True)

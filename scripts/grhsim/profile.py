@@ -7,7 +7,7 @@ import os
 from .simplify import measure
 
 
-_STEPS = ContextVar("f54_profile_steps", default=None)
+_STEPS = ContextVar("grhsim_profile_steps", default=None)
 _ACTIONS = {"read_sv", "run_pass", "store_json", "emit_grhsim_cpu_st_cpp"}
 
 

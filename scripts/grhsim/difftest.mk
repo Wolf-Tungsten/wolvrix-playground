@@ -54,15 +54,15 @@ test_grhsim_clocks_sd:
 		--top top --output "$(GRHSIM_CLOCKS_SD_WORK)/event-staged" 2>&1 | tee "$(GRHSIM_CLOCKS_SD_WORK)/staged.log"
 	@set -o pipefail; $(GRHSIM_RUN_EMIT) run --input "$(GRHSIM_CLOCKS_SD_WORK)/top.sv" \
 		--top top --model event --kind fixture --output "$(GRHSIM_CLOCKS_SD_WORK)/event" 2>&1 | tee "$(GRHSIM_CLOCKS_SD_WORK)/event.log"
-	@"$(GRHSIM_REFERENCE_EXECUTABLE)" compare "$(GRHSIM_CLOCKS_SD_WORK)/event-staged/stage2/stage2.json" \
+	@"$(GRHSIM_REFERENCE_EXECUTABLE)" compare "$(GRHSIM_CLOCKS_SD_WORK)/event-staged/partition/partition.json" \
 		"$(GRHSIM_CLOCKS_SD_WORK)" r05-clocks-sd
 	+@set -o pipefail; $(MAKE) --no-print-directory _grhsim_clocks_sd_link GRHSIM_CLOCKS_SD_MODEL=event-staged \
 		2>&1 | tee "$(GRHSIM_CLOCKS_SD_WORK)/link-staged.log"
 	+@set -o pipefail; $(MAKE) --no-print-directory _grhsim_clocks_sd_link GRHSIM_CLOCKS_SD_MODEL=event \
 		2>&1 | tee "$(GRHSIM_CLOCKS_SD_WORK)/link-event.log"
 	@cd "$(GRHSIM_CLOCKS_SD_WORK)" && ./event-staged/driver >staged.trace && ./event/driver >event.trace
-	@cd "$(GRHSIM_CLOCKS_SD_WORK)" && { status=0; diff -u expected.txt staged.trace >stage2-staged.diff || status=1; \
-		diff -u expected.txt event.trace >stage2-event.diff || status=1; exit $$status; }
+	@cd "$(GRHSIM_CLOCKS_SD_WORK)" && { status=0; diff -u expected.txt staged.trace >partition-staged.diff || status=1; \
+		diff -u expected.txt event.trace >partition-event.diff || status=1; exit $$status; }
 
 _grhsim_clocks_sd_link:
 	TMPDIR="$(GRHSIM_CLOCKS_SD_WORK)/tmp" $(GRHSIM_TEST_CXX) $(GRHSIM_TEST_CXXFLAGS) \

@@ -11,7 +11,7 @@ build_grhsim_emit_reference: _grhsim_emit_work
 	@set -o pipefail; TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" CCACHE_DIR="$(abspath $(GRHSIM_EMIT_WORK))/ccache" \
 		CMAKE_BUILD_PARALLEL_LEVEL="$(GRHSIM_BUILD_JOBS)" $(MAKE) --no-print-directory build \
 		WOLVRIX_CMAKE_ARGS='$(WOLVRIX_CMAKE_ARGS) -DSKBUILD_PLATLIB_DIR=.' \
-		WOLVRIX_BUILD_TARGETS='wolvrix_python grhsim-emit-reference' 2>&1 | tee "$(GRHSIM_EMIT_WORK)/build-f54-stage3-reference.log"
+		WOLVRIX_BUILD_TARGETS='wolvrix_python grhsim-emit-reference' 2>&1 | tee "$(GRHSIM_EMIT_WORK)/build-grhsim-emit-reference.log"
 
 test_grhsim_emit_reference: _grhsim_emit_work $(if $(filter 1,$(GRHSIM_EMIT_SKIP_BUILD)),,build_grhsim_emit_reference)
 	@set -o pipefail; $(GRHSIM_REFERENCE_RUN) compare --work "$(GRHSIM_REFERENCE_WORK)" \
@@ -19,14 +19,14 @@ test_grhsim_emit_reference: _grhsim_emit_work $(if $(filter 1,$(GRHSIM_EMIT_SKIP
 		--cxx "$(GRHSIM_TEST_CXX)" \
 		--cxxflags="$(GRHSIM_TEST_CXXFLAGS)" --compile-jobs "$(GRHSIM_TEST_COMPILE_JOBS)" \
 		$(call GRHSIM_PARTITION_SWITCHES) $(call GRHSIM_GENERATION_SWITCHES) $(GRHSIM_REFERENCE_ARGS) \
-		2>&1 | tee "$(GRHSIM_EMIT_WORK)/test-f54-stage3-reference.log"
+		2>&1 | tee "$(GRHSIM_EMIT_WORK)/test-grhsim-emit-reference.log"
 
 test_grhsim_emit_determinism: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	@set -o pipefail; $(GRHSIM_REFERENCE_RUN) determinism --work "$(GRHSIM_EMIT_WORK)/determinism" \
 		--threads "$(GRHSIM_PIPELINE_THREADS)" --capacity "$(GRHSIM_EVENT_PARTITION_CAPACITY)" \
 		--cxx "$(GRHSIM_TEST_CXX)" --cxxflags="$(GRHSIM_TEST_CXXFLAGS)" \
 		$(call GRHSIM_PARTITION_SWITCHES) $(call GRHSIM_GENERATION_SWITCHES) \
-		2>&1 | tee "$(GRHSIM_EMIT_WORK)/test-f54-stage3-determinism.log"
+		2>&1 | tee "$(GRHSIM_EMIT_WORK)/test-grhsim-emit-determinism.log"
 
 test_grhsim_emit_reference_suite: test_grhsim_emit_reference test_grhsim_emit_determinism
 
@@ -57,4 +57,4 @@ test_grhsim_very_wide_legacy_event: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	@rg '^@(eval |output (dynamic_slice|static_slice)=)' \
 		"$(GRHSIM_VERY_WIDE_REFERENCE)/$(GRHSIM_VERY_WIDE_CASE)/expected.txt" > "$(GRHSIM_VERY_WIDE_WORK)/expected.txt"
 	@diff -u "$(GRHSIM_VERY_WIDE_WORK)/expected.txt" "$(GRHSIM_VERY_WIDE_WORK)/event.trace" \
-		>"$(GRHSIM_VERY_WIDE_WORK)/stage2-event.diff"
+		>"$(GRHSIM_VERY_WIDE_WORK)/partition-event.diff"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare generated F54 models against the stage-two schedule interpreter."""
+"""Compare generated GRHSIM models against the partition schedule interpreter."""
 
 import argparse
 from copy import copy
@@ -102,7 +102,7 @@ def run_reference(args):
         if name == "shared-write-guards-split":
             source = fixtures / "shared-write-guards.json"
         if group == "decoder-counts":
-            source = args.work / "directed/decoder-families/stage2/stage2.json"
+            source = args.work / "directed/decoder-families/partition/partition.json"
         output = args.work / group / name
         output.mkdir(parents=True, exist_ok=True)
         model = output / "model"
@@ -169,7 +169,7 @@ def run_reference(args):
                     raise ValueError(f"Thread count changed generated code in {output}")
                 row["deterministic_threads"] = [args.threads, other.threads]
             emit.compile_model(row, model, output, args)
-            checkpoint = source if replay else output / "stage2/stage2.json"
+            checkpoint = source if replay else output / "partition/partition.json"
             counters = case_args.dynamic_counts or case_args.elide_perf_counters == 0
             if case_args.elide_perf_counters is None and not case_args.dynamic_counts:
                 header = (model / "grhsim_top_internal.hpp").read_text(encoding="utf-8")
@@ -180,7 +180,7 @@ def run_reference(args):
                 baseline_args = copy(case_args)
                 baseline_args.activity_driven_outputs = 0
                 emit.generate_staged(source, "top", baseline, baseline / "model", baseline_args)
-                write_reference(baseline_args, baseline / "stage2/stage2.json", baseline, "activity-outputs-baseline", False)
+                write_reference(baseline_args, baseline / "partition/partition.json", baseline, "activity-outputs-baseline", False)
                 expected = (output / "expected.txt").read_bytes()
                 observed = b"".join(line for line in expected.splitlines(keepends=True) if not line.startswith(b"@compute "))
                 if observed != (baseline / "expected.txt").read_bytes():
@@ -194,7 +194,7 @@ def run_reference(args):
                 write_reference(case_args, fixtures / f"{baseline_name}.json", baseline, baseline_name, counters)
                 for file in ("inputs.txt", "expected.txt"):
                     if (baseline / file).read_bytes() != (output / file).read_bytes():
-                        raise ValueError(f"Stage-one rewrite changed the schedule interpreter {file} in {output}")
+                        raise ValueError(f"Simplify rewrite changed the schedule interpreter {file} in {output}")
             variables = [f"GRHSIM_TEST_MODEL_DIR={model}", f"GRHSIM_TEST_MODEL_ARCHIVE={emit.model_archive(model)}",
                          f"GRHSIM_TEST_DRIVER={output / 'driver'}", f"GRHSIM_TEST_CXX={args.cxx}",
                          f"GRHSIM_TEST_CXXFLAGS={args.cxxflags}"]
@@ -216,7 +216,7 @@ def run_reference(args):
             (output / "normalized.txt").write_bytes(actual)
             if actual != expected:
                 diff = difflib.diff_bytes(difflib.unified_diff, expected.splitlines(keepends=True),
-                                          actual.splitlines(keepends=True), b"stage2", b"event-staged")
+                                          actual.splitlines(keepends=True), b"partition", b"event-staged")
                 (output / "trace.diff").write_bytes(b"".join(diff))
                 raise ValueError(f"Reference mismatch in {output / 'trace.diff'}")
             if group in ("switch-counts", "decoder-counts"):

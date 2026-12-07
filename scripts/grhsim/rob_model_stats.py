@@ -40,9 +40,11 @@ def model_shape(name, root):
             return {"supernodes": model["supernode_count"], "members": model["supernodes_members"]["sum"],
                     "emitted_supernodes": model["emitted_supernode_count"], "scope": "Final GSIM graph"}
     elif name == "event-staged":
-        second, third = root / "stage2/model.json", root / "model.json"
-        if second.is_file() and third.is_file():
-            return {"supernodes": read_json(second)["node_count"], "members": read_json(third)["operations"],
+        partition_path, emit_path = root / "partition/model.json", root / "model.json"
+        if not partition_path.exists():
+            partition_path = root / "stage2/model.json"  # Frozen F54 model layout.
+        if partition_path.is_file() and emit_path.is_file():
+            return {"supernodes": read_json(partition_path)["node_count"], "members": read_json(emit_path)["operations"],
                     "scope": "scheduled Compute (member operations)"}
     elif name == "event":
         log = root / "generation.log"

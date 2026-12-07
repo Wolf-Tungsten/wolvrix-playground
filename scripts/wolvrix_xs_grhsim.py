@@ -182,11 +182,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--event-staged-fixed-cost", type=int, default=argparse.SUPPRESS,
                         help="fixed cost per event-staged supernode execution (default: 0)")
     parser.add_argument("--event-staged-boundary-cost", type=int,
-                        help="stage-two partition publication cost in member execution units")
+                        help="partition publication cost in member execution units")
     parser.add_argument("--event-staged-partition-mode", choices=("legacy", "equal", "adjacent", "graph"),
-                        help="stage-two supernode partition strategy")
+                        help="supernode partition strategy")
     parser.add_argument("--event-staged-partition-profile", type=Path,
-                        help="measured stage-two execution frequencies for partition experiments")
+                        help="measured execution frequencies for partition experiments")
     parser.add_argument("--event-staged-unbounded-same-source", action="store_true",
                         help="remove the capacity limit on same-source combinational merges")
     parser.add_argument("--event-staged-unbounded-writes", action="store_true",
@@ -256,7 +256,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     elif any(getattr(args, f"event_staged_{switch}") is not None
              for switch in ("inline_limits", "activity_word_registers", "elide_perf_counters",
                             "segment_large_supernodes")):
-        parser.error("Stage-three generation switches require --simulation-model=event-staged")
+        parser.error("Emit generation switches require --simulation-model=event-staged")
     elif hasattr(args, "event_staged_fixed_cost"):
         parser.error("--event-staged-fixed-cost requires --simulation-model=event-staged")
     elif args.event_staged_boundary_cost is not None:

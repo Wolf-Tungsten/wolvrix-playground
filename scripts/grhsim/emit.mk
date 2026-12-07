@@ -81,14 +81,14 @@ build_grhsim_emit_tools: _grhsim_emit_work
 	@set -o pipefail; TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" CCACHE_DIR="$(abspath $(GRHSIM_EMIT_WORK))/ccache" \
 		CMAKE_BUILD_PARALLEL_LEVEL="$(GRHSIM_BUILD_JOBS)" $(MAKE) --no-print-directory build \
 		WOLVRIX_CMAKE_ARGS='$(WOLVRIX_CMAKE_ARGS) -DSKBUILD_PLATLIB_DIR=.' \
-		WOLVRIX_BUILD_TARGETS='wolvrix_python' 2>&1 | tee "$(GRHSIM_EMIT_WORK)/build-f54-stage3.log"
+		WOLVRIX_BUILD_TARGETS='wolvrix_python' 2>&1 | tee "$(GRHSIM_EMIT_WORK)/build-grhsim-emit.log"
 
 run_grhsim_emit: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	@test -n "$(GRHSIM_PIPELINE_INPUT)" || { echo 'Set GRHSIM_PIPELINE_INPUT to a SystemVerilog, FIRRTL, or flattened GRH JSON file.'; exit 2; }
 	@mkdir -p "$(GRHSIM_EMIT_OUTPUT)"
 	@set -o pipefail; $(GRHSIM_RUN_EMIT) run --input "$(GRHSIM_PIPELINE_INPUT)" --output "$(GRHSIM_EMIT_OUTPUT)" \
 		$(if $(GRHSIM_PIPELINE_TOP),--top "$(GRHSIM_PIPELINE_TOP)") $(if $(filter 0,$(GRHSIM_EMIT_COMPILE)),--generate-only) \
-		$(if $(filter 1,$(GRHSIM_EMIT_FROM_PARTITION)),--from-stage2) \
+		$(if $(filter 1,$(GRHSIM_EMIT_FROM_PARTITION)),--from-partition) \
 		$(if $(filter 0,$(GRHSIM_PIPELINE_STORE_CHECKPOINTS)),--no-checkpoints) \
 		2>&1 | tee "$(GRHSIM_EMIT_OUTPUT)/run.log"
 
@@ -137,13 +137,13 @@ test_grhsim_memory: _grhsim_emit_work
 		2>&1 | tee "$(GRHSIM_MEMORY_WORK)/event/compile.log"
 	@set -o pipefail; $(GRHSIM_RUN_EMIT) run --input "$(GRHSIM_MEMORY_FIR)" --top top \
 		--output "$(GRHSIM_MEMORY_WORK)/event-staged" 2>&1 | tee "$(GRHSIM_MEMORY_WORK)/event-staged/generation.log"
-	@"$(GRHSIM_REFERENCE_EXECUTABLE)" compare "$(GRHSIM_MEMORY_WORK)/event-staged/stage2/stage2.json" \
+	@"$(GRHSIM_REFERENCE_EXECUTABLE)" compare "$(GRHSIM_MEMORY_WORK)/event-staged/partition/partition.json" \
 		"$(GRHSIM_MEMORY_WORK)" r05-memory
 	+$(MAKE) --no-print-directory _grhsim_memory_driver GRHSIM_CASE_DIR="$(GRHSIM_MEMORY_WORK)/event"
 	+$(MAKE) --no-print-directory _grhsim_memory_driver GRHSIM_CASE_DIR="$(GRHSIM_MEMORY_WORK)/event-staged"
 	@cd "$(GRHSIM_MEMORY_WORK)" && ./event/driver >event.trace && ./event-staged/driver >staged.trace
-	@cd "$(GRHSIM_MEMORY_WORK)" && { status=0; diff -u expected.txt event.trace >stage2-event.diff || status=1; \
-		diff -u expected.txt staged.trace >stage2-staged.diff || status=1; exit $$status; }
+	@cd "$(GRHSIM_MEMORY_WORK)" && { status=0; diff -u expected.txt event.trace >partition-event.diff || status=1; \
+		diff -u expected.txt staged.trace >partition-staged.diff || status=1; exit $$status; }
 
 _grhsim_memory_driver:
 	TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" $(GRHSIM_TEST_CXX) $(GRHSIM_TEST_CXXFLAGS) \
@@ -168,7 +168,7 @@ test_grhsim_termination: _grhsim_emit_work
 		CXX="$(GRHSIM_TEST_CXX)" CXXFLAGS="$(GRHSIM_TEST_CXXFLAGS)"
 	@set -o pipefail; $(GRHSIM_RUN_EMIT) run --input "$(GRHSIM_TERMINATION_FIR)" --top top \
 		--output "$(GRHSIM_TERMINATION_WORK)/event-staged" 2>&1 | tee "$(GRHSIM_TERMINATION_WORK)/event-staged/generation.log"
-	@"$(GRHSIM_REFERENCE_EXECUTABLE)" compare "$(GRHSIM_TERMINATION_WORK)/event-staged/stage2/stage2.json" \
+	@"$(GRHSIM_REFERENCE_EXECUTABLE)" compare "$(GRHSIM_TERMINATION_WORK)/event-staged/partition/partition.json" \
 		"$(GRHSIM_TERMINATION_WORK)" r05-termination
 	+$(MAKE) --no-print-directory _grhsim_termination_driver GRHSIM_CASE_DIR="$(GRHSIM_TERMINATION_WORK)/event"
 	+$(MAKE) --no-print-directory _grhsim_termination_driver GRHSIM_CASE_DIR="$(GRHSIM_TERMINATION_WORK)/event-staged"
@@ -223,8 +223,8 @@ check_grhsim_rules:
 
 test_grhsim_all: $(if $(filter 0,$(GRHSIM_RULES_CHECK)),,check_grhsim_rules)
 	+@status=0; \
-	$(MAKE) --no-print-directory test_grhsim_simplify GRHSIM_SIMPLIFY_WORK="$(GRHSIM_EMIT_WORK)/stage1-regression" || status=1; \
-	$(MAKE) --no-print-directory test_grhsim_partition GRHSIM_PARTITION_WORK="$(GRHSIM_EMIT_WORK)/stage2-regression" || status=1; \
+	$(MAKE) --no-print-directory test_grhsim_simplify GRHSIM_SIMPLIFY_WORK="$(GRHSIM_EMIT_WORK)/simplify-regression" || status=1; \
+	$(MAKE) --no-print-directory test_grhsim_partition GRHSIM_PARTITION_WORK="$(GRHSIM_EMIT_WORK)/partition-regression" || status=1; \
 	$(MAKE) --no-print-directory test_grhsim_emit_reference_suite || status=1; \
 	$(MAKE) --no-print-directory test_grhsim_emit_entry || status=1; \
 	$(MAKE) --no-print-directory test_grhsim_emit_runtime || status=1; \

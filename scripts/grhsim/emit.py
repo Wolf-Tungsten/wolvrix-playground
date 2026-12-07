@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate, compile, and compare F54 event-staged simulation models."""
+"""Generate, compile, and compare GRHSIM event-staged simulation models."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -32,13 +32,8 @@ GENERATION_SWITCHES = {
     "elide-perf-counters": ("shape", "skeleton"),
     "segment-large-supernodes": ("shape",),
 }
-# Keep the pass labels in the provenance records of model.json stable.
-PROVENANCE_PASS_NAMES = {
-    "grhsim-guide": "grhsim-guide-model",
-    "grhsim-stage1-stats": "grhsim-stage1-model",
-    "grhsim-stage2-stats": "grhsim-stage2-model",
-    "grhsim-stage3-stats": "grhsim-stage3-model",
-}
+PARTITION_PLAN = "partition-plan.json"
+TIMING = "emit-timing.json"
 TIMING_COLUMNS = ("status", "generate_wall_s", "generate_cpu_s", "cpp_files", "cpp_lines",
                   "compile_wall_s", "compile_cpu_s", "test_driver_link_wall_s")
 
@@ -47,20 +42,20 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                session=None, checkpoint=True, provenance_passes=()):
     passes = []
     wall, cpu = time.perf_counter(), time.process_time()
-    timing = {"schema": "wolvrix.f54.stage3-timing.v1", "input": str(source),
+    timing = {"schema": "wolvrix.grhsim.emit-timing.v1", "input": str(source),
               "passes": passes, "success": False}
     try:
         replay = session is None
         with (simplify.wolvrix.Session() if replay else nullcontext(session)) as session:
             if replay:
-                simplify.measure(passes, "read-stage2", 1, lambda: simplify.read_input(session, source, top))
+                simplify.measure(passes, "read-partition-checkpoint", 1, lambda: simplify.read_input(session, source, top))
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
             common = [f"-top={top}", f"-threads={args.threads}"]
             options = {
                 "shape": [f"-max-function-ops={args.max_function_ops}"],
-                "verify-plan": [f"-checkpoint={output / 'stage3.json'}"] if checkpoint else [],
+                "verify-plan": [f"-checkpoint={output / PARTITION_PLAN}"] if checkpoint else [],
                 "stats": ["-part=emit", f"-model-output={output / 'model.json'}"],
                 "skeleton": [f"-max-function-ops={args.max_function_ops}",
                              f"-max-tu-functions={args.max_tu_functions}",
@@ -98,8 +93,7 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                 path = output / "model.json"
                 stats = json.loads(path.read_text(encoding="utf-8"))
                 stats["firrtl_provenance"] = [
-                    {"pass": PROVENANCE_PASS_NAMES.get(step["pass"], step["pass"]),
-                     **step["firrtl_provenance"]}
+                    {"pass": step["pass"], **step["firrtl_provenance"]}
                     for step in (*provenance_passes, *passes) if "firrtl_provenance" in step
                 ]
                 simplify.write_json(path, stats)
@@ -109,7 +103,7 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
         raise
     finally:
         timing["pipeline"] = simplify.elapsed_metrics(passes, wall, cpu, args.threads)
-        simplify.write_json(output / "stage3-timing.json", timing)
+        simplify.write_json(output / TIMING, timing)
 
 
 def generate_staged(source, top, output, model_dir, args, *, frontend=None, ingest_threads=None, flat_output=None,
@@ -126,7 +120,7 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
             tempfile.TemporaryDirectory(dir=model_dir.parent, prefix=f".{model_dir.name}-") as work:
         provenance_passes = []
         if session is not None:
-            first, second = output / "stage1", output / "stage2"
+            first, second = output / "simplify", output / "partition"
             result = simplify.run_simplify(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
                                        project_two_state=True, flat_output=flat_output,
                                        session=session, checkpoint=checkpoints)
@@ -170,10 +164,10 @@ def generate_from_existing_entry(source, top, output, model_dir, args, *, fronte
                                  overwrite=True, checkpoints=True):
     output.mkdir(parents=True, exist_ok=True)
     wall, cpu = time.perf_counter(), time.process_time()
-    row = {"schema": "wolvrix.f54.end-to-end.v1", "source": str(source), "model": "event-staged",
+    row = {"schema": "wolvrix.grhsim.end-to-end.v1", "source": str(source), "model": "event-staged",
            "threads": args.threads, "capacity": args.capacity, "success": False,
            "compile": {"status": "not-requested"}}
-    checkpoint = output / "stage3.json"
+    checkpoint = output / PARTITION_PLAN
     try:
         with measure_staged_generation(row, output, wall, cpu):
             generate_staged(source, top, output, model_dir, args, frontend=frontend, ingest_threads=ingest_threads,
@@ -186,7 +180,7 @@ def generate_from_existing_entry(source, top, output, model_dir, args, *, fronte
             replay.mkdir(exist_ok=True)
             run_emit(checkpoint, None, replay, model_dir, args, verify_only=True)
             if not filecmp.cmp(checkpoint, replay / checkpoint.name, shallow=False):
-                raise ValueError("Stage-three checkpoint round trip changed stable GRH JSON bytes")
+                raise ValueError("Partition plan checkpoint round trip changed stable GRH JSON bytes")
             copy_checkpoint(replay / checkpoint.name, roundtrip_output)
         row["success"] = True
     except Exception as error:
@@ -288,8 +282,7 @@ def run_hdlbits_driver(row, case, model, output, args):
 
 
 def staged_timings(output, from_partition):
-    files = ("stage3-timing.json",) if from_partition else (
-        "stage1/timing.json", "stage2/timing.json", "stage3-timing.json")
+    files = (TIMING,) if from_partition else (f"simplify/{simplify.TIMING}", f"partition/{partition.TIMING}", TIMING)
     return {path: path.stat().st_mtime_ns for file in files if (path := output / file).is_file()}
 
 
@@ -345,7 +338,7 @@ def run_case(args):
     source, output = args.input.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     model = output / "model"
-    row = {"schema": "wolvrix.f54.end-to-end.v1", "case": args.case or source.stem, "source": str(source),
+    row = {"schema": "wolvrix.grhsim.end-to-end.v1", "case": args.case or source.stem, "source": str(source),
            "model": args.model, "capacity": args.capacity, "threads": args.threads, "success": False,
            "cxx": args.cxx, "cxxflags": args.cxxflags, "compile_jobs": args.compile_jobs}
     try:
@@ -425,7 +418,7 @@ def summarize(path, args, rows, elapsed):
             data = read_json(Path(timing))
             steps.extend(step for group in ("prefix", "read", "passes") for step in data.get(group, []))
         measured_passes.append({"passes": steps})
-    result = {"schema": "wolvrix.f54.end-to-end-suite.v1", "model": args.model,
+    result = {"schema": "wolvrix.grhsim.end-to-end-suite.v1", "model": args.model,
               "total": len(rows), "passed": len(passed), "failed": len(rows) - len(passed),
               "wall_s": elapsed, "pass_totals": simplify.totals_by_pass(measured_passes, "passes"),
               "generation_total": simplify.total_metrics([row["generation"] for row in rows
@@ -481,7 +474,7 @@ def compare_hdlbits(path):
         statuses = {name: "missing" if row is None else "pass" if row["success"] else "fail"
                     for name, row in sides.items()}
         rows.append({"case": case, "status": statuses, **sides})
-    result = {"schema": "wolvrix.f54.hdlbits-comparison.v1", "total": len(rows),
+    result = {"schema": "wolvrix.grhsim.hdlbits-comparison.v1", "total": len(rows),
               "passed": {name: sum(row["status"][name] == "pass" for row in rows) for name in MODELS},
               "differences": [row["case"] for row in rows if len(set(row["status"].values())) > 1],
               "cases": rows}
@@ -524,7 +517,7 @@ def compare_traces(output, rows):
         else:
             compared.append({"case": case, "capacity": row["capacity"], "status": "unavailable",
                              "event": str(baseline), "event-staged": str(staged)})
-    simplify.write_json(output / "comparison.json", {"schema": "wolvrix.f54.trace-comparison.v1",
+    simplify.write_json(output / "comparison.json", {"schema": "wolvrix.grhsim.trace-comparison.v1",
                                                   "passed": sum(row["status"] == "pass" for row in compared),
                                                   "total": len(compared), "cases": compared})
     return 0 if all(row["status"] == "pass" for row in compared) else 1
@@ -554,20 +547,20 @@ def check_entry_frontend(output):
         "flattened checkpoint": ("resume/event-staged", ("read-grh",)),
     }
     for entry, (directory, prefix) in expected.items():
-        timing = read_json(output / directory / "stage1/timing.json")
+        timing = read_json(output / directory / "simplify" / simplify.TIMING)
         actual = tuple(step["pass"] for step in timing["prefix"])
-        if actual != prefix or timing["passes"][0]["pass"] != "grhsim-stage1-project-two-state":
+        if actual != prefix or timing["passes"][0]["pass"] != "grhsim-simplify-two-state":
             raise ValueError(f"Unexpected {entry} frontend: {actual}")
         print(f"{entry}: {', '.join(actual)}", flush=True)
-    original = output / "event-staged/stage1/stage1.json"
-    replay = output / "resume/event-staged/stage1/stage1.json"
+    original = output / "event-staged/simplify" / simplify.CHECKPOINT
+    replay = output / "resume/event-staged/simplify" / simplify.CHECKPOINT
     if not filecmp.cmp(original, replay, shallow=False):
-        raise ValueError("Resuming the flat GRH changed the stage-one checkpoint")
+        raise ValueError("Resuming the flat GRH changed the simplify checkpoint")
     if not filecmp.cmp(output / "final.json", output / "roundtrip.json", shallow=False):
         raise ValueError("Replaying the final checkpoint changed its bytes")
     without_checkpoints = output / "no-checkpoints"
-    for path in ("flat.json", "final.json", "roundtrip.json", "event-staged/stage1/stage1.json",
-                 "event-staged/stage2/stage2.json", "event-staged/stage3.json"):
+    for path in ("flat.json", "final.json", "roundtrip.json", f"event-staged/simplify/{simplify.CHECKPOINT}",
+                 f"event-staged/partition/{partition.CHECKPOINT}", f"event-staged/{PARTITION_PLAN}"):
         if (without_checkpoints / path).exists():
             raise ValueError(f"Unexpected checkpoint with persistence disabled: {path}")
     original_model = output / "model"
@@ -618,7 +611,7 @@ def main():
     run.add_argument("--case")
     run.add_argument("--kind", choices=("hdlbits", "trace", "fixture"))
     run.add_argument("--generate-only", action="store_true")
-    run.add_argument("--from-stage2", dest="from_partition", action="store_true", help="load a checked stage-two GRH checkpoint")
+    run.add_argument("--from-partition", action="store_true", help="load a verified partition GRH checkpoint")
     run.add_argument("--no-checkpoints", action="store_true", help="skip writing stage boundary checkpoints")
     hdlbits = commands.add_parser("hdlbits")
     hdlbits.add_argument("--duts", nargs="+", required=True)

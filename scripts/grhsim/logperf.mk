@@ -177,7 +177,7 @@ logperf_regression:
 	    WOLVRIX_CMAKE_ARGS="$(LOGPERF_REGRESSION_CMAKE)" \
 	    WOLVRIX_TEST_TMP="$(LOGPERF_REGRESSION)/tmp" WOLVRIX_TEST_CCACHE="$(LOGPERF_REGRESSION)/ccache" \
 	    GRHSIM_FROZEN_EVENT_BASELINE="$(LOGPERF_ROUND)/../R50/regression" \
-	    GRHSIM_BUILD_JOBS=8 GRHSIM_TEST_CASE_JOBS=1 >"$(LOGPERF_REGRESSION)/test_f54_all.log" 2>&1 || status=$$?; \
+	    GRHSIM_BUILD_JOBS=8 GRHSIM_TEST_CASE_JOBS=1 >"$(LOGPERF_REGRESSION)/test_grhsim_all.log" 2>&1 || status=$$?; \
 	    $(call logperf_note,make test_grhsim_all 退出 $$status，$(call logperf_result,regression)); \
 	    exit $$status
 

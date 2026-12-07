@@ -1,5 +1,5 @@
 GRHSIM_PARTITION_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02
-GRHSIM_PARTITION_OUTPUT ?= $(GRHSIM_PARTITION_WORK)/stage2
+GRHSIM_PARTITION_OUTPUT ?= $(GRHSIM_PARTITION_WORK)/partition
 GRHSIM_EVENT_PARTITION_CAPACITY ?= 64
 GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE ?= 0
 GRHSIM_PARTITION_UNBOUNDED_WRITES ?= 0
@@ -26,10 +26,10 @@ build_grhsim_partition:
 	@set -o pipefail; TMPDIR="$(abspath $(GRHSIM_PARTITION_WORK))/tmp" CCACHE_DIR="$(abspath $(GRHSIM_PARTITION_WORK))/ccache" \
 		CMAKE_BUILD_PARALLEL_LEVEL="$(GRHSIM_BUILD_JOBS)" $(MAKE) --no-print-directory build \
 		WOLVRIX_CMAKE_ARGS='$(WOLVRIX_CMAKE_ARGS) -DSKBUILD_PLATLIB_DIR=.' \
-		WOLVRIX_BUILD_TARGETS='wolvrix_python $(GRHSIM_PARTITION_TEST_TARGETS)' 2>&1 | tee "$(GRHSIM_PARTITION_WORK)/build-f54-stage2.log"
+		WOLVRIX_BUILD_TARGETS='wolvrix_python $(GRHSIM_PARTITION_TEST_TARGETS)' 2>&1 | tee "$(GRHSIM_PARTITION_WORK)/build-grhsim-partition.log"
 
 run_grhsim_partition: build_grhsim_partition
-	@test -n "$(GRHSIM_PIPELINE_INPUT)" || { echo 'Set GRHSIM_PIPELINE_INPUT to a stage-one checkpoint.'; exit 2; }
+	@test -n "$(GRHSIM_PIPELINE_INPUT)" || { echo 'Set GRHSIM_PIPELINE_INPUT to a simplify checkpoint.'; exit 2; }
 	@mkdir -p "$(GRHSIM_PARTITION_OUTPUT)"
 	@set -o pipefail; $(GRHSIM_RUN_PARTITION) run --input "$(GRHSIM_PIPELINE_INPUT)" --output "$(GRHSIM_PARTITION_OUTPUT)" \
 		$(if $(GRHSIM_PIPELINE_TOP),--top "$(GRHSIM_PIPELINE_TOP)") 2>&1 | tee "$(GRHSIM_PARTITION_OUTPUT)/run.log"
@@ -39,19 +39,19 @@ test_grhsim_partition: test_grhsim_partition_passes test_grhsim_partition_determ
 test_grhsim_partition_passes: build_grhsim_partition
 	@set -o pipefail; TMPDIR="$(abspath $(GRHSIM_PARTITION_WORK))/tmp" CCACHE_DIR="$(abspath $(GRHSIM_PARTITION_WORK))/ccache" \
 		ctest --test-dir "$(WOLVRIX_BUILD_DIR)" --output-on-failure --no-tests=error -R '^grhsim-(guide|partition)-' \
-		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-f54-stage2-passes.log"
+		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-grhsim-partition-passes.log"
 
 test_grhsim_partition_determinism: build_grhsim_partition
-	@set -o pipefail; $(GRHSIM_RUN_PARTITION) determinism --output "$(GRHSIM_PARTITION_WORK)/stage2-determinism" --top top_module \
+	@set -o pipefail; $(GRHSIM_RUN_PARTITION) determinism --output "$(GRHSIM_PARTITION_WORK)/partition-determinism" --top top_module \
 		--inputs "$(GRHSIM_HDLBITS_DUTS)/dut_118.v" "$(GRHSIM_HDLBITS_DUTS)/dut_026.v" "$(GRHSIM_FEEDBACK_FIXTURE)" \
-		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-f54-stage2-determinism.log"
+		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-grhsim-partition-determinism.log"
 
 test_grhsim_partition_hdlbits: build_grhsim_partition
 	@set -o pipefail; $(GRHSIM_RUN_PARTITION) suite --dut-dir "$(GRHSIM_HDLBITS_DUTS)" --top top_module \
-		--oracle "$(GRHSIM_PARTITION_ORACLE)" --output "$(GRHSIM_PARTITION_WORK)/stage2-hdlbits" \
-		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-f54-stage2-hdlbits.log"
+		--oracle "$(GRHSIM_PARTITION_ORACLE)" --output "$(GRHSIM_PARTITION_WORK)/partition-hdlbits" \
+		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-grhsim-partition-hdlbits.log"
 
 test_grhsim_partition_firrtl: build_grhsim_partition
 	@set -o pipefail; $(GRHSIM_RUN_PARTITION) suite --inputs $(foreach file,$(GRHSIM_FIRRTL_FIXTURES),"$(file)") \
-		--oracle "$(GRHSIM_PARTITION_ORACLE)" --output "$(GRHSIM_PARTITION_WORK)/stage2-firrtl" \
-		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-f54-stage2-firrtl.log"
+		--oracle "$(GRHSIM_PARTITION_ORACLE)" --output "$(GRHSIM_PARTITION_WORK)/partition-firrtl" \
+		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-grhsim-partition-firrtl.log"

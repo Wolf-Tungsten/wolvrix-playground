@@ -21,13 +21,13 @@ def run(args):
     model = output / "model"
     started, cpu = time.perf_counter(), time.process_time()
     try:
-        if args.route in ("event-staged", "stage2-replay"):
+        if args.route in ("event-staged", "partition-replay"):
             with emit.measure_staged_generation(row, output, started, cpu):
                 emit.generate_staged(source, TOP, output, model, args,
-                                       from_partition=args.route == "stage2-replay")
+                                       from_partition=args.route == "partition-replay")
         elif args.route == "r04":
             with emit.measure_staged_generation(row, output, started, cpu):
-                first, second = output / "stage1", output / "stage2"
+                first, second = output / "simplify", output / "partition"
                 simplify.run_simplify(source, TOP, first, args.threads, project_two_state=True)
                 partition.run_partition(first / simplify.CHECKPOINT, TOP, second, args.threads, args.capacity, in_memory=False)
                 model.mkdir(exist_ok=True)
@@ -62,7 +62,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--route", choices=("event", "event-staged", "r04", "stage2-replay"),
+    parser.add_argument("--route", choices=("event", "event-staged", "r04", "partition-replay"),
                         required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)

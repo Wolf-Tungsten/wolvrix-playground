@@ -15,7 +15,7 @@ else:
     import simplify
 
 
-CHECKPOINT = "stage2.json"
+CHECKPOINT = "partition.json"
 MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
@@ -52,16 +52,16 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
     loads, guide_passes, passes = [], [], []
-    timing = {"schema": "wolvrix.f54.stage2-timing.v1", "input": str(source),
+    timing = {"schema": "wolvrix.grhsim.partition-timing.v1", "input": str(source),
               "read": loads, "guide": guide_passes, "passes": passes, "success": False}
     wall, cpu = time.perf_counter(), time.process_time()
     try:
         replay = session is None
         with (simplify.wolvrix.Session() if replay else nullcontext(session)) as session, \
-                tempfile.TemporaryDirectory(dir=output, prefix="stage2-") as work:
+                tempfile.TemporaryDirectory(dir=output, prefix="partition-") as work:
             work = Path(work)
             if replay:
-                simplify.measure(loads, "read-stage1", 1, lambda: simplify.read_input(session, source, top))
+                simplify.measure(loads, "read-simplify-checkpoint", 1, lambda: simplify.read_input(session, source, top))
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
@@ -94,7 +94,7 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
                             args.append("-cross-node-values")
                     simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
             finally:
-                timing["stage2"] = simplify.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
+                timing["partition"] = simplify.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
             timing["model"] = json.loads((work / MODEL).read_text(encoding="utf-8"))
             if checkpoint:
                 (work / CHECKPOINT).replace(output / CHECKPOINT)
@@ -114,31 +114,31 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
 
 
 def run_case(source, top, output, threads, capacity, oracle, **partition_options):
-    first = output / "stage1"
-    second = output / "stage2"
+    first = output / "simplify"
+    second = output / "partition"
     second.mkdir(parents=True, exist_ok=True)
     row = {"case": source.stem, "source": str(source), "success": False}
     print(f"Running {source.name}", flush=True)
-    row["stage1"] = simplify.run_case(source, top, first, threads)
-    row["stage1_checkpoint"] = str(first / simplify.CHECKPOINT)
-    if not row["stage1"]["success"]:
-        row["error"] = "stage1 failed"
+    row["simplify"] = simplify.run_case(source, top, first, threads)
+    row["simplify_checkpoint"] = str(first / simplify.CHECKPOINT)
+    if not row["simplify"]["success"]:
+        row["error"] = "simplify failed"
         return row
-    options = ["run", "--input", row["stage1_checkpoint"], "--output", str(second)]
-    options.extend(("--top", row["stage1"]["top"]))
+    options = ["run", "--input", row["simplify_checkpoint"], "--output", str(second)]
+    options.extend(("--top", row["simplify"]["top"]))
     command = [sys.executable, "-S", str(Path(__file__).resolve()),
                "--threads", str(threads), *partition_arguments(capacity, prefix="--", **partition_options), *options]
     log_path = second / "run.log"
     with log_path.open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
-    row["stage2_log"] = str(log_path)
+    row["partition_log"] = str(log_path)
     if result.returncode:
-        row["error"] = f"stage2 exited with status {result.returncode}"
+        row["error"] = f"partition exited with status {result.returncode}"
         return row
-    row["stage2"] = json.loads((second / TIMING).read_text(encoding="utf-8"))
-    row["success"] = row["stage2"]["success"]
+    row["partition"] = json.loads((second / TIMING).read_text(encoding="utf-8"))
+    row["success"] = row["partition"]["success"]
     if oracle and row["success"]:
-        command = [str(oracle), "--checkpoint", str(second / CHECKPOINT), row["stage1_checkpoint"]]
+        command = [str(oracle), "--checkpoint", str(second / CHECKPOINT), row["simplify_checkpoint"]]
         log_path = output / "differential.log"
         with log_path.open("w", encoding="utf-8") as log:
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
@@ -161,17 +161,17 @@ def run_suite(sources, args):
     differential = {key: 0 for key in ("pass", "not-applicable", "fail", "not-run")}
     for row in rows:
         differential[row.get("differential", {}).get("status", "not-run")] += 1
-    partition_results = [row["stage2"] for row in verified]
+    partition_results = [row["partition"] for row in verified]
     aggregate = {
-        "stage1_passes": simplify.totals_by_pass([row["stage1"] for row in verified], "passes"),
-        "stage1_total": simplify.total_metrics([row["stage1"]["stage1"] for row in verified], args.threads),
-        "stage2_passes": simplify.totals_by_pass(partition_results, "passes"),
-        "stage2_total": simplify.total_metrics([row["stage2"] for row in partition_results], args.threads),
+        "simplify_passes": simplify.totals_by_pass([row["simplify"] for row in verified], "passes"),
+        "simplify_total": simplify.total_metrics([row["simplify"]["simplify"] for row in verified], args.threads),
+        "partition_passes": simplify.totals_by_pass(partition_results, "passes"),
+        "partition_total": simplify.total_metrics([row["partition"] for row in partition_results], args.threads),
         "pipeline_total": simplify.total_metrics(
-            [p for row in verified for p in (row["stage1"]["pipeline"], row["stage2"]["pipeline"])], None),
+            [p for row in verified for p in (row["simplify"]["pipeline"], row["partition"]["pipeline"])], None),
     }
     simplify.write_json(args.output / "summary.json", {
-        "schema": "wolvrix.f54.stage2-suite.v1", "threads": args.threads, "capacity": args.capacity,
+        "schema": "wolvrix.grhsim.partition-suite.v1", "threads": args.threads, "capacity": args.capacity,
         "wall_s": time.perf_counter() - wall, "total": len(rows), "verified": len(verified),
         "differential": differential, "timing_totals": aggregate, "cases": rows,
     })
@@ -188,14 +188,14 @@ def check_determinism(sources, args):
                 for threads in (1, args.threads)]
         identical = False
         if all(row["success"] for row in runs):
-            paths = [Path(row["stage2"]["checkpoint"]) for row in runs]
+            paths = [Path(row["partition"]["checkpoint"]) for row in runs]
             data = [path.read_bytes() for path in paths]
             identical = data[0] == data[1]
             for row, path, contents in zip(runs, paths, data):
                 row["checkpoint_identity"] = simplify.checkpoint_identity(path, contents)
             with simplify.wolvrix.Session() as session:
                 replay = output / "replay.json"
-                simplify.read_input(session, paths[0], runs[0]["stage2"]["top"])
+                simplify.read_input(session, paths[0], runs[0]["partition"]["top"])
                 simplify.run_pass(session, [], "grhsim-partition-verify", simplify.DESIGN, args.threads,
                                 [f"-threads={args.threads}", f"-checkpoint={replay}"])
                 replay_identical = replay.read_bytes() == data[0]
@@ -210,7 +210,7 @@ def check_determinism(sources, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run and verify the F54 stage-two compiler")
+    parser = argparse.ArgumentParser(description="Run and verify the GRHSIM partition passes")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--capacity", type=int, default=64)
     parser.add_argument("--fixed-cost", type=int, default=0)

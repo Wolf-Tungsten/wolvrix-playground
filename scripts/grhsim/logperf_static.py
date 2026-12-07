@@ -87,10 +87,13 @@ def model_shape(root, route):
         return {"supernodes": model["supernode_count"],
                 "emitted_supernodes": model["emitted_supernode_count"],
                 "members": model["supernodes_members"]["sum"], "scope": "Final GSIM graph"}
-    partition = read_json(root / "stage2/model.json")
+    partition_path = root / "partition/model.json"
+    if not partition_path.exists():
+        partition_path = root / "stage2/model.json"  # Frozen F54 model layout.
+    partition = read_json(partition_path)
     optimized = read_json(root / "model.json")
     return {"supernodes": len(optimized["node_operations"]), "members": optimized["operations"],
-            "stage2_supernodes": partition["node_count"], "scope": "Stage 3 scheduled Compute graph"}
+            "partition_supernodes": partition["node_count"], "scope": "Partitioned Compute graph"}
 
 
 class GsimSource:
