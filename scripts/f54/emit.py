@@ -81,7 +81,8 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
             if dispatch is not None:
                 options["skeleton"].append(f"-dispatch={dispatch}")
             for name in (STEPS[:3] if verify_only else STEPS):
-                pass_name = "grhsim-partition-local" if name == "local" else f"grhsim-emit-{name}"
+                stage = "partition" if name in ("local", "shape") else "emit"
+                pass_name = f"grhsim-{stage}-{name}"
                 simplify.run_pass(session, passes, pass_name, simplify.DESIGN,
                                 args.threads, [*common, *options.get(name, [])])
                 if name == "verify" and os.environ.get("F54_PROVENANCE") == "1":

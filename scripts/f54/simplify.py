@@ -94,6 +94,8 @@ def run_pass(session, steps, name, design, threads, args, **details):
         report_name = "grhsim-stage1-activity"
     elif name == "grhsim-partition-local":
         report_name = "grhsim-stage3-local"
+    elif name == "grhsim-partition-shape":
+        report_name = "grhsim-stage3-shape"
     else:
         for current, recorded in REPORT_PASS_PREFIXES.items():
             if name.startswith(current):
