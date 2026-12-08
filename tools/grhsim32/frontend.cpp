@@ -142,9 +142,6 @@ void lowerDesign(core::PassManager &manager, core::Design &design)
 void applySelectedMemToReg(core::PassManager &manager, core::Design &design,
                            const fs::path &listPath, std::string_view rowLimit)
 {
-    if (!migrationPassAvailable("mem-to-reg")) {
-        return;
-    }
     const auto start = TimingClock::now();
     const auto selected = grhsim32::readSelectedMemories(listPath);
     // The factory's default selection is all memories.
