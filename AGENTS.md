@@ -14,6 +14,9 @@
   - `wolvrix/lib/emit/*.cpp` - Concrete emit implementations
   - `wolvrix/lib/core/store.cpp` - Store GRH as JSON
   - `wolvrix/lib/core/load.cpp` - Load GRH from JSON
+  - `tools/grhsim32/` - Native P22D frontend
+  - `scripts/grhsim32.py` - P22D driver
+  - `config/grhsim32.json` - P22D configuration
 - Documentation and design notes are in `wolvrix/docs/` (e.g., GRH spec, overview); keep feature-level docs there.
 - External dependencies are vendored as git submodules under `wolvrix/external/` (notably `wolvrix/external/slang`); ensure `git submodule update --init --recursive` before building.
 - Generated outputs land in `wolvrix/build/bin` (wolvrix binaries) and `build/hdlbits` (HDLBits sims); avoid committing these.
