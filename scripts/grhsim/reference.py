@@ -153,7 +153,12 @@ def run_reference(args):
                 "segmented-nodes": ("_segment_0(", "frame.grh_l_", "frame.grh_write_enabled_"),
             }.get(name)
             if name == "activity-words":
-                if os.environ.get("GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH") == "1":
+                dispatch_mode = os.environ.get("GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH")
+                if dispatch_mode == "2":
+                    markers = ("compute_word_0(", "while (const auto pending = active_[0] & remaining) {",
+                               "const auto bit = __builtin_ctzll(pending);", "active_[0] &= ~selected;",
+                               "if (bit < 32) {")
+                elif dispatch_mode == "1":
                     markers = ("compute_word_0(", "if (active_[0] & remaining & 0x1ULL) {",
                                "if (active_[0] & remaining & 0x2ULL) {")
                 else:
