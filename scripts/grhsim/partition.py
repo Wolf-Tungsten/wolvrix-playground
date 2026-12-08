@@ -60,8 +60,13 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
                exact_wake_sources=False, duplicate_epsilon=None,
-               duplicate_decisions=False, activity_driven_outputs=None, same_activity=None,
+               duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=()):
+    if duplicate_epsilon is None:
+        duplicate_epsilon = os.environ.get("GRHSIM_PARTITION_DUPLICATE_EPSILON") or None
+    duplicate_max_members = os.environ.get("GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS")
+    if duplicate_decisions is None:
+        duplicate_decisions = os.environ.get("GRHSIM_PARTITION_DUPLICATE_DECISIONS") == "1"
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     if same_activity is None:
@@ -121,6 +126,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                     elif name == "duplicate":
                         if duplicate_epsilon is not None:
                             args.append(f"-epsilon={duplicate_epsilon}")
+                        if duplicate_max_members:
+                            args.append(f"-max-members={duplicate_max_members}")
                         if duplicate_decisions:
                             args.append(f"-decisions-output={work / DUPLICATE_DECISIONS}")
                     elif name == "verify" and checkpoint:
@@ -132,6 +139,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                             args.append("-cross-node-values")
                         args.extend(stats_args)
                     simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
+                    if name == "duplicate" and duplicate_decisions:
+                        (work / DUPLICATE_DECISIONS).replace(output / DUPLICATE_DECISIONS)
             finally:
                 timing["partition"] = simplify.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
             timing["model"] = json.loads((work / MODEL).read_text(encoding="utf-8"))
@@ -139,8 +148,6 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                 (work / CHECKPOINT).replace(output / CHECKPOINT)
                 timing["checkpoint"] = str(output / CHECKPOINT)
             (work / MODEL).replace(output / MODEL)
-            if duplicate_decisions:
-                (work / DUPLICATE_DECISIONS).replace(output / DUPLICATE_DECISIONS)
             timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)
@@ -276,7 +283,7 @@ def main():
             command.add_argument("--input", type=Path, required=True)
             command.add_argument("--duplicate-epsilon", type=float,
                                  help="copy budget as a fraction of the pre-duplication graph operation count")
-            command.add_argument("--duplicate-decisions", action="store_true")
+            command.add_argument("--duplicate-decisions", action="store_true", default=None)
             command.add_argument("--activity-driven-outputs", type=int, choices=(0, 1))
         elif name == "suite":
             inputs = command.add_mutually_exclusive_group(required=True)
