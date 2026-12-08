@@ -35,7 +35,7 @@ from analyze_f21_state_elements import (
 )
 from compare_f21_dce_nodes import collect_grh_survivors, collect_gsim_survivors, load_split_ids
 from compare_f21_srcline import compare_stage
-from grhsim_f21_dce_compare import collect_gsim, load_nodes, pack
+from f21_dce_compare import collect_gsim, load_nodes, pack
 from trace_f21_retained import trace_grh
 
 

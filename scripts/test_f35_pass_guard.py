@@ -37,7 +37,7 @@ import sys
 import wolvrix
 from capture_f34_pipeline import production_calls
 from f35_pass_guard import stage_event_options
-from wolvrix_xs_grhsim import firrtl_canonical_pipeline
+from xs_grh import firrtl_canonical_pipeline
 
 with wolvrix.Session() as session:
     session.log_level = 'error'

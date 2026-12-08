@@ -16,7 +16,7 @@ from array import array
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from grhsim_f21_dce_compare import module_name, normalize
+from f21_dce_compare import module_name, normalize
 
 
 RECORD_ID = re.compile(r'\{"id":\s*(\d+)')

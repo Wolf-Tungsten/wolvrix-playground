@@ -19,7 +19,7 @@ from benchmark_xs_firrtl_ingest import (
 )
 from compare_xs_firrtl_ingest import compare, profile_report
 from f16_firrtl_evidence import compare_prefix, summarize
-from wolvrix_xs_grhsim import GRH_PIPELINE
+from xs_grh import GRH_PIPELINE
 
 
 class FirrtlIngestBenchmarkTest(unittest.TestCase):

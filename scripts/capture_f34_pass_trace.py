@@ -40,7 +40,7 @@ def run_grh(args, request, input_sha, *, observer=None):
                             if not type(finder).__module__.startswith('_wolvrix_editable')]
         sys.path.insert(0, str(args.package))
     import wolvrix
-    from wolvrix_xs_grhsim import firrtl_canonical_pipeline
+    from xs_grh import firrtl_canonical_pipeline
 
     identity = native_identity(wolvrix)
     if args.package:

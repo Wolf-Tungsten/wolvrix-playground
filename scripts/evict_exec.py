@@ -4,7 +4,22 @@ import os
 from pathlib import Path
 import sys
 
-from benchmark_grhsim_ir import evict_page_cache
+
+def evict_page_cache(path: Path) -> bool:
+    """Release this executable's cached file pages."""
+    if not path.is_file():
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":

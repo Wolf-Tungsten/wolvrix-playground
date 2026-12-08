@@ -9,9 +9,10 @@ from pathlib import Path
 
 import wolvrix
 
-from grhsim_flow import run_pass
-from grhsim_provenance import file_identity, loaded_libraries
-from wolvrix_xs_grhsim import firrtl_canonical_pipeline, read_source_manifest, resolve_flat_prefix, timed
+from xs_grh import run_pass
+from artifact_identity import file_identity, loaded_libraries
+from xs_firrtl_inputs import read_source_manifest
+from xs_grh import firrtl_canonical_pipeline, timed
 
 
 def write_edges(snapshot: Path, stage: str, input_sha256: str) -> dict:
@@ -75,20 +76,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--firrtl", type=Path, required=True)
     parser.add_argument("--sources-manifest", type=Path, required=True)
-    parser.add_argument("--generation-identity", type=Path, required=True)
-    parser.add_argument("--final-checkpoint", type=Path)
-    parser.add_argument("--replay-final-dce", action="store_true")
     parser.add_argument("--audit-value-cycles", action="store_true",
                         help="require the final DCE Value dependency graph to be acyclic")
     parser.add_argument("--top", default="SimTop")
     parser.add_argument("--threads", type=int, default=10)
     args = parser.parse_args()
-    if args.replay_final_dce and args.stage != "final-dce":
-        parser.error("--replay-final-dce requires --stage final-dce")
     if args.audit_value_cycles and args.stage != "final-dce":
         parser.error("--audit-value-cycles requires --stage final-dce")
-    if args.stage == "final-dce" and not (args.final_checkpoint or args.replay_final_dce):
-        parser.error("final-dce requires --final-checkpoint or --replay-final-dce")
     if args.threads < 1:
         parser.error("--threads must be positive")
     return args
@@ -96,17 +90,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    identity = json.loads(args.generation_identity.read_text(encoding="utf-8"))
-    if identity.get("kind") != "original-firrtl-mixed":
-        raise ValueError("expected an original mixed FIRRTL capture identity")
     request = read_source_manifest(args.sources_manifest, args.top)
-    identities = {row["path"]: row["sha256"] for row in identity["inputs"].values()}
     inputs = [args.sources_manifest.resolve(), *(Path(row["path"]) for row in request["sources"])]
-    inputs.extend(Path(request["input_root"], path).resolve()
-                  for path in request["firrtl_options"].get("annotation_files", []))
+    inputs.extend(Path(path) for path in request["firrtl_options"].get("annotation_files", []))
     input_hashes = {str(path): file_identity(path)["sha256"] for path in inputs}
-    if any(identities.get(path) != digest for path, digest in input_hashes.items()):
-        raise ValueError("input differs from the original GRH generation identity")
     firrtl = str(args.firrtl.resolve())
     if sum(row["language"] == "firrtl" and row["path"] == firrtl for row in request["sources"]) != 1:
         raise ValueError("comparison FIRRTL must be a source in the GRH ingest request")
@@ -123,44 +110,21 @@ def main() -> int:
     with wolvrix.Session() as session:
         session.log_level = "info"
         session.diagnostics_raise_min_level = "none"
-        if args.stage == "ingest" or args.replay_final_dce:
-            request["firrtl_options"]["lower_threads"] = args.threads
-            timed("ingest-firrtl", lambda: session.read_sources(**request, out_design=design),
-                  check_diagnostics=True)
-            capture["threads"] = args.threads
-            capture["loaded_libraries"] = loaded_libraries()
-            if args.replay_final_dce:
-                original = identity["configuration"]["arguments"]
-                pipeline = firrtl_canonical_pipeline(single_clock=True,
-                    clock=original["clock_port"], reset=original["reset_port"])
-                capture["projection_passes"] = []
-                capture["replay_passes"] = [name for name, _ in pipeline]
-                keep_declared = {"xmr-resolve", "hier-flatten", "event-exemption",
-                                 "remove-singleton-state-axis", "comb-loop-elim"}
-                for name, options in pipeline:
-                    options.setdefault("keep_declared_symbols", name in keep_declared)
-                    if name == "hier-flatten":
-                        options["args"] = [f"-threads={args.threads}"]
-                    run_pass(session, name, design=design,
-                             top=args.top if name == "event-exemption" else None, **options)
-            else:
-                capture["hierarchical_semantic_stats"] = session.semantic_stats(design=design)
-                capture["projection_passes"] = ["xmr-resolve", "hier-flatten"]
-                run_pass(session, "xmr-resolve", design=design)
-                run_pass(session, "hier-flatten", design=design, args=[f"-threads={args.threads}"])
+        request["firrtl_options"]["lower_threads"] = args.threads
+        timed("ingest-firrtl", lambda: session.read_sources(**request, out_design=design),
+              check_diagnostics=True)
+        capture["threads"] = args.threads
+        capture["loaded_libraries"] = loaded_libraries()
+        if args.stage == "ingest":
+            capture["hierarchical_semantic_stats"] = session.semantic_stats(design=design)
+            pipeline = [("xmr-resolve", {}), ("hier-flatten", {})]
         else:
-            checkpoint = args.final_checkpoint.resolve()
-            post_opt, prefix = resolve_flat_prefix(checkpoint, top=args.top)
-            if not post_opt or any(prefix.get(key) != value for key, value in identity["flat_grh_prefix"].items()):
-                raise ValueError("checkpoint differs from the recorded final DCE prefix")
-            capture["checkpoint"] = str(checkpoint)
-            capture["checkpoint_sha256"] = file_identity(checkpoint)["sha256"]
-            capture["projection_passes"] = []
-            timed("load final DCE checkpoint", lambda: session.read_json_file(str(checkpoint), out_design=design),
-                  check_diagnostics=True)
-            metadata = session.graph_metadata(design=design, top=args.top)["metadata"]
-            if metadata.get("grhsim.model") != "single-clock":
-                raise ValueError("expected the final DCE checkpoint of the single-clock model")
+            pipeline = firrtl_canonical_pipeline()
+        capture["projection_passes"] = [name for name, _ in pipeline]
+        for name, options in pipeline:
+            if name == "hier-flatten":
+                options = {**options, "args": [f"-threads={args.threads}"]}
+            run_pass(session, name, design=design, **options)
         if args.audit_value_cycles:
             # With repair disabled, the pass fails on every remaining Value SCC,
             # including self edges and SCCs classified as false at bit level.

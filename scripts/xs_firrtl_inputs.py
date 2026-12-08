@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import re
 from pathlib import Path
 
 
@@ -130,42 +129,9 @@ def normalize_manifest(path, *, top, firrtl=None):
     return manifest
 
 
-def bind_xiangshan_single_clock_models(manifest):
-    sources = manifest["sources"]
-    source = next(source for source in sources if source["language"] == "firrtl")
-    models = Path(__file__).resolve().parents[1] / "testcase/xs-components/src/f42"
-    implementation_names = {
-        b"ClockGate": "ClockGateModel",
-        b"SimJTAG": "SimJtagModel",
-        b"SDCardHelper": "SDCardHelperModel",
-    }
-    bindings = manifest.setdefault("external_bindings", [])
-    explicitly_bound = {binding["module"] for binding in bindings}
-    definitions = re.compile(rb"  extmodule ([^ :]+) *:")
-    module = None
-    selected = {}
-    with Path(source["path"]).open("rb") as stream:
-        for line in stream:
-            if line.startswith(b"  ") and line[2:3] != b" ":
-                match = definitions.match(line)
-                module = match[1].decode() if match else None
-            elif module and line.startswith(b"    defname = "):
-                name = line.split()[2]
-                if name in implementation_names:
-                    selected[module] = (implementation_names[name], {})
-            elif module in selected and selected[module][0] == "SimJtagModel" and line.startswith(b"    parameter TICK_DELAY = "):
-                value = int(line.split()[3])
-                selected[module][1]["TICK_DELAY"] = {
-                    "kind": "integer", "width": 32, "signed": True,
-                    "bits": f"{value & 0xffffffff:032b}",
-                }
-    for module, (name, parameters) in selected.items():
-        if module in explicitly_bound:
-            continue
-        bindings.append({"module": module, "implementation": {"name": name, "parameters": parameters}})
-        path = models / f"{name}.sv"
-        if not any(entry["path"] == str(path) for entry in sources):
-            sources.append({"language": "sv", "path": str(path), "unit": name})
+def read_source_manifest(path, top):
+    return {key: value for key, value in normalize_manifest(path, top=top).items()
+            if key != "schema"}
 
 
 def main():
@@ -186,7 +152,8 @@ def main():
     parser.add_argument("--node-annotations", choices=["on", "off"], default="on")
     parser.add_argument("--lower-threads", type=int, default=1,
                         help="number of private FIRRTL lowerers (default: 1)")
-    parser.add_argument("--single-clock-models", action="store_true")
+    parser.add_argument("--pipeline", action="store_true",
+                        help="write the GRH preprocessing plan for a prepared ingest request")
     args = parser.parse_args()
     if args.sources_manifest:
         manifest = normalize_manifest(args.sources_manifest, top=args.top, firrtl=args.firrtl)
@@ -198,11 +165,17 @@ def main():
             lower_threads=args.lower_threads)
     else:
         parser.error("--firrtl or --sources-manifest is required")
-    if args.single_clock_models:
-        bind_xiangshan_single_clock_models(manifest)
+    if args.pipeline:
+        from xs_grh import firrtl_canonical_pipeline
+
+        manifest = {"schema": "wolvrix.xs.firrtl-pipeline.v1", "top": args.top,
+                    "stages": ["ingest-firrtl", *(name for name, _ in firrtl_canonical_pipeline())]}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    print(f"FIRRTL mixed inputs: {args.output} ({len(manifest['sources'])} explicit sources)")
+    if args.pipeline:
+        print(f"FIRRTL GRH pipeline: {args.output}")
+    else:
+        print(f"FIRRTL mixed inputs: {args.output} ({len(manifest['sources'])} explicit sources)")
 
 
 if __name__ == "__main__":

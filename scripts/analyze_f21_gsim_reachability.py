@@ -19,7 +19,7 @@ from array import array
 from collections import Counter, deque
 from pathlib import Path
 
-from grhsim_f21_dce_compare import normalize
+from f21_dce_compare import normalize
 
 
 ROOT_TYPES = {"NODE_OUT", "NODE_SPECIAL", "NODE_EXT", "NODE_EXT_IN", "NODE_EXT_OUT"}

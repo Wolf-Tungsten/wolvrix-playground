@@ -10,7 +10,7 @@ from array import array
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
-from grhsim_f21_dce_compare import (
+from f21_dce_compare import (
     OPERANDS,
     RECORD_ID,
     RESULTS,

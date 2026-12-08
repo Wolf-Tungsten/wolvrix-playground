@@ -233,7 +233,7 @@ def main() -> None:
         route = "sv"
         if args.sv_read_args is None:
             parser.error("--sv-filelist requires --sv-read-args")
-        from wolvrix_xs_grhsim import read_slang_args
+        from xs_grh import read_slang_args
         request = {"tops": [args.top], "slang_args": read_slang_args(manifest, args.top, args.sv_read_args.resolve())}
         # The frozen reference filelist contains one absolute source path per line.
         sources = [Path(line.strip()) for line in manifest.read_text().splitlines() if line.strip()]
@@ -345,7 +345,7 @@ def main() -> None:
             (output / "prefix-identity.json").write_text(
                 json.dumps(prefix_identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if run_prefix:
-            from wolvrix_xs_grhsim import GRH_PIPELINE, firrtl_grh_pipeline
+            from xs_grh import GRH_PIPELINE, firrtl_grh_pipeline
             pipeline = firrtl_grh_pipeline(GRH_PIPELINE) if args.f21_dce else GRH_PIPELINE
             if args.f21_dce:
                 # The production finish flow owns the single F22 DCE boundary;

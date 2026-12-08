@@ -10,7 +10,7 @@ from array import array
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from grhsim_f21_dce_compare import OPERANDS, RECORD_ID, RESULTS, int_array, module_name
+from f21_dce_compare import OPERANDS, RECORD_ID, RESULTS, int_array, module_name
 
 
 OP_KIND = re.compile(r'"kind": "([^"]+)"')
@@ -478,7 +478,7 @@ def compare_state_elements(grh: Path, gsim_init: Path, gsim_split: Path,
         "semantics": {
             "grhRetainedElements": "All elements of each surviving aggregate grh.registerDecl; structural retention, not proven necessary.",
             "gsimRetainedElements": "VALID_NODE split members in the GSIM post-RemoveDeadNodes dump, mapped by memberId.",
-            "coarseSurplusElements": "GrhSIM aggregate elements minus GSIM surviving members; an upper-bound representation gap, not a predicted safe DCE deletion count.",
+            "coarseSurplusElements": "GRH aggregate elements minus GSIM surviving members; an upper-bound representation gap, not a predicted safe DCE deletion count.",
             "grhStaticReadElements": "Unique leaf elements touched by statically resolved full or partial reads; dynamic reads are excluded.",
         },
         "totals": {
@@ -626,9 +626,9 @@ def compare_post_split_state_elements(grh_before: Path, grh_after: Path, gsim_in
         },
         "semantics": {
             "grhRetainedElements": "All elements of an unsplit aggregate, or surviving scalar member declarations after memberization.",
-            "exactMemberSet": "Exact equality of GrhSIM and GSIM surviving member-index sets.",
-            "remainingSurplusElements": "Nonnegative GrhSIM-minus-GSIM surviving member count, not a safe-deletion proof.",
-            "grhFewerElements": "Nonnegative GSIM-minus-GrhSIM surviving member count.",
+            "exactMemberSet": "Exact equality of GRH and GSIM surviving member-index sets.",
+            "remainingSurplusElements": "Nonnegative GRH-minus-GSIM surviving member count, not a safe-deletion proof.",
+            "grhFewerElements": "Nonnegative GSIM-minus-GRH surviving member count.",
         },
         "totals": {
             **counter_dict(totals),

@@ -177,7 +177,7 @@ def grh_run(args, package, request, report, summary):
                         if not type(finder).__module__.startswith('_wolvrix_editable')]
     sys.path.insert(0, str(args.package))
     import wolvrix
-    from wolvrix_xs_grhsim import firrtl_canonical_pipeline
+    from xs_grh import firrtl_canonical_pipeline
 
     verify_loaded_native(args.package, package, native_identity(wolvrix))
     prefix, window = production_calls(firrtl_canonical_pipeline(remove_singleton_state_axis=False))

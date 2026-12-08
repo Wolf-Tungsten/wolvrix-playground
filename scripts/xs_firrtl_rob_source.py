@@ -6,11 +6,12 @@ slice used by the trace auditor. No observation masks or models are modified.
 """
 
 from collections import Counter
+import argparse
 import hashlib
 from pathlib import Path
 import re
 
-from grhsim_provenance import file_identity
+from artifact_identity import file_identity, write_identity
 
 
 DEPTH = 352
@@ -295,3 +296,16 @@ def audit_source(firrtl_path, sv_dir):
             "firrtl_out_of_range": "invalidPolicy (captured native policy unknown projects to zero in shared 2state)",
             "sv_out_of_range": "padded indices 352..511 select renameBuffer[0]",
             "limitation": "This recognizes source expressions; it does not prove arbitrary transformed models or authorize changing strict comparison evidence."}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--firrtl", type=Path, required=True)
+    parser.add_argument("--sv-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    write_identity(args.output, audit_source(args.firrtl, args.sv_dir))
+
+
+if __name__ == "__main__":
+    main()

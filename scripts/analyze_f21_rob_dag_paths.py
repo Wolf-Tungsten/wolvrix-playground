@@ -1,4 +1,4 @@
-"""Classify GrhSIM-only ROB edges by their corresponding GSIM DAG paths."""
+"""Classify GRH-only ROB edges by their corresponding GSIM DAG paths."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ from array import array
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
-from grhsim_f21_dce_compare import collect_gsim, module_name, pack, unpack
+from f21_dce_compare import collect_gsim, module_name, pack, unpack
 
 
 def log(message: str) -> None:

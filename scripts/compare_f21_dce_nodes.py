@@ -1,4 +1,4 @@
-"""Compare F21 GrhSIM/GSIM deletion on their common pre-DCE semantic Nodes."""
+"""Compare F21 GRH/GSIM deletion on their common pre-DCE semantic Nodes."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from grhsim_f21_dce_compare import (
+from f21_dce_compare import (
     SEMANTIC_IDS,
     load_nodes,
     module_name,

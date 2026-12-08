@@ -368,7 +368,7 @@ class ExchangeContractTests(unittest.TestCase):
         self.rows[0]['detail_json']['pass'] = 'comb-loop-elim,split-static-array'
         self.write_rows()
         self.assertEqual(verify_bundle(self.directory)['decisions'], 2)
-        self.rows[2]['detail_json']['pass'] = 'grh-to-grhsim'
+        self.rows[2]['detail_json']['pass'] = 'unsupported-pass'
         self.write_rows()
         with self.assertRaisesRegex(ValueError, 'invalid native pass decision'):
             verify_bundle(self.directory)

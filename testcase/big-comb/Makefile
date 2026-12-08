@@ -1,8 +1,6 @@
 SHELL := /bin/bash
 
 PYTHON ?= python3
-WOLVRIX_PYTHON ?= $(abspath ../../.venv/bin/python)
-WOLVRIX_GRHSIM_SCRIPT := $(abspath ../../scripts/wolvrix_xs_grhsim.py)
 CXX = clang++
 MILL ?= mill
 GSIM_BIN ?= ../../reference/gsim/build/gsim/gsim
@@ -14,31 +12,20 @@ BUILD_DIR ?= ../../ptmp/big-comb
 CHISEL_FIR_DIR := $(BUILD_DIR)/chisel-fir
 CHISEL_SV_DIR := $(BUILD_DIR)/chisel-sv
 GSIM_DIR := $(BUILD_DIR)/gsim
-GRHSIM_DIR := $(BUILD_DIR)/grhsim
 GSIM_MODEL_DIR := $(GSIM_DIR)/model
-GRHSIM_MODEL_DIR := $(GRHSIM_DIR)/model
-TB_DIR := $(BUILD_DIR)/tb
 
 CHISEL_SRC := src/main/scala/$(TOP).scala
 FIR := $(CHISEL_FIR_DIR)/$(TOP).fir
 SV := $(CHISEL_SV_DIR)/$(TOP).sv
-BENCH_TB_SRC := tb/big_comb_bench.cpp
-BENCH_TB := $(TB_DIR)/big_comb_bench
-BENCH_LOG := $(TB_DIR)/big_comb_bench.log
 GSIM_GRAPH_STATS := $(GSIM_MODEL_DIR)/$(TOP)_0Final_Stats.json
-GRHSIM_JSON := $(GRHSIM_DIR)/$(TOP).json
 GSIM_BUILD_STAMP := $(GSIM_DIR)/obj/.stamp
 
 GSIM_FLAGS ?= --supernode-max-size=8 --cpp-max-size-KB=512
 GSIM_CXXFLAGS ?= -O3 -std=c++17 -fbracket-depth=2048 -Wno-parentheses-equality -I$(abspath $(GSIM_MODEL_DIR))
-GRHSIM_CXXFLAGS ?= -O3 -std=c++20
-BENCH_CXXFLAGS ?= -O3 -std=c++20 -I$(abspath $(GSIM_MODEL_DIR)) -I$(abspath $(GRHSIM_MODEL_DIR))
-BENCH_VECTORS ?= 100000
-BENCH_VERIFY ?= 2048
 
-.PHONY: all generate chisel-fir chisel-sv gsim grhsim bench run clean
+.PHONY: all generate chisel-fir chisel-sv gsim clean
 
-all: bench
+all: gsim
 
 generate: $(FIR) $(SV)
 
@@ -74,39 +61,6 @@ $(GSIM_BUILD_STAMP): $(GSIM_MODEL_DIR)/$(TOP)0.cpp
 	@touch $@
 
 gsim: $(GSIM_BUILD_STAMP)
-
-$(GRHSIM_MODEL_DIR)/Makefile $(GRHSIM_JSON) &: $(SV) $(WOLVRIX_GRHSIM_SCRIPT)
-	@mkdir -p $(GRHSIM_MODEL_DIR)
-	@find "$(abspath $(CHISEL_SV_DIR))" -maxdepth 1 -name '*.sv' -print | sort > "$(GRHSIM_DIR)/rtl.f"
-	@: > "$(GRHSIM_DIR)/read_args.txt"
-	set -o pipefail; PYTHONDONTWRITEBYTECODE=1 $(WOLVRIX_PYTHON) $(WOLVRIX_GRHSIM_SCRIPT) \
-		"$(GRHSIM_DIR)/rtl.f" $(TOP) "$(GRHSIM_DIR)/flat_grh.json" \
-		"$(GRHSIM_JSON)" "$(GRHSIM_DIR)/roundtrip.json" \
-		"$(GRHSIM_DIR)/read_args.txt" info --emit-cpp-dir "$(GRHSIM_MODEL_DIR)" \
-		2>&1 | tee "$(GRHSIM_DIR)/emit.log"
-	test -f $(GRHSIM_MODEL_DIR)/Makefile
-	test -f $(GRHSIM_MODEL_DIR)/grhsim_$(TOP).hpp
-	test -f $(GRHSIM_JSON)
-
-grhsim: $(GRHSIM_MODEL_DIR)/Makefile
-	$(MAKE) -C $(GRHSIM_MODEL_DIR) CXX=$(CXX) CXXFLAGS="$(GRHSIM_CXXFLAGS)"
-
-$(BENCH_TB): $(BENCH_TB_SRC) $(GSIM_BUILD_STAMP) $(GRHSIM_MODEL_DIR)/libgrhsim_$(TOP).a
-	@mkdir -p $(TB_DIR)
-	$(CXX) $(BENCH_CXXFLAGS) \
-		$(BENCH_TB_SRC) \
-		$(GSIM_DIR)/obj/*.o \
-		$(GRHSIM_MODEL_DIR)/libgrhsim_$(TOP).a \
-		-o $@
-
-$(GRHSIM_MODEL_DIR)/libgrhsim_$(TOP).a: $(GRHSIM_MODEL_DIR)/Makefile
-	$(MAKE) -C $(GRHSIM_MODEL_DIR) CXX=$(CXX) CXXFLAGS="$(GRHSIM_CXXFLAGS)"
-
-bench: $(BENCH_TB)
-	@mkdir -p $(TB_DIR)
-	set -o pipefail; $(BENCH_TB) --vectors $(BENCH_VECTORS) --verify $(BENCH_VERIFY) 2>&1 | tee $(BENCH_LOG)
-
-run: bench
 
 clean:
 	rm -rf $(BUILD_DIR) out

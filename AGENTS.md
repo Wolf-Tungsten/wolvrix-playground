@@ -14,9 +14,6 @@
   - `wolvrix/lib/emit/*.cpp` - Concrete emit implementations
   - `wolvrix/lib/core/store.cpp` - Store GRH as JSON
   - `wolvrix/lib/core/load.cpp` - Load GRH from JSON
-- GRHSIM event pipeline passes live in `wolvrix/lib/transform/grhsim-{simplify,guide,partition,emit}/`.
-- The GRHSIM event model writer lives in `wolvrix/lib/emit/grhsim-emit/` and pipeline drivers live in `scripts/grhsim/`.
-- The rule tables live in `wolvrix/docs/grhsim-rules/`. Run `make check_grhsim_rules` to check them against the implementation.
 - Documentation and design notes are in `wolvrix/docs/` (e.g., GRH spec, overview); keep feature-level docs there.
 - External dependencies are vendored as git submodules under `wolvrix/external/` (notably `wolvrix/external/slang`); ensure `git submodule update --init --recursive` before building.
 - Generated outputs land in `wolvrix/build/bin` (wolvrix binaries) and `build/hdlbits` (HDLBits sims); avoid committing these.
@@ -32,7 +29,6 @@
 - Runtime helpers, especially generated C++ helpers for wide values, must follow the established legacy route as the performance reference.
 - Prefer pointer-based, caller-provided output buffers (and local frame/boundary buffers where applicable). Avoid return-by-value `std::array` helpers and avoid creating large temporary wide-value copies in hot paths.
 - Before adding a new helper or changing its ABI, inspect the corresponding legacy implementation and preserve its allocation, aliasing, and data-movement strategy unless a measured reason justifies a deviation.
-- Exception (measured, 2026-10-06): two-state wide (>64-bit) values are single C23 `unsigned _BitInt` objects and wide ops are emitted as native expressions, not word-loop helpers — the word-loop helper chains were the measured -O3 inliner/SLP compile-time hotspot (see `pdocs/grhsim.md`, section 5.4). The pointer-based helper guidance above still applies to any remaining runtime helper (four-state values, task/FST support).
 
 ## Coding Style & Naming Conventions
 - C++20 code with 4-space indentation and braces on the same line as control statements; keep includes ordered and minimal.
@@ -51,5 +47,5 @@
 
 ## Commit & Pull Request Guidelines
 - Commits follow conventional prefixes (`feat`, `fix`, `test`, `docs`, `chore`, `bump`); keep scopes brief (e.g., `feat: optimize slice emit`).
-- Keep changes atomic and include updated fixtures/docs when behavior shifts; run `ctest` and relevant `make run_hdlbits_test` targets before pushing.
+- Keep changes atomic and include updated fixtures/docs when behavior shifts; run `make test_wolvrix` and relevant `make run_hdlbits_test` targets before pushing.
 - PRs should explain intent, list tests executed, and link related issues; include CLI output snippets or artifact notes when helpful for reviewers.

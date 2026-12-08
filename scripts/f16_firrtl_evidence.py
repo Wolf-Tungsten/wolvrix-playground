@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 
 from compare_xs_firrtl_ingest import compare, diagnostics_identity, read
-from wolvrix_xs_grhsim import GRH_PIPELINE
+from xs_grh import GRH_PIPELINE
 
 
 def configuration(work: Path, report: dict) -> dict:

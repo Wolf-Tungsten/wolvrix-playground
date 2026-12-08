@@ -20,7 +20,6 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUN_CONVERSION = False
 STORE_AFTER_F22: Path | None = None
 _METRIC_RE = {
     "operations": re.compile(r"operations=(\d+)->(\d+)"),
@@ -102,24 +101,9 @@ def run_once(wolvrix, source: Path) -> dict:
                 "metrics": metrics,
                 "semantic_stats": after,
             })
-        conversion = None
         if STORE_AFTER_F22 is not None:
             checked(session.store_json(design="design.main", output=str(STORE_AFTER_F22)),
                     "store post-F22 checkpoint")
-        if RUN_CONVERSION:
-            stage_cpu_before = resource.getrusage(resource.RUSAGE_SELF)
-            started = time.perf_counter()
-            diagnostics = checked(session.run_pass(
-                "grh-to-grhsim", design="design.main", logic_domain="2state"),
-                "grh-to-grhsim")
-            stage_cpu_after = resource.getrusage(resource.RUSAGE_SELF)
-            conversion = {
-                "wall_s": time.perf_counter() - started,
-                "cpu_s": (stage_cpu_after.ru_utime - stage_cpu_before.ru_utime +
-                          stage_cpu_after.ru_stime - stage_cpu_before.ru_stime),
-                "semantic_stats": session.semantic_stats(design="design.main"),
-                "diagnostics": diagnostics,
-            }
         cpu_after = resource.getrusage(resource.RUSAGE_SELF)
         final = session.semantic_stats(design="design.main")
         validation = session.semantic_validate(design="design.main")
@@ -136,7 +120,6 @@ def run_once(wolvrix, source: Path) -> dict:
             "rss_delta_kib": rss_kib() - rss_before,
             "process_maxrss_kib": cpu_after.ru_maxrss,
             "cpu_s": cpu_after.ru_utime - cpu_before.ru_utime + cpu_after.ru_stime - cpu_before.ru_stime,
-            "conversion": conversion,
         }
 
 
@@ -148,10 +131,8 @@ def main() -> int:
                         help="report directory; keep it under repository ptmp/")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--cpu", type=int)
-    parser.add_argument("--convert", action="store_true",
-                        help="run grh-to-grhsim after F22 and record conversion timing")
     parser.add_argument("--store-after-f22", type=Path,
-                        help="store ordinary GRH after F22 before optional conversion")
+                        help="store GRH after F22")
     args = parser.parse_args()
     source = args.input.resolve()
     output = args.output.resolve()
@@ -168,8 +149,6 @@ def main() -> int:
 
     import wolvrix
 
-    global RUN_CONVERSION
-    RUN_CONVERSION = args.convert
     global STORE_AFTER_F22
     STORE_AFTER_F22 = args.store_after_f22.resolve() if args.store_after_f22 else None
     if STORE_AFTER_F22 is not None and not STORE_AFTER_F22.is_relative_to(ROOT / "ptmp"):
@@ -188,15 +167,13 @@ def main() -> int:
                           "used_bits_s": record["stages"][1]["wall_s"],
                           "expr_opt": record["stages"][0]["metrics"],
                           "used_bits": record["stages"][1]["metrics"],
-                          "rss_delta_kib": record["rss_delta_kib"],
-                          "conversion_s": (record["conversion"] or {}).get("wall_s")}, sort_keys=True), flush=True)
+                          "rss_delta_kib": record["rss_delta_kib"]}, sort_keys=True), flush=True)
 
     def median(path):
         return statistics.median(path)
 
     expr = [record["stages"][0] for record in records]
     used = [record["stages"][1] for record in records]
-    conversions = [record["conversion"] for record in records if record["conversion"] is not None]
     summary = {
         "schema": "wolvrix.f22.xiangshan-benchmark.v1",
         "input": identity(source),
@@ -208,12 +185,9 @@ def main() -> int:
             "expr_opt_metrics": expr[0]["metrics"],
             "used_bits_metrics": used[0]["metrics"],
             "rss_delta_kib": median([record["rss_delta_kib"] for record in records]),
-            "conversion_s": median([row["wall_s"] for row in conversions]) if conversions else None,
-            "conversion_semantic_stats": conversions[0]["semantic_stats"] if conversions else None,
         },
         "dce_boundary": "external input checkpoint; neither F22 pass runs DCE",
         "simplify": "not run",
-        "conversion": "grh-to-grhsim after F22" if args.convert else "not run",
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(summary["median"], sort_keys=True))

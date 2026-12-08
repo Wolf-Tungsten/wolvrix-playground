@@ -1,4 +1,4 @@
-"""Check the independent PLRU oracle and first-divergence reporting."""
+"""Check the independent PLRU oracle and stimulus fixture."""
 
 import json
 from pathlib import Path
@@ -7,8 +7,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from xs_firrtl_replacer import (INPUT_WIDTHS, ROOT, VARIANTS, compare, minimal,
-                                touch, update, victim, word_layout)
+from xs_firrtl_replacer import ROOT, minimal, touch, update, victim
 
 
 class ReplacerOracleTests(unittest.TestCase):
@@ -40,34 +39,10 @@ class ReplacerOracleTests(unittest.TestCase):
         update(states, values)
         self.assertEqual(states, [0] * 32)
 
-    def test_comparator_detects_corruption(self):
-        (ROOT / "ptmp").mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="firrtl-replacer-test-", dir=ROOT / "ptmp") as temp:
-            work = Path(temp)
-            args = SimpleNamespace(output=work)
-            expected = struct.pack("<4Q", 0, 4, 6, 7)
-            (work / "expected.bin").write_bytes(expected)
-            for variant in VARIANTS:
-                (work / variant).mkdir()
-                (work / variant / "outputs.bin").write_bytes(expected)
-            compare(args)
-            (work / "verilator/outputs.bin").write_bytes(struct.pack("<4Q", 0, 4, 7, 7))
-            with self.assertRaisesRegex(RuntimeError, "mismatch"):
-                compare(args)
-            report = json.loads((work / "comparison.json").read_text())
-            self.assertEqual(report["first"], {"variant": "verilator", "step": 2,
-                "cycle": 1, "clock": 0, "expected": 6, "actual": 7})
-            (work / "verilator/outputs.bin").write_bytes(expected[:-8])
-            with self.assertRaisesRegex(ValueError, "output size"):
-                compare(args)
-
     def test_minimal_fixture(self):
         (ROOT / "ptmp").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="firrtl-replacer-minimal-test-", dir=ROOT / "ptmp") as temp:
             work = Path(temp)
-            layout = {"inputs": word_layout(INPUT_WIDTHS),
-                      "outputs": word_layout([("io_victimWayIdx", 3)])}
-            (work / "layout.json").write_text(json.dumps(layout))
             minimal(SimpleNamespace(output=work))
             expected = (work / "minimal/expected.bin").read_bytes()
             self.assertEqual(struct.unpack("<12Q", expected), (*([0] * 9), 7, 7, 7))

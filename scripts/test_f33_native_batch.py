@@ -11,8 +11,8 @@ import unittest
 import wolvrix
 from capture_f34_pipeline import production_calls
 from f33_guard import F34
-from grhsim_flow import checked
-from wolvrix_xs_grhsim import firrtl_canonical_pipeline
+from xs_grh import checked
+from xs_grh import firrtl_canonical_pipeline
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,16 +122,8 @@ class NativeBatchTests(unittest.TestCase):
             result, timing, events = self.invoke(members, name, logical, stem=logical,
                                                   keep_declared_symbols=keep, **options)
             self.assert_success_evidence(members, logical.split('#')[0], logical, result, timing, events)
-        for index, member in enumerate(members):
-            before = self.work / f'r4-{index}-before.json'
-            after = self.work / f'r4-{index}-after.json'
-            checked(member.store_json(design='design.main', output=str(before)), 'save R4')
-            diagnostic = member.run_pass('grh-to-grhsim', design='design.main', top='top',
-                                         logic_domain='2state')
-            with self.assertRaisesRegex(RuntimeError, 'fourth dead-code-elim'):
-                checked(diagnostic, 'successor support gate')
-            checked(member.store_json(design='design.main', output=str(after)), 'save after rejected successor')
-            self.assertEqual(before.read_bytes(), after.read_bytes())
+        for member in members:
+            checked(member.run_pass("grh.verify", design="design.main"), "verify R4 GRH")
 
     def test_python_duplicate_session_and_capsule_reject_before_start(self):
         member = self.session()

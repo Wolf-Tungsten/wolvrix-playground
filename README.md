@@ -2,8 +2,7 @@
 
 This repository is the development and integration workspace for Wolvrix.
 
-Wolvrix IR provides the shared graph framework. GRH is its RTL dialect, and
-GRHSIM adds operations for simulation.
+Wolvrix IR provides the shared graph framework. GRH is its RTL dialect.
 
 It contains:
 
@@ -89,24 +88,23 @@ make run_all_hdlbits_tests
 make run_c910_test
 make run_c910_ref_test
 
-make xs_grhsim_emu
-make run_xs_grhsim_emu XS_SIM_MAX_CYCLE=100000
+make xs_gsim_emu
+make run_xs_gsim_emu XS_SIM_MAX_CYCLE=100000
 
-make -C testcase/xs-bugcase/CASE_006 run
+make xs_ref_emu
+make run_xs_ref_emu XS_SIM_MAX_CYCLE=100000
+
+make xs_firrtl_inputs
+make xs_firrtl_pipeline_manifest
+
+make -C testcase/xs-bugcase/CASE_001 run
 
 ```
 
-The XiangShan flow requires `preserve-aggregate=all`. Mux1H/masked-OR recovery,
-state-write normalization, dynamic-write recovery, aggregate alias elimination,
-and direct aggregate row copies are enabled by default. The standard GrhSIM
-build uses `-O3 -march=native -fno-strict-aliasing` without PGO; the resulting
-emulator targets the build host's CPU.
-
-Simulation uses the same Wolvrix IR design through dialect translation,
-optimization, virtual partitioning, and C++ emission. The XiangShan route is `xs_grhsim_emu`
-and `run_xs_grhsim_emu`. See the [simulation workflow](wolvrix/docs/grhsim.md)
-and [current implementation](pdocs/grhsim.md)
-for the six scheduling phases, passes, dialect operations and emitter layout.
+The XiangShan GSIM and Wolvrix SV ingest targets use aggregate-preserving RTL.
+The Verilator reference uses the upstream default SV generation. FIRRTL input
+targets generate Chisel FIRRTL and record the input files and GRH preprocessing
+stages in manifests.
 
 ## Output Locations
 

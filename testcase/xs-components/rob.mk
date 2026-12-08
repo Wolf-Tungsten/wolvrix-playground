@@ -11,13 +11,13 @@ ROB_REPO := $(abspath ../..)
 ROB_PYTHON ?= $(ROB_REPO)/.venv/bin/python
 # The aggregate (preserve-aggregate=all) XiangShan RTL is the only supported
 # source: scalarized RTL generation was removed from the root Makefile.
-ROB_SOURCE_RTL ?= $(ROB_REPO)/build/xs/rtl/rtl
+ROB_SOURCE_RTL ?= $(ROB_REPO)/ptmp/xs/rtl/rtl
 GSIM_BIN ?= ../../reference/gsim/build/gsim/gsim
 ROB_FIXTURE := $(abspath rob)
 ROB_WORK ?= $(ROB_REPO)/ptmp/xs-components-rob
 ROB_GSIM := $(abspath $(GSIM_BIN))
 
-.PHONY: rob-extract rob-ir rob-gsim-ir rob-grhsim rob-compare rob-cones rob-report
+.PHONY: rob-extract rob-ir rob-gsim-ir rob-gsim-model
 rob-extract:
 	@mkdir -p "$(ROB_WORK)"
 	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/extract_rob.py \
@@ -33,125 +33,14 @@ rob-gsim-ir:
 		--dir "$(ROB_WORK)/gsim" "$(ROB_WORK)/Rob_resolved.fir" \
 		> "$(ROB_WORK)/gsim.log" 2>&1
 
-rob-grhsim:
-	@test -f "$(ROB_WORK)/rtl.f"
-	@mkdir -p "$(ROB_WORK)/grhsim" "$(ROB_WORK)/tmp"
-	TMPDIR="$(ROB_WORK)/tmp" PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) "$(ROB_REPO)/scripts/wolvrix_xs_grhsim.py" \
-		"$(ROB_WORK)/rtl.f" Rob "$(ROB_WORK)/grhsim/flat_grh.json" \
-		"$(ROB_WORK)/grhsim/final.json" "$(ROB_WORK)/grhsim/roundtrip.json" \
-		"$(ROB_WORK)/read_args.txt" info \
-		--dump-post-conversion-json "$(ROB_WORK)/grhsim/post_conversion.json" \
-		--dump-pre-partition-json "$(ROB_WORK)/grhsim/pre_partition.json" \
-		> "$(ROB_WORK)/grhsim.log" 2>&1
-
 rob-ir: rob-extract
-	$(MAKE) --no-print-directory -j2 rob-gsim-ir rob-grhsim
+	$(MAKE) --no-print-directory rob-gsim-ir
 
-rob-compare:
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/compare_rob.py \
-		--fixture "$(ROB_FIXTURE)" --work "$(ROB_WORK)" \
-		> "$(ROB_WORK)/compare.log" 2>&1
-
-rob-cones:
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/compare_rob.py \
-		--fixture "$(ROB_FIXTURE)" --work "$(ROB_WORK)" --cones-only \
-		> "$(ROB_WORK)/cones.log" 2>&1
-
-rob-report:
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/compare_rob.py \
-		--fixture "$(ROB_FIXTURE)" --work "$(ROB_WORK)" --report-only \
-		> "$(ROB_WORK)/report.log" 2>&1
-
-# ---------------------------------------------------------------------------
-# Runtime benchmark: gsim vs GrhSIM C++ models of the extracted Rob module.
-# ---------------------------------------------------------------------------
 ROB_GSIM_MODEL_DIR := $(ROB_WORK)/gsim-model
 ROB_GSIM_OBJ_DIR := $(ROB_WORK)/gsim-obj
-ROB_GRHSIM_MODEL_DIR := $(ROB_WORK)/grhsim-model
-ROB_BENCH_DIR := $(ROB_WORK)/bench
 ROB_GSIM_FLAGS ?= --supernode-max-size=15 --cpp-max-size-KB=8192 --sep-mod=__DOT__ --sep-aggr=__DOT__
-# -DNDEBUG disables the C assert()s that gsim emits for the DUT's own
-# verification assertions: unconstrained random stimulus violates them by
-# construction, and the grhsim side stubs the same assertions out already.
 ROB_GSIM_CXXFLAGS ?= -O3 -std=c++17 -fbracket-depth=2048 -Wno-parentheses-equality -DNDEBUG
-ROB_GRHSIM_CXXFLAGS ?= -O3 -std=c++20
-ROB_BENCH_CXXFLAGS ?= -O3 -std=c++20 -Wno-bit-int-extension
-ROB_BENCH_VECTORS ?= 100000
-ROB_BENCH_VERIFY ?= 2048
-ROB_BENCH_REPEAT ?= 3
 ROB_JOBS ?= 16
-
-# Checkpoint reuse is explicit: an older work directory may contain a
-# scalar-RTL checkpoint that must not override the aggregate fixture.
-ROB_GRHSIM_FLAT_GRH ?= $(ROB_WORK)/emit_flat_grh.json
-ROB_GRHSIM_RESUME ?=
-# Extra flags appended to the grhsim emit invocation, e.g.
-# ROB_GRHSIM_EXTRA_FLAGS may add flow-specific emitter options for A/B arms.
-ROB_GRHSIM_EXTRA_FLAGS ?=
-
-# S8 A/B: original models/trace stay read-only; regenerate candidate from original SV.
-ROB_ARRAY_CREATE_BASE ?= $(ROB_REPO)/ptmp/xs-components-rob
-ROB_ARRAY_CREATE_WORK ?= $(ROB_REPO)/ptmp/xs-components-rob-array-create
-ROB_ARRAY_CREATE_CPU ?= 0
-ROB_ARRAY_CREATE_PERF ?= perf
-.PHONY: rob-array-create-prepare rob-array-create-build rob-array-create-dump-build rob-array-create-run rob-array-create-ab rob-array-create-audit rob-array-create-profile rob-array-create-profile-record rob-array-create-profile-report
-rob-array-create-prepare:
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/rob_array_create_ab.py prepare \
-		--baseline "$(ROB_ARRAY_CREATE_BASE)" --work "$(ROB_ARRAY_CREATE_WORK)"
-
-rob-array-create-build: rob-array-create-prepare
-	$(MAKE) --no-print-directory -B "$(ROB_ARRAY_CREATE_WORK)/candidate/grhsim-model/Makefile" \
-		ROB_WORK="$(ROB_ARRAY_CREATE_WORK)/candidate" ROB_GRHSIM_RESUME=
-	$(MAKE) --no-print-directory rob-bench-build ROB_WORK="$(ROB_ARRAY_CREATE_WORK)/candidate"
-
-rob-array-create-dump-build: $(ROB_ARRAY_CREATE_WORK)/baseline/dump_outputs $(ROB_ARRAY_CREATE_WORK)/candidate/dump_outputs
-$(ROB_ARRAY_CREATE_WORK)/baseline/dump_outputs: scripts/rob_array_create_dump.cpp $(ROB_ARRAY_CREATE_BASE)/bench/rob_bench.cpp $(ROB_ARRAY_CREATE_BASE)/grhsim-model/libgrhsim_Rob.a
-	$(CXX) $(ROB_BENCH_CXXFLAGS) -DROB_BENCH_SOURCE='"$(ROB_ARRAY_CREATE_BASE)/bench/rob_bench.cpp"' \
-		-I"$(ROB_ARRAY_CREATE_BASE)/gsim-model" -I"$(ROB_ARRAY_CREATE_BASE)/grhsim-model" "$<" \
-		$(ROB_ARRAY_CREATE_BASE)/gsim-obj/*.o "$(ROB_ARRAY_CREATE_BASE)/grhsim-model/libgrhsim_Rob.a" -o "$@"
-
-$(ROB_ARRAY_CREATE_WORK)/candidate/dump_outputs: scripts/rob_array_create_dump.cpp $(ROB_ARRAY_CREATE_WORK)/candidate/bench/rob_bench.cpp $(ROB_ARRAY_CREATE_WORK)/candidate/grhsim-model/libgrhsim_Rob.a
-	$(CXX) $(ROB_BENCH_CXXFLAGS) -DROB_BENCH_SOURCE='"$(ROB_ARRAY_CREATE_WORK)/candidate/bench/rob_bench.cpp"' \
-		-I"$(ROB_ARRAY_CREATE_WORK)/candidate/gsim-model" -I"$(ROB_ARRAY_CREATE_WORK)/candidate/grhsim-model" "$<" \
-		$(ROB_ARRAY_CREATE_WORK)/candidate/gsim-obj/*.o "$(ROB_ARRAY_CREATE_WORK)/candidate/grhsim-model/libgrhsim_Rob.a" -o "$@"
-
-rob-array-create-ab: rob-array-create-build
-	$(MAKE) --no-print-directory rob-array-create-run
-
-rob-array-create-run: rob-array-create-dump-build
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/rob_array_create_ab.py run \
-		--baseline "$(ROB_ARRAY_CREATE_BASE)" --work "$(ROB_ARRAY_CREATE_WORK)" --cpu "$(ROB_ARRAY_CREATE_CPU)" \
-		--repeat $(ROB_BENCH_REPEAT)
-
-rob-array-create-audit:
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/rob_array_create_ab.py audit \
-		--baseline "$(ROB_ARRAY_CREATE_BASE)" --work "$(ROB_ARRAY_CREATE_WORK)"
-
-# Diagnostic sampling is separate from the unprofiled, three-repeat A/B.
-rob-array-create-profile:
-	$(MAKE) --no-print-directory rob-array-create-profile-record
-	$(MAKE) --no-print-directory rob-array-create-profile-report
-
-rob-array-create-profile-record:
-	@mkdir -p "$(ROB_ARRAY_CREATE_WORK)/profile"
-	sha256sum "$(ROB_ARRAY_CREATE_WORK)/candidate/bench/rob_bench" \
-		"$(ROB_ARRAY_CREATE_BASE)/trace/layout.json" > "$(ROB_ARRAY_CREATE_WORK)/profile/sources.sha256"
-	$(ROB_ARRAY_CREATE_PERF) record -e cycles:u -F 997 -o "$(ROB_ARRAY_CREATE_WORK)/profile/perf.data" -- \
-		taskset -c "$(ROB_ARRAY_CREATE_CPU)" stdbuf -oL -eL "$(ROB_ARRAY_CREATE_WORK)/candidate/bench/rob_bench" \
-		--model grhsim --trace "$(ROB_ARRAY_CREATE_BASE)/trace/rob_trace.bin" --verify 0 --repeat 1 \
-		> "$(ROB_ARRAY_CREATE_WORK)/profile/run.log" 2>&1
-
-rob-array-create-profile-report:
-	$(ROB_ARRAY_CREATE_PERF) report --stdio --no-children --sort symbol --show-nr-samples \
-		--show-total-period --percent-limit 0 --header \
-		-i "$(ROB_ARRAY_CREATE_WORK)/profile/perf.data" > "$(ROB_ARRAY_CREATE_WORK)/profile/report.txt" \
-		2> "$(ROB_ARRAY_CREATE_WORK)/profile/report.stderr"
-	$(ROB_ARRAY_CREATE_PERF) script -F ip,sym,symoff,period -i "$(ROB_ARRAY_CREATE_WORK)/profile/perf.data" \
-		> "$(ROB_ARRAY_CREATE_WORK)/profile/samples.txt" 2> "$(ROB_ARRAY_CREATE_WORK)/profile/samples.stderr"
-
-.PHONY: rob-gsim-model rob-grhsim-model rob-bench-build rob-bench
-
-rob-bench-build: $(ROB_BENCH_DIR)/rob_bench
 
 rob-gsim-model: $(ROB_GSIM_OBJ_DIR)/.stamp
 
@@ -173,14 +62,7 @@ $(ROB_GSIM_MODEL_DIR)/.patched: $(ROB_GSIM_MODEL_DIR)/Rob.h scripts/fix_gsim_arr
 		--top Rob --dir "$(ROB_GSIM_MODEL_DIR)"
 	@touch $@
 
-# Neuter assertion reporting (predicates kept) in both generated models so
-# illegal random stimulus does not drown the benchmark in report I/O.
-$(ROB_WORK)/.asserts-stripped: $(ROB_GSIM_MODEL_DIR)/.patched $(ROB_GRHSIM_MODEL_DIR)/Makefile scripts/strip_rob_asserts.py
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/strip_rob_asserts.py \
-		--gsim-dir "$(ROB_GSIM_MODEL_DIR)" --grhsim-dir "$(ROB_GRHSIM_MODEL_DIR)"
-	@touch $@
-
-$(ROB_GSIM_OBJ_DIR)/.stamp: $(ROB_GSIM_MODEL_DIR)/.patched $(ROB_WORK)/.asserts-stripped
+$(ROB_GSIM_OBJ_DIR)/.stamp: $(ROB_GSIM_MODEL_DIR)/.patched
 	@mkdir -p "$(ROB_GSIM_OBJ_DIR)"
 	@start=$$(date +%s); \
 	ls "$(ROB_GSIM_MODEL_DIR)"/*.cpp | xargs -P $(ROB_JOBS) -I{} sh -c \
@@ -192,89 +74,11 @@ $(ROB_GSIM_OBJ_DIR)/.stamp: $(ROB_GSIM_MODEL_DIR)/.patched $(ROB_WORK)/.asserts-
 	if [ $$rc -ne 0 ]; then tail -30 "$(ROB_WORK)/gsim_model_build.log"; exit $$rc; fi
 	@touch $@
 
-rob-grhsim-model: $(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a
-
-$(ROB_GRHSIM_MODEL_DIR)/Makefile: $(ROB_WORK)/rtl.f $(ROB_WORK)/read_args.txt
-	@mkdir -p "$(ROB_GRHSIM_MODEL_DIR)"
-	@start=$$(date +%s); \
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) "$(ROB_REPO)/scripts/wolvrix_xs_grhsim.py" \
-		"$(ROB_WORK)/rtl.f" Rob "$(ROB_GRHSIM_FLAT_GRH)" \
-		"$(ROB_WORK)/emit_grhsim.json" "$(ROB_WORK)/emit_roundtrip.json" \
-		"$(ROB_WORK)/read_args.txt" info $(ROB_GRHSIM_RESUME) \
-		$(ROB_GRHSIM_EXTRA_FLAGS) \
-		--emit-cpp-dir "$(ROB_GRHSIM_MODEL_DIR)" \
-		> "$(ROB_WORK)/grhsim_model_gen.log" 2>&1; \
-	rc=$$?; end=$$(date +%s); \
-	echo "[rob-grhsim-model] emit rc=$$rc elapsed_s=$$((end - start))"; \
-	if [ $$rc -ne 0 ]; then tail -30 "$(ROB_WORK)/grhsim_model_gen.log"; exit $$rc; fi
-	@test -f "$(ROB_GRHSIM_MODEL_DIR)/Makefile"
-
-$(ROB_GRHSIM_MODEL_DIR)/grhsim_Rob.hpp: $(ROB_GRHSIM_MODEL_DIR)/Makefile
-	@test -f "$@"
-
-$(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a: $(ROB_GRHSIM_MODEL_DIR)/Makefile $(ROB_WORK)/.asserts-stripped
-	@start=$$(date +%s); \
-	$(MAKE) --no-print-directory -C "$(ROB_GRHSIM_MODEL_DIR)" -j$(ROB_JOBS) \
-		CXX="$(CXX)" CXXFLAGS="$(ROB_GRHSIM_CXXFLAGS)" \
-		> "$(ROB_WORK)/grhsim_model_build.log" 2>&1; \
-	rc=$$?; end=$$(date +%s); \
-	echo "[rob-grhsim-model] build rc=$$rc elapsed_s=$$((end - start))"; \
-	if [ $$rc -ne 0 ]; then tail -30 "$(ROB_WORK)/grhsim_model_build.log"; exit $$rc; fi
-
-$(ROB_BENCH_DIR)/rob_bench.cpp: scripts/gen_rob_bench.py $(ROB_GSIM_MODEL_DIR)/.patched $(ROB_GRHSIM_MODEL_DIR)/grhsim_Rob.hpp $(ROB_FIXTURE)/rtl/Rob.sv
-	@mkdir -p "$(ROB_BENCH_DIR)"
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/gen_rob_bench.py \
-		--top Rob \
-		--gsim-header "$(ROB_GSIM_MODEL_DIR)/Rob.h" \
-		--grhsim-header "$(ROB_GRHSIM_MODEL_DIR)/grhsim_Rob.hpp" \
-		--sv "$(ROB_FIXTURE)/rtl/Rob.sv" \
-		--out "$@" \
-		--pairing "$(ROB_WORK)/port_pairing.tsv"
-
-$(ROB_BENCH_DIR)/rob_bench: $(ROB_BENCH_DIR)/rob_bench.cpp $(ROB_GSIM_OBJ_DIR)/.stamp $(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a
-	@start=$$(date +%s); \
-	$(CXX) $(ROB_BENCH_CXXFLAGS) -I"$(ROB_GSIM_MODEL_DIR)" -I"$(ROB_GRHSIM_MODEL_DIR)" \
-		"$(ROB_BENCH_DIR)/rob_bench.cpp" $(ROB_GSIM_OBJ_DIR)/*.o \
-		"$(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a" -o $@ \
-		> "$(ROB_WORK)/bench_build.log" 2>&1; \
-	rc=$$?; end=$$(date +%s); \
-	echo "[rob-bench] tb build rc=$$rc elapsed_s=$$((end - start))"; \
-	if [ $$rc -ne 0 ]; then tail -30 "$(ROB_WORK)/bench_build.log"; exit $$rc; fi
-
-rob-bench: $(ROB_BENCH_DIR)/rob_bench
-	@start=$$(date +%s); \
-	set -o pipefail; "$(ROB_BENCH_DIR)/rob_bench" \
-		--vectors $(ROB_BENCH_VECTORS) --verify $(ROB_BENCH_VERIFY) --repeat $(ROB_BENCH_REPEAT) \
-		2>&1 | tee "$(ROB_WORK)/bench.log"; \
-	rc=$${PIPESTATUS[0]}; end=$$(date +%s); \
-	echo "[rob-bench] run rc=$$rc elapsed_s=$$((end - start))" | tee -a "$(ROB_WORK)/bench.log"; \
-	exit $$rc
-
-# Driver functions shared by analysis probes (probe_phase, ...).
-$(ROB_BENCH_DIR)/rob_bench_lib.o: $(ROB_BENCH_DIR)/rob_bench.cpp
-	$(CXX) $(ROB_BENCH_CXXFLAGS) -I"$(ROB_GSIM_MODEL_DIR)" -I"$(ROB_GRHSIM_MODEL_DIR)" \
-		-DROB_BENCH_NO_MAIN -c "$<" -o $@
-
-.PHONY: rob-phase-probe
-rob-phase-probe: $(ROB_WORK)/probe_phase
-	"$(ROB_WORK)/probe_phase" 20000
-
-$(ROB_WORK)/probe_phase: $(ROB_WORK)/probe_phase.cpp $(ROB_BENCH_DIR)/rob_bench_lib.o $(ROB_GSIM_OBJ_DIR)/.stamp $(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a
-	$(CXX) $(ROB_BENCH_CXXFLAGS) -I"$(ROB_GSIM_MODEL_DIR)" -I"$(ROB_GRHSIM_MODEL_DIR)" \
-		"$<" "$(ROB_BENCH_DIR)/rob_bench_lib.o" $(ROB_GSIM_OBJ_DIR)/*.o \
-		"$(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a" -o $@
-
-# ---------------------------------------------------------------------------
-# Trace-driven benchmark: replay the Rob I/O trace captured from the full
-# XiangShan design (Verilator ref emu) through both standalone models.
-# The tap observes the aggregate Rob ports of the preserve-aggregate=all RTL
-# ($fwrite %0h of each whole packed port); the packer slices the per-leaf
-# record bits out of the port tokens via layout.json's sv_port/sv_offset.
-# ---------------------------------------------------------------------------
 ROB_TRACE_DIR := $(ROB_WORK)/trace
 ROB_TRACE_SV := $(ROB_TRACE_DIR)/rob_tap.sv
 ROB_TRACE_MANIFEST := $(ROB_TRACE_DIR)/tap_ports.json
-ROB_TRACE_LAYOUT := $(ROB_TRACE_DIR)/layout.json
+ROB_TRACE_LAYOUT ?= $(ROB_TRACE_DIR)/layout.json
+ROB_PORT_PAIRING ?= $(ROB_WORK)/port_pairing.tsv
 ROB_TRACE_BUILD := $(ROB_TRACE_DIR)/verilator-aggregate-emu
 ROB_TRACE_BIN := $(ROB_TRACE_DIR)/rob_trace.bin
 ROB_TRACE_CYCLES ?= 100000
@@ -285,10 +89,7 @@ ROB_XS_RTL := $(ROB_SOURCE_RTL)
 ROB_TRACE_JOBS ?= 32
 ROB_TRACE_EMU_THREADS ?= 2
 ROB_TRACE_CCACHE_DIR ?= $(ROB_TRACE_DIR)/ccache
-ROB_BENCH_TRACE_FLAGS ?=
-ROB_TRACE_OUTPUT_MASK ?= $(ROB_TRACE_DIR)/fst_output_mask.bin
-ROB_BENCH_PREFIX ?=
-ROB_PLAIN_REF_BUILD ?= $(ROB_REPO)/build/xs/ref
+ROB_PLAIN_REF_BUILD ?= $(ROB_REPO)/ptmp/xs/ref
 ROB_PLAIN_REF_FST := $(ROB_TRACE_DIR)/xs_ref_rob_coremark100k.fst
 ROB_PLAIN_REF_LOG := $(ROB_TRACE_DIR)/xs_ref_rob_coremark100k.log
 ROB_TRACE_CONSTANT_PREFIX ?= $(wildcard $(ROB_TRACE_DIR)/rob_trace_aggregate_failed_10322.bin)
@@ -338,13 +139,15 @@ rob-trace-plain-wave:
 $(ROB_REPO)/build/fst_diff/fst_diff:
 	source "$(ROB_REPO)/env.sh" && $(MAKE) --no-print-directory -C "$(ROB_REPO)" build_fst_diff
 
-rob-trace-plain-plan: $(ROB_TRACE_LAYOUT) $(ROB_REPO)/build/fst_diff/fst_diff
+rob-trace-plain-plan: $(ROB_REPO)/build/fst_diff/fst_diff
+	@test -s "$(ROB_TRACE_LAYOUT)" || { echo "Set ROB_TRACE_LAYOUT to an existing ROB trace layout"; exit 1; }
+	@test -s "$(ROB_PORT_PAIRING)" || { echo "Set ROB_PORT_PAIRING to an existing ROB port mapping"; exit 1; }
 	@sha256sum --check --status "$(ROB_TRACE_DIR)/plain_reference_sources.sha256"
 	"$(ROB_REPO)/build/fst_diff/fst_diff" signals "$(ROB_PLAIN_REF_FST)" --filter '.rob.' \
 		> "$(ROB_TRACE_DIR)/plain_rob_signals.tsv"
 	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/map_rob_fst.py \
 		--signals "$(ROB_TRACE_DIR)/plain_rob_signals.tsv" --layout "$(ROB_TRACE_LAYOUT)" \
-		--pairing "$(ROB_WORK)/port_pairing.tsv" --gsim-dir "$(ROB_GSIM_MODEL_DIR)" \
+		--pairing "$(ROB_PORT_PAIRING)" --gsim-dir "$(ROB_GSIM_MODEL_DIR)" \
 		--mask "$(ROB_TRACE_DIR)/fst_output_mask.bin" \
 		--reference-log "$(ROB_PLAIN_REF_LOG)" --cycles $(ROB_TRACE_CYCLES) \
 		$(if $(ROB_TRACE_CONSTANT_PREFIX),--constant-check "$(ROB_TRACE_CONSTANT_PREFIX)") \
@@ -376,11 +179,12 @@ $(ROB_TRACE_RTL_SHADOW)/.stamp: $(ROB_XS_RTL)/VecExcpDataMergeModule.sv $(ROB_XS
 	sed 's/\buntil\b/until_f/g' "$(ROB_XS_RTL)/NfMappedElemIdx.sv" > "$(ROB_TRACE_RTL_SHADOW)/NfMappedElemIdx.sv"
 	@touch $@
 
-.PHONY: rob-trace-tap rob-trace-layout-check rob-trace-emu-build rob-trace-run rob-bench-trace rob-bench-proof
+.PHONY: rob-trace-tap rob-trace-layout-check rob-trace-emu-build rob-trace-run
 
-rob-trace-tap: $(ROB_TRACE_SV) $(ROB_TRACE_LAYOUT)
+rob-trace-tap: $(ROB_TRACE_SV)
 
 rob-trace-layout-check: rob-trace-tap
+	@test -s "$(ROB_TRACE_LAYOUT)" || { echo "Set ROB_TRACE_LAYOUT to an existing ROB trace layout"; exit 1; }
 	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/pack_rob_trace.py \
 		--manifest "$(ROB_TRACE_MANIFEST)" --layout "$(ROB_TRACE_LAYOUT)" --check-layout
 
@@ -389,15 +193,6 @@ $(ROB_TRACE_SV): scripts/gen_rob_tap.py $(ROB_XS_RTL)/Rob.sv
 	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/gen_rob_tap.py \
 		--top Rob --sv "$(ROB_XS_RTL)/Rob.sv" \
 		--out "$(ROB_TRACE_SV)" --manifest "$(ROB_TRACE_MANIFEST)"
-
-$(ROB_TRACE_LAYOUT): scripts/gen_rob_bench.py $(ROB_GSIM_MODEL_DIR)/.patched $(ROB_GRHSIM_MODEL_DIR)/grhsim_Rob.hpp $(ROB_FIXTURE)/rtl/Rob.sv
-	@mkdir -p "$(ROB_TRACE_DIR)"
-	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/gen_rob_bench.py \
-		--top Rob \
-		--gsim-header "$(ROB_GSIM_MODEL_DIR)/Rob.h" \
-		--grhsim-header "$(ROB_GRHSIM_MODEL_DIR)/grhsim_Rob.hpp" \
-		--sv "$(ROB_FIXTURE)/rtl/Rob.sv" \
-		--layout-out "$@"
 
 # Verilator whole-design ref emu with the RobTap bound in (mirrors the root
 # Makefile xs_ref_emu recipe, plus SIM_VSRC carrying the tap). Built from
@@ -463,26 +258,3 @@ rob-trace-run: rob-trace-layout-check
 	if [ $$pack_rc -ne 0 ]; then tail -30 "$(ROB_TRACE_DIR)/pack.log"; fi; \
 	test $$emu_rc -eq 0 -a $$pack_rc -eq 0 && mv "$(ROB_TRACE_BIN).partial" "$(ROB_TRACE_BIN)"
 	@sha256sum "$(ROB_TRACE_LAYOUT)" "$(ROB_TRACE_BIN)" > "$(ROB_TRACE_DIR)/replay.sha256"
-
-rob-bench-trace: $(ROB_BENCH_DIR)/rob_bench
-	@test -f "$(ROB_TRACE_BIN)"
-	@sha256sum --check --status "$(ROB_TRACE_DIR)/replay.sha256" || { echo "trace/layout changed; run rob-trace-run again"; exit 1; }
-	@start=$$(date +%s); \
-	set -o pipefail; $(ROB_BENCH_PREFIX) "$(ROB_BENCH_DIR)/rob_bench" \
-		--trace "$(ROB_TRACE_BIN)" --verify $(ROB_BENCH_VERIFY) --repeat $(ROB_BENCH_REPEAT) \
-		$(if $(ROB_TRACE_OUTPUT_MASK),--trace-mask "$(ROB_TRACE_OUTPUT_MASK)") \
-		$(ROB_BENCH_TRACE_FLAGS) \
-		2>&1 | tee "$(ROB_WORK)/bench_trace.log"; \
-	rc=$${PIPESTATUS[0]}; end=$$(date +%s); \
-	echo "[rob-bench-trace] run rc=$$rc elapsed_s=$$((end - start))" | tee -a "$(ROB_WORK)/bench_trace.log"; \
-	exit $$rc
-	$(MAKE) --no-print-directory rob-bench-proof
-
-rob-bench-proof:
-	sha256sum "$(ROB_BENCH_DIR)/rob_bench" "$(ROB_BENCH_DIR)/rob_bench.cpp" \
-		"$(ROB_GSIM_MODEL_DIR)"/Rob*.cpp "$(ROB_GSIM_MODEL_DIR)/Rob.h" \
-		"$(ROB_GRHSIM_MODEL_DIR)"/*.cpp "$(ROB_GRHSIM_MODEL_DIR)/grhsim_Rob.hpp" \
-		"$(ROB_GRHSIM_MODEL_DIR)/libgrhsim_Rob.a" "$(ROB_GSIM)" \
-		"$(ROB_WORK)/Rob_resolved.fir" "$(ROB_FIXTURE)/rtl/Rob.sv" \
-		"$(ROB_FIXTURE)/manifest.json" scripts/gen_rob_bench.py "$(ROB_WORK)/bench_trace.log" \
-		> "$(ROB_TRACE_DIR)/bench_trace_sources.sha256"

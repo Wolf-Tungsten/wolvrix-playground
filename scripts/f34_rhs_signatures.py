@@ -313,7 +313,7 @@ def export_grh(args, selected):
                             if not type(finder).__module__.startswith('_wolvrix_editable')]
         sys.path.insert(0, str(args.package))
     import wolvrix
-    from wolvrix_xs_grhsim import firrtl_canonical_pipeline
+    from xs_grh import firrtl_canonical_pipeline
 
     if args.package:
         verify_loaded_native(args.package, package, native_identity(wolvrix))

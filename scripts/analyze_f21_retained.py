@@ -8,7 +8,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from grhsim_f21_dce_compare import SEMANTIC_IDS, load_nodes, module_name, parse_semantic_tree
+from f21_dce_compare import SEMANTIC_IDS, load_nodes, module_name, parse_semantic_tree
 
 
 OP_KIND = re.compile(r'"kind": "([^"]+)"')

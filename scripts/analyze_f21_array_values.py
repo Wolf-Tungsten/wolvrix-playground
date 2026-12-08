@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from grhsim_f21_dce_compare import (
+from f21_dce_compare import (
     RECORD_ID,
     RESULTS,
     SEMANTIC_IDS,

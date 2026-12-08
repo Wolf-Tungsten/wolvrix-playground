@@ -204,7 +204,7 @@ def main():
         os.environ.pop(name, None)
 
     import wolvrix
-    from wolvrix_xs_grhsim import firrtl_canonical_pipeline
+    from xs_grh import firrtl_canonical_pipeline
 
     prefix, window = production_calls(firrtl_canonical_pipeline())
     calls = prefix + window

@@ -1,5 +1,7 @@
 SHELL := /bin/bash
 REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+# Recursive DiffTest builds need files from the preceding RTL generation step.
+MAKE_DRY_RUN = $(findstring n,$(filter-out -%,$(firstword $(MAKEFLAGS))))
 
 FST_ROI_DISCOVERY_GOALS := build_fst_roi_discovery test_fst_roi_discovery clean_fst_roi_discovery
 FST_DIFF_GOALS := build_fst_diff clean_fst_diff
@@ -71,18 +73,8 @@ ifneq ($(strip $(WOLF_TIMER)),0)
 WOLF_LOG := debug
 endif
 
-WOLVRIX_GRHSIM_WAVEFORM ?= 0
-WOLVRIX_GRHSIM_PERF ?= 0
-export WOLVRIX_GRHSIM_PERF
-# Per-supernode rdtscp timing probes in generated model code (module-level time
-# attribution, see pdocs/grhsim.md section 6). Default off: zero
-# generated-code and compile-time impact.
-WOLVRIX_GRHSIM_SN_TIMING ?= 0
-export WOLVRIX_GRHSIM_SN_TIMING
-
 HDLBITS_ROOT := $(CURDIR)/testcase/hdlbits
 HDLBITS_WOLVRIX_SCRIPT := $(CURDIR)/scripts/wolvrix_hdlbits_emit.py
-HDLBITS_GRHSIM_SCRIPT := $(CURDIR)/scripts/wolvrix_hdlbits_grhsim.py
 
 # OpenC910 paths / options
 C910_ROOT := $(CURDIR)/testcase/openc910
@@ -102,8 +94,6 @@ C910_WAVEFORM_PATH_ABS = $(if $(C910_WAVEFORM_PATH),$(if $(filter /%,$(C910_WAVE
 
 # XiangShan paths / options
 XS_ROOT := $(CURDIR)/testcase/xiangshan
-XS_HIER_JSON_SCRIPT := $(CURDIR)/grh-ir-visualize/tools/export_xiangshan_hier_json.py
-XS_GRHSIM_SCRIPT := $(CURDIR)/scripts/wolvrix_xs_grhsim.py
 REF_GSIM_ROOT ?= $(CURDIR)/reference/gsim
 REF_GSIM_BIN ?= $(REF_GSIM_ROOT)/build/gsim/gsim
 
@@ -117,10 +107,10 @@ XS_LOG_END ?= $(if $(filter 1,$(XS_WAVEFORM_FULL)),-1,0)
 XS_RAM_TRACE ?= 0
 XS_NUM_CORES ?= 1
 XS_EMU_THREADS ?= 2
-XS_VM_BUILD_JOBS ?= $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),2,$(shell nproc))
+XS_VM_BUILD_JOBS ?= $(shell nproc)
 XS_SIM_TOP ?= SimTop
 XS_RTL_SUFFIX ?= sv
-# GSIM/GrhSIM RTL preserves aggregates. The Verilator reference uses its own
+# GSIM RTL preserves aggregates. The Verilator reference uses its own
 # directory and the upstream default SV generation below.
 XS_PRESERVE_AGGREGATE ?= all
 ifneq ($(XS_PRESERVE_AGGREGATE),all)
@@ -146,7 +136,7 @@ endif
 XS_ZERO_INIT_SIM_DEFINES := $(subst 32'h0,32\'h0,$(XS_ZERO_INIT_DEFINES))
 XS_SIM_VFLAGS ?= +define+DIFFTEST $(foreach d,$(XS_ZERO_INIT_SIM_DEFINES),+define+$(d))
 XS_EMU_PREFIX ?= taskset -c $(XS_EMU_CPU) $(shell if command -v stdbuf >/dev/null 2>&1; then echo "stdbuf -oL -eL"; fi)
-# Reference-difftest CLI args shared by the gsim/grhsim run targets; override
+# Reference DiffTest CLI args for the GSIM run target. Override
 # (e.g. XS_EMU_DIFF_ARGS=--no-diff) only for diagnostic no-difftest runs.
 XS_EMU_DIFF_ARGS ?= --diff $(XS_ROOT_ABS)/ready-to-run/riscv64-nemu-interpreter-so
 XS_RAM_TRACE_ARGS := $(if $(filter 1,$(XS_RAM_TRACE)),+trace_difftest_ram,)
@@ -162,29 +152,15 @@ XS_REF_BUILD ?= $(XS_WORK_BASE)/ref
 XS_REF_RTL_BUILD ?= $(XS_WORK_BASE)/ref-rtl
 XS_GSIM_BUILD ?= $(XS_WORK_BASE)/gsim
 XS_GSIM_PGO_BUILD ?= $(XS_WORK_BASE)/gsim-pgo
-XS_GRHSIM_BUILD ?= $(XS_WORK_BASE)/grhsim
 XS_RTL_DIR := $(XS_RTL_BUILD)/rtl
+XS_SV_FILELIST ?= $(XS_RTL_BUILD)/sources.f
+XS_SV_FILELIST_ABS = $(abspath $(XS_SV_FILELIST))
+XS_SV_READ_ARGS ?= $(XS_RTL_BUILD)/wolvrix_read_args.txt
+XS_SV_INCLUDE_DIRS ?= $(XS_RTL_DIR_ABS) $(XS_VSRC_DIR_ABS) $(XS_DIFFTEST_GEN_DIR_ABS)
+XS_SV_HIER_JSON ?= $(XS_RTL_BUILD)/xiangshan_hier.json
+XS_SV_HIER_JSON_ROUNDTRIP ?= 1
+XS_SV_HIER_JSON_SKIP_SAFE_PASSES ?= 0
 XS_VSRC_DIR ?= $(XS_ROOT)/difftest/src/test/vsrc/common
-XS_GRHSIM_FILELIST ?= $(XS_GRHSIM_BUILD)/xs_grhsim.f
-XS_GRHSIM_HIER_JSON ?= $(XS_GRHSIM_BUILD)/xs_grhsim_hier.json
-XS_GRHSIM_HIER_JSON_ROUNDTRIP ?= 1
-XS_GRHSIM_HIER_JSON_SKIP_SAFE_PASSES ?= 0
-XS_GRHSIM_ROUNDTRIP_VERIFY ?= 1
-XS_GRHSIM_STORE_GRH_CHECKPOINTS ?= 1
-XS_GRHSIM_INSPECTION_ARTIFACTS ?= 1
-XS_GRHSIM_FLAT_GRH_JSON ?= $(XS_GRHSIM_BUILD)/xiangshan_flat_grh.json
-XS_GRHSIM_JSON ?= $(XS_GRHSIM_BUILD)/xiangshan_grhsim.json
-XS_GRHSIM_ROUNDTRIP_JSON ?= $(XS_GRHSIM_BUILD)/xiangshan_grhsim_roundtrip.json
-XS_GRHSIM_RESUME_FROM_FLAT_GRH_JSON ?= 0
-XS_GRHSIM_EMIT_CPP_DIR ?= $(XS_GRHSIM_BUILD)/model
-XS_GRHSIM_OVERWRITE_CPP ?= 1
-# Function and translation-unit budgets apply only inside the emitter.
-XS_GRHSIM_MAX_FUNCTION_LINES ?=
-XS_GRHSIM_MAX_TU_BYTES ?= 1048576
-XS_GRHSIM_MAX_OUTPUT_FILE_BYTES ?= 4294967296
-XS_GRHSIM_MAX_SUPERNODE_NODES ?= 35
-XS_GRHSIM_MERGE_WHEN_SIZE ?= 5
-XS_GRHSIM_MERGE_TRACE ?=
 XS_SIM_DEFINES ?= DIFFTEST
 XS_SIM_DEFINES += $(XS_ZERO_INIT_DEFINES)
 XS_ROOT_ABS := $(abspath $(XS_ROOT))
@@ -198,60 +174,20 @@ XS_GSIM_BUILD_ABS := $(abspath $(XS_GSIM_BUILD))
 XS_GSIM_PGO_BUILD_ABS := $(abspath $(XS_GSIM_PGO_BUILD))
 XS_GSIM_RTPROF_BUILD ?= $(XS_WORK_BASE)/gsim-rtprof
 XS_GSIM_RTPROF_BUILD_ABS := $(abspath $(XS_GSIM_RTPROF_BUILD))
-XS_GRHSIM_BUILD_ABS := $(abspath $(XS_GRHSIM_BUILD))
 XS_RTL_DIR_ABS := $(abspath $(XS_RTL_DIR))
 XS_VSRC_DIR_ABS := $(abspath $(XS_VSRC_DIR))
-XS_GRHSIM_FILELIST_ABS := $(abspath $(XS_GRHSIM_FILELIST))
-XS_GRHSIM_HIER_JSON_ABS := $(abspath $(XS_GRHSIM_HIER_JSON))
-XS_GRHSIM_FLAT_GRH_JSON_ABS := $(abspath $(XS_GRHSIM_FLAT_GRH_JSON))
-XS_GRHSIM_JSON_ABS := $(abspath $(XS_GRHSIM_JSON))
-XS_GRHSIM_ROUNDTRIP_JSON_ABS := $(abspath $(XS_GRHSIM_ROUNDTRIP_JSON))
 XS_SIM_TOP_V := $(XS_RTL_DIR_ABS)/$(XS_SIM_TOP).$(XS_RTL_SUFFIX)
 XS_SIM_TOP_FIR := $(XS_RTL_DIR_ABS)/$(XS_SIM_TOP).fir
 XS_GSIM_SUPERNODE_MAX_SIZE ?= 15
 XS_DIFFTEST_GEN_DIR ?= $(XS_ROOT)/build/generated-src
 XS_DIFFTEST_GEN_DIR_ABS := $(abspath $(XS_DIFFTEST_GEN_DIR))
-XS_GRHSIM_INCLUDE_DIRS ?= $(XS_RTL_DIR_ABS) $(XS_VSRC_DIR_ABS) $(XS_DIFFTEST_GEN_DIR_ABS)
-XS_GRHSIM_INCLUDE_FLAGS := $(foreach d,$(XS_GRHSIM_INCLUDE_DIRS),-I $(d))
-XS_GRHSIM_DEFINE_FLAGS := $(foreach d,$(XS_SIM_DEFINES),-D "$(d)")
 XS_DIFFTEST_MACROS := $(XS_ROOT)/build/generated-src/DifftestMacros.svh
 XS_DIFFTEST_GSIM_EXTMODULE := $(XS_ROOT)/build/generated-src/difftest-extmodule.cpp
 XS_GSIM_BIN ?= $(REF_GSIM_BIN)
 
-# Native FIRRTL route: separate generator and model directories, no generated SV.
+# Native FIRRTL generation and ingest manifests.
 XS_FIRRTL_RTL_BUILD ?= $(XS_WORK_BASE)/firrtl-rtl
-XS_FIRRTL_BUILD ?= $(XS_WORK_BASE)/firrtl-grhsim
-XS_FIRRTL_SIMULATION_MODEL ?= event
-XS_FIRRTL_CLOCK_PORT ?= clock
-XS_FIRRTL_RESET_PORT ?= reset
-XS_FIRRTL_SINGLE_CLOCK_MODELS := $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),--single-clock-models,)
-# Keep generic SV/API emitter budgets unchanged. Snapshot legacy shared
-# environment overrides before the FIRRTL target shadows the shared variables;
-# an immediate value avoids a shared-to-specific recursive reference cycle.
-# Shared command-line values retain GNU Make's higher priority at the target.
-ifeq ($(origin XS_FIRRTL_GRHSIM_MAX_TU_BYTES),undefined)
-XS_FIRRTL_GRHSIM_MAX_TU_BYTES := $(if $(filter environment,$(origin XS_GRHSIM_MAX_TU_BYTES)),$(XS_GRHSIM_MAX_TU_BYTES),16777216)
-endif
-ifeq ($(origin XS_FIRRTL_GRHSIM_MAX_OUTPUT_FILE_BYTES),undefined)
-XS_FIRRTL_GRHSIM_MAX_OUTPUT_FILE_BYTES := $(if $(filter environment,$(origin XS_GRHSIM_MAX_OUTPUT_FILE_BYTES)),$(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES),34359738368)
-endif
-# Same-input GSIM whole-route reference is 779.02 s; 1.1x is 856.922 s. Keep the
-# default hard kill below that budget so a slow full-chip run cannot consume an
-# unbounded worker while the performance gate is being investigated.
-XS_FIRRTL_GENERATION_TIMEOUT ?= 14m
-# Set this from the same-input GSIM C++ compilation wall time (at most 1.1x).
-# Generation time is a separate measurement and cannot provide this budget.
-XS_FIRRTL_COMPILE_TIMEOUT ?=
-# Run full-chip work in a separate cgroup so a memory limit cannot kill the
-# invoking agent or its recorder. The inner targets retain their time budgets.
-XS_FIRRTL_MEMORY_MAX_BYTES ?= $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),103079215104,137438953472)
-XS_FIRRTL_MANAGED_OOM_PREFERENCE ?= none
-XS_FIRRTL_MEMORY_PRESSURE_PERCENT ?= $(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),15,)
-XS_FIRRTL_MEMORY_PRESSURE_SECONDS ?= 3
-# Optional service-wide hard deadline; empty preserves the inner-target budgets.
-XS_FIRRTL_RUNTIME_MAX_SECONDS ?=
-XS_FIRRTL_CAPPED_TARGET ?= xs-firrtl-grhsim
-XS_FIRRTL_RESOURCE_REPORT ?= $(XS_FIRRTL_BUILD)/resource-$(XS_FIRRTL_CAPPED_TARGET).json
+XS_FIRRTL_BUILD ?= $(XS_WORK_BASE)/firrtl
 # A prepared ingest request owns its sources and options; the legacy variables
 # below remain defaults only for requests generated from XS_FIRRTL_INPUT.
 XS_FIRRTL_SOURCES_MANIFEST ?=
@@ -269,15 +205,9 @@ XS_FIRRTL_RESOURCE_ROOTS ?= $(XS_VSRC_DIR_ABS)
 XS_FIRRTL_ANNOTATION_FILES ?=
 XS_FIRRTL_NODE_ANNOTATIONS ?= on
 XS_FIRRTL_LOWER_THREADS ?= 1
-XS_FIRRTL_FLATTEN_THREADS ?=
 XS_FIRRTL_INIT_POLICY ?= unknown
 XS_FIRRTL_INVALID_POLICY ?= unknown
 XS_FIRRTL_ENABLED_LAYERS ?= Verification.Assert Verification.Assume Verification.Cover
-XS_GRHSIM_MODEL_OUTPUT ?= $(XS_GRHSIM_EMIT_CPP_DIR)
-# JSONL lifecycle journal for every FIRRTL/GRH pass and C++ emission stage.
-# Keep it under ptmp so a full-chip run can be audited without polluting the
-# source tree; override this path for a separately archived evidence bundle.
-XS_FIRRTL_STAGE_LOG ?= $(XS_LOG_DIR)/xs_firrtl_stage_$(RUN_ID).jsonl
 XS_FIRRTL_PIPELINE_MANIFEST ?= $(XS_FIRRTL_BUILD)/pipeline-manifest.json
 FIRRTL_INGEST_BENCH_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F12/whole-chip
 FIRRTL_INGEST_BENCH_ARGS ?=
@@ -285,24 +215,19 @@ FIRRTL_INGEST_BENCH_ARGS ?=
 # HDLBits paths
 HDLBITS_DUT_SRC := $(HDLBITS_ROOT)/dut/dut_$(DUT).v
 HDLBITS_TB_SRC := $(HDLBITS_ROOT)/tb/tb_$(DUT).cpp
-HDLBITS_GRHTB_SRC := $(HDLBITS_ROOT)/grhtb/grhtb_$(DUT).cpp
 HDLBITS_OUT_DIR := $(BUILD_DIR)/hdlbits/$(DUT)
 HDLBITS_EMITTED_DUT := $(HDLBITS_OUT_DIR)/dut_$(DUT).v
 HDLBITS_EMITTED_JSON := $(HDLBITS_OUT_DIR)/dut_$(DUT).json
-HDLBITS_GRHSIM_BUILD_DIR := $(BUILD_DIR)/hdlbits-grhsim
 HDLBITS_SIM_BIN_NAME := sim_$(DUT)
 HDLBITS_SIM_BIN := $(HDLBITS_OUT_DIR)/$(HDLBITS_SIM_BIN_NAME)
 HDLBITS_VERILATOR_PREFIX := Vdut_$(DUT)
 HDLBITS_TB_SOURCES := $(wildcard $(HDLBITS_ROOT)/tb/tb_*.cpp)
 HDLBITS_DUTS := $(sort $(patsubst tb_%,%,$(basename $(notdir $(HDLBITS_TB_SOURCES)))))
-HDLBITS_GRHTB_SOURCES := $(wildcard $(HDLBITS_ROOT)/grhtb/grhtb_*.cpp)
-HDLBITS_GRHSIM_DUTS := $(sort $(patsubst grhtb_%,%,$(basename $(notdir $(HDLBITS_GRHTB_SOURCES)))))
 
 .PHONY: all build init_submodule check_id build_fst_roi_discovery test_fst_roi_discovery clean_fst_roi_discovery run_hdlbits_test run_all_hdlbits_tests run_c910_test run_c910_ref_test \
-	run_hdlbits_grhsim run_all_hdlbits_grhsim_tests xs_rtl xs_gsim_rtl xs_grhsim_filelist xs_grhsim_hier_json xs_grhsim xs_ref_emu xs_gsim_emu \
+	xs_rtl xs_gsim_rtl xs_sv_inputs xs_sv_hier_json xs_ref_emu xs_gsim_emu \
 	run_xs_ref_emu run_xs_gsim_emu \
 	xs_gsim_emu_pgo xs_gsim_emu_rtprof xs_gsim_export_precoarsen \
-	xs_grhsim_emu xs_grhsim_build_emu xs_grhsim_emu_pgo xs_grhsim_build_emu_pgo \
 	clean
 
 all: build
@@ -320,14 +245,6 @@ check_id:
 	fi
 	@test -f $(HDLBITS_DUT_SRC) || { echo "Missing DUT source: $(HDLBITS_DUT_SRC)"; exit 1; }
 	@test -f $(HDLBITS_TB_SRC) || { echo "Missing testbench: $(HDLBITS_TB_SRC)"; exit 1; }
-
-check_grhsim_id:
-	@if [[ ! "$(DUT)" =~ ^[0-9]{3}$$ ]]; then \
-		echo "DUT must be a three-digit number (e.g. DUT=001)"; \
-		exit 1; \
-	fi
-	@test -f $(HDLBITS_DUT_SRC) || { echo "Missing DUT source: $(HDLBITS_DUT_SRC)"; exit 1; }
-	@test -f $(HDLBITS_GRHTB_SRC) || { echo "Missing GrhSIM testbench: $(HDLBITS_GRHTB_SRC)"; exit 1; }
 
 build:
 	env -u MAKE_TERMOUT $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR) \
@@ -397,8 +314,8 @@ F28_TEST_ARGS ?=
 test_f28_semantic_tree:
 	@mkdir -p "$(F28_WORK)/tests" $(WOLVRIX_TEST_TMP) $(WOLVRIX_TEST_CCACHE)
 	@set -o pipefail; TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR) 2>&1 | tee "$(F28_WORK)/tests/configure.log"
-	@set -o pipefail; TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grh-semantic-tree store-semantic-tree-json store-json load-json-file grh-tests firrtl-semantic-tree ingest-mixed firrtl-comb firrtl-aggregate firrtl-state firrtl-memory firrtl-effects transform-hier-flatten transform-xmr-resolve-inout transform-xmr-resolve-storage transform-xmr-resolve-generate transform-split-static-array transform-dead-code-elim transform-comb-loop-elim grh-to-grhsim-tests grhsim-transform-tests grhsim-firrtl-nodes -j 4 2>&1 | tee "$(F28_WORK)/tests/build.log"
-	@set -o pipefail; TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grh-semantic-tree|store-semantic-tree-json|store-json|load-json-file|grh-tests|firrtl-semantic-tree|firrtl-semantic-abi|firrtl-(comb|aggregate|state|memory|effects)|transform-hier-flatten|transform-xmr-resolve-(inout|storage|generate)|transform-(split-static-array|dead-code-elim|comb-loop-elim)|grh-to-grhsim-tests|grhsim-transform-tests|grhsim-firrtl-nodes)$$' --output-on-failure $(F28_TEST_ARGS) 2>&1 | tee "$(F28_WORK)/tests/test.log"
+	@set -o pipefail; TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grh-semantic-tree store-semantic-tree-json store-json load-json-file grh-tests firrtl-semantic-tree ingest-mixed firrtl-comb firrtl-aggregate firrtl-state firrtl-memory firrtl-effects transform-hier-flatten transform-xmr-resolve-inout transform-xmr-resolve-storage transform-xmr-resolve-generate transform-split-static-array transform-dead-code-elim transform-comb-loop-elim transform-grh-passes -j 4 2>&1 | tee "$(F28_WORK)/tests/build.log"
+	@set -o pipefail; TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grh-semantic-tree|store-semantic-tree-json|store-json|load-json-file|grh-tests|firrtl-semantic-tree|firrtl-semantic-abi|firrtl-(comb|aggregate|state|memory|effects)|transform-hier-flatten|transform-xmr-resolve-(inout|storage|generate)|transform-(split-static-array|dead-code-elim|comb-loop-elim)|transform-grh-passes)$$' --output-on-failure $(F28_TEST_ARGS) 2>&1 | tee "$(F28_WORK)/tests/test.log"
 
 capture_f28_semantic_tree:
 	@mkdir -p "$(F28_WORK)"
@@ -717,8 +634,8 @@ test_f30_gsim_contract:
 	@set -o pipefail; PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p 'test_compare_f30_gsim.py' -v 2>&1 | tee "$(F30_WORK)/tests/gsim-contract.log"
 
 .PHONY: test_f30_array_update
-F30_TEST_TARGETS := array-update-tests transform-split-array-update firrtl-array-update grh-tests grhsim-dialect-tests grh-clone-tests store-json load-json-file store-semantic-tree-json grh-semantic-tree firrtl-semantic-tree ingest-mixed firrtl-comb firrtl-aggregate firrtl-widths firrtl-state firrtl-memory firrtl-effects transform-hier-flatten transform-xmr-resolve-inout transform-xmr-resolve-storage transform-xmr-resolve-generate transform-comb-loop-elim transform-split-static-array transform-pass-manager transform-verify emit-base
-F30_TEST_REGEX ?= ^(array-update-tests|transform-split-array-update|firrtl-array-update|grh-tests|grhsim-dialect-tests|grh-clone-tests|store-json|load-json-file|store-semantic-tree-json|grh-semantic-tree|firrtl-semantic-tree|firrtl-prefix-no-compaction|firrtl-(comb|aggregate|widths|state|memory|effects)|transform-hier-flatten|transform-xmr-resolve-(inout|storage|generate)|transform-(comb-loop-elim|split-static-array|pass-manager|verify)|emit-base)$$
+F30_TEST_TARGETS := array-update-tests transform-split-array-update firrtl-array-update grh-tests grh-clone-tests store-json load-json-file store-semantic-tree-json grh-semantic-tree firrtl-semantic-tree ingest-mixed firrtl-comb firrtl-aggregate firrtl-widths firrtl-state firrtl-memory firrtl-effects transform-hier-flatten transform-xmr-resolve-inout transform-xmr-resolve-storage transform-xmr-resolve-generate transform-comb-loop-elim transform-split-static-array transform-pass-manager transform-verify emit-base
+F30_TEST_REGEX ?= ^(array-update-tests|transform-split-array-update|firrtl-array-update|grh-tests|grh-clone-tests|store-json|load-json-file|store-semantic-tree-json|grh-semantic-tree|firrtl-semantic-tree|firrtl-prefix-no-compaction|firrtl-(comb|aggregate|widths|state|memory|effects)|transform-hier-flatten|transform-xmr-resolve-(inout|storage|generate)|transform-(comb-loop-elim|split-static-array|pass-manager|verify)|emit-base)$$
 test_f30_array_update:
 	@mkdir -p "$(F30_WORK)/tests" $(WOLVRIX_TEST_TMP) $(WOLVRIX_TEST_CCACHE)
 	@TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR) > "$(F30_WORK)/tests/configure.log" 2>&1
@@ -726,8 +643,8 @@ test_f30_array_update:
 	@set -o pipefail; TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '$(F30_TEST_REGEX)' --output-on-failure --timeout 120 2>&1 | tee "$(F30_WORK)/tests/test.log"
 
 F32_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F32
-F32_TEST_TARGETS ?= transform-f32-foundation transform-f32-used-bits transform-f32-used-bits-array-state transform-f32-observable-boundaries transform-f32-split-nodes transform-f32-split-unknown-literals transform-f32-pipeline array-update-tests op-definition-tests grh-semantic-tree grh-semantic-node-details store-semantic-tree-json transform-pass-manager grhsim-dialect-tests grhsim-transform-tests transform-verify transform-dead-code-elim transform-dce-array-update firrtl-array-update store-json
-F32_TEST_REGEX ?= ^(transform-f32-(foundation|used-bits|used-bits-array-state|observable-boundaries|split-nodes|split-unknown-literals|pipeline)|array-update-tests|op-definition-tests|grh-semantic-tree|grh-semantic-node-details|store-semantic-tree-json|transform-pass-manager|grhsim-dialect-tests|grhsim-transform-tests|transform-verify|transform-dead-code-elim|transform-dce-array-update|firrtl-array-update|store-json)$$
+F32_TEST_TARGETS ?= transform-f32-foundation transform-f32-used-bits transform-f32-used-bits-array-state transform-f32-observable-boundaries transform-f32-split-nodes transform-f32-split-unknown-literals transform-f32-pipeline array-update-tests op-definition-tests grh-semantic-tree grh-semantic-node-details store-semantic-tree-json transform-pass-manager transform-grh-passes transform-verify transform-dead-code-elim transform-dce-array-update firrtl-array-update store-json
+F32_TEST_REGEX ?= ^(transform-f32-(foundation|used-bits|used-bits-array-state|observable-boundaries|split-nodes|split-unknown-literals|pipeline)|array-update-tests|op-definition-tests|grh-semantic-tree|grh-semantic-node-details|store-semantic-tree-json|transform-pass-manager|transform-grh-passes|transform-verify|transform-dead-code-elim|transform-dce-array-update|firrtl-array-update|store-json)$$
 .PHONY: test_f32_foundation test_f32_passes test_f32_used_bits test_f32_split_nodes
 test_f32_used_bits:
 	@$(MAKE) --no-print-directory test_f32_passes F32_TEST_TARGETS=transform-f32-used-bits F32_TEST_REGEX='^transform-f32-used-bits$$' F32_WORK="$(F32_WORK)/used-bits"
@@ -753,7 +670,7 @@ F33_CAPTURE_OUTPUT ?= $(F33_WORK)/$(F33_CAPTURE_MODE)/$(F33_CAPTURE_ENGINE)
 F33_CAPTURE_ARGS ?=
 F33_REFERENCE ?=
 F33_TEST_PYTHONPATH ?=
-.PHONY: f33_gsim_build test_f33_passes test_f33_guard test_f33_capture_contract test_f33_native_batch test_f33_flow_contract capture_f33_pipeline
+.PHONY: f33_gsim_build test_f33_passes test_f33_guard test_f33_capture_contract test_f33_native_batch capture_f33_pipeline
 f33_gsim_build:
 	@$(MAKE) --no-print-directory f32_gsim_benchmark_build F32_WORK="$(F33_WORK)" F32_GSIM_BENCH_BUILD="$(F33_GSIM_BUILD)"
 test_f33_passes:
@@ -767,9 +684,6 @@ test_f33_capture_contract:
 test_f33_native_batch:
 	@mkdir -p "$(F33_WORK)/tool-tests" "$(F33_WORK)/tmp"
 	@set -o pipefail; TMPDIR="$(abspath $(F33_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(F33_TEST_PYTHONPATH):$(CURDIR)/scripts" $(PYTHON) -m unittest discover -s scripts -p 'test_f33_native_batch.py' -v 2>&1 | tee "$(F33_WORK)/tool-tests/native-batch.log"
-test_f33_flow_contract:
-	@mkdir -p "$(F33_WORK)/tool-tests" "$(F33_WORK)/tmp"
-	@set -o pipefail; TMPDIR="$(abspath $(F33_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(CURDIR)/scripts" $(PYTHON) -m unittest -v test_xs_firrtl_workflow.XsFirrtlWorkflowTests.test_f24_firrtl_pipeline_order_is_explicit test_grhsim_flow.FlowTest.test_nonsink_semantic_tree_configuration_validation 2>&1 | tee "$(F33_WORK)/tool-tests/flow.log"
 capture_f33_pipeline:
 	@mkdir -p "$(F33_WORK)/tmp" "$(F33_WORK)/launch"
 	@set -o pipefail; TMPDIR="$(abspath $(F33_WORK))/tmp" SQLITE_TMPDIR="$(abspath $(F33_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/capture_f33_pipeline.py \
@@ -794,8 +708,8 @@ F34_ARGS ?=
 F34_ALIGNMENT_TABLES ?= $(F34_WORK)/alias-alignment-tables
 F34_ALIGNMENT_GRH ?= $(F34_WORK)/alias-iteration10/capture
 F34_ALIGNMENT_GSIM ?= $(F34_WORK)/r4-capture-gsim-v2
-F34_TEST_TARGETS ?= transform-f34-alias-analysis transform-f34-pattern-detect transform-f34-common-expr transform-f33-pipeline grhsim-transform-tests
-F34_TEST_REGEX ?= ^(transform-f34-.*|transform-f33-pipeline|grhsim-transform-tests)$$
+F34_TEST_TARGETS ?= transform-f34-alias-analysis transform-f34-pattern-detect transform-f34-common-expr transform-f33-pipeline transform-grh-passes
+F34_TEST_REGEX ?= ^(transform-f34-.*|transform-f33-pipeline|transform-grh-passes)$$
 F34_PASS_TRACE_OUTPUT ?= $(F34_WORK)/pass-trace/$(F34_ENGINE)
 F34_PASS_TRACE_PACKAGE ?=
 F34_PASS_TRACE_ARGS ?=
@@ -875,122 +789,12 @@ F35_CAPTURE_INPUT = --firrtl="$(abspath $(F35_INPUT))" --manifest="$(abspath $(F
 .PHONY: f35_gsim_build f35_work f35_gsim_reference f35_grh_capture f35_grh_capture_capped f35_capture_both f35_module_repro compare_f35_alignment trace_f35_samples test_f35_tools
 f35_gsim_build:
 	@$(MAKE) --no-print-directory f34_gsim_build F34_WORK="$(F35_WORK)" F34_GSIM_BUILD="$(F35_GSIM_BUILD)"
-
-F38_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F38
-F38_GSIM_BUILD ?= $(F38_WORK)/gsim-build
-F38_INPUT ?= $(WOLVRIX_DIR)/tests/ingest/data/firrtl/state/compute-partition.fir
-F38_TOP ?= top
-F38_OUTPUT ?= $(F38_WORK)/module
-F38_MAX_SUPERNODE_NODES ?= 35
-F38_WHEN_SIZE ?= 5
-F38_THREADS ?= 8
-F38_EMIT ?= 0
-F38_TRACE ?= 1
-F38_INSPECTION_ARTIFACTS ?= 1
-F38_INLINE_COMPUTE_SEGMENT_BYTES ?= 0
-F38_PARTITION_CHECKPOINT ?=
-F38_SOURCES_MANIFEST ?=
-F38_FOURTH_DCE_CHECKPOINT ?=
-F38_RESUME_FOURTH_DCE ?= 0
-F38_GSIM_TRACE ?= $(F38_OUTPUT)/gsim.tsv
-F38_WOLVRIX_TRACE ?= $(F38_OUTPUT)/wolvrix.tsv
-F38_COMPARISON_SAMPLES ?= 5
-GRHSIM_CPP_DISABLE ?=
-GRHSIM_CPP_ENABLE ?=
-GRHSIM_CPP_SPARSE_COMPUTE_BYTES ?=
-GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES ?=
-GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES ?=
-grhsim_cpp_switches = $(foreach feature,$(GRHSIM_CPP_DISABLE),--no-$(feature)) \
-	$(foreach feature,$(GRHSIM_CPP_ENABLE),--$(feature)) \
-	$(if $(strip $(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)),--sparse-compute-bytes "$(GRHSIM_CPP_SPARSE_COMPUTE_BYTES)",) \
-	$(if $(strip $(GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES)),--small-next-array-bytes "$(GRHSIM_CPP_SMALL_NEXT_ARRAY_BYTES)",) \
-	$(if $(strip $(GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES)),--compute-inline-max-lines "$(GRHSIM_CPP_COMPUTE_INLINE_MAX_LINES)",)
-.PHONY: f38_gsim_build f38_python f38_trace_gsim f38_trace_wolvrix compare_f38_partition_traces f38_replay_gsim_trace
-.PHONY: test_f38_partition_traces
-f38_gsim_build:
-	@$(MAKE) --no-print-directory f34_gsim_build F34_WORK="$(F38_WORK)" F34_GSIM_BUILD="$(F38_GSIM_BUILD)"
-f38_python:
-	@$(MAKE) --no-print-directory py_install PY_INSTALL_WORK="$(F38_WORK)/py-install" \
-		PY_INSTALL_CONFIG_SETTINGS="-Cbuild.targets=wolvrix_python"
-f38_trace_gsim:
-	@mkdir -p "$(F38_OUTPUT)/gsim"
-	"$(F38_GSIM_BUILD)/gsim/gsim" --dir="$(F38_OUTPUT)/gsim" \
-		--trace-partition="$(F38_GSIM_TRACE)" --stop-after-stage=DpProfileAfterInitPartition \
-		--trace-input-sha256="$$(sha256sum "$(F38_INPUT)" | cut -d' ' -f1)" \
-		--supernode-max-size=$(F38_MAX_SUPERNODE_NODES) --when-size=$(F38_WHEN_SIZE) "$(F38_INPUT)"
-f38_trace_wolvrix:
-	@mkdir -p "$(F38_WORK)/tmp" "$(F38_OUTPUT)"
-	TMPDIR="$(F38_WORK)/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/capture_f38_compute_trace.py \
-		--input "$(F38_INPUT)" --top "$(F38_TOP)" --output "$(F38_OUTPUT)" --threads $(F38_THREADS) \
-		--supernode-max-size $(F38_MAX_SUPERNODE_NODES) --when-size $(F38_WHEN_SIZE) \
-		--max-tu-bytes $(XS_FIRRTL_GRHSIM_MAX_TU_BYTES) --max-output-file-bytes $(XS_FIRRTL_GRHSIM_MAX_OUTPUT_FILE_BYTES) \
-		--inline-compute-segment-bytes $(F38_INLINE_COMPUTE_SEGMENT_BYTES) \
-		$(grhsim_cpp_switches) \
-		$(if $(strip $(F38_SOURCES_MANIFEST)),--sources-manifest "$(F38_SOURCES_MANIFEST)",) \
-		$(if $(strip $(F38_FOURTH_DCE_CHECKPOINT)),--fourth-dce-checkpoint "$(F38_FOURTH_DCE_CHECKPOINT)",) \
-		$(if $(filter 1,$(F38_RESUME_FOURTH_DCE)),--resume-fourth-dce,) \
-		$(if $(filter 0,$(F38_TRACE)),--no-trace,) \
-		$(if $(filter 0,$(F38_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
-		$(if $(strip $(F38_PARTITION_CHECKPOINT)),--partition-checkpoint "$(F38_PARTITION_CHECKPOINT)",) \
-		$(if $(filter 1,$(F38_EMIT)),--emit,)
-compare_f38_partition_traces:
-	@mkdir -p "$(F38_OUTPUT)"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/compare_f38_partition_traces.py \
-		--wolvrix "$(F38_WOLVRIX_TRACE)" --gsim "$(F38_GSIM_TRACE)" \
-		--samples "$(F38_COMPARISON_SAMPLES)" --unmatched "$(F38_OUTPUT)/unmatched.tsv" \
-		--output "$(F38_OUTPUT)/comparison.json"
-f38_replay_gsim_trace:
-	@mkdir -p "$(F38_OUTPUT)"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/compare_f38_partition_traces.py \
-		--replay-gsim --gsim "$(F38_GSIM_TRACE)" --output "$(F38_OUTPUT)/gsim-replay.json"
-test_f38_partition_traces:
-	@mkdir -p "$(F38_WORK)/tmp"
-	TMPDIR="$(F38_WORK)/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_f38_partition_traces.py
-
-F39_WORK ?= ptmp/firrtl-ingest/F39
-F39_MEMBERSHIP_BASELINE ?= $(F38_WORK)/xiangshan-source-owner/wolvrix.tsv
-F39_MEMBERSHIP_CANDIDATE ?=
-F39_MEMBERSHIP_GSIM ?= $(F38_WORK)/xiangshan/gsim.tsv
-F39_MEMBERSHIP_OUTPUT ?= $(F39_WORK)/membership-census.json
-F39_MEMBERSHIP_SAMPLES ?= 5
-.PHONY: f39_compute_membership
-f39_compute_membership:
-	@mkdir -p "$(dir $(F39_MEMBERSHIP_OUTPUT))"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/census_f39_compute_membership.py \
-		--baseline "$(F39_MEMBERSHIP_BASELINE)" --gsim "$(F39_MEMBERSHIP_GSIM)" \
-		$(if $(strip $(F39_MEMBERSHIP_CANDIDATE)),--candidate "$(F39_MEMBERSHIP_CANDIDATE)",) \
-		--samples "$(F39_MEMBERSHIP_SAMPLES)" --output "$(F39_MEMBERSHIP_OUTPUT)"
-
-F46_MEMBERSHIP_INPUT ?= $(F39_MEMBERSHIP_OUTPUT)
-F46_MERGE_PAIRS_OUTPUT ?= $(dir $(F46_MEMBERSHIP_INPUT))merge-pairs.json
-.PHONY: f46_merge_pairs
-f46_merge_pairs:
-	@mkdir -p "$(dir $(F46_MERGE_PAIRS_OUTPUT))"
-	@set -eu; output=$$(mktemp "$(F46_MERGE_PAIRS_OUTPUT).XXXXXX"); \
-		trap 'rm -f "$$output"' EXIT; \
-		jq -e -f scripts/report_f46_merge_pairs.jq "$(F46_MEMBERSHIP_INPUT)" > "$$output"; \
-		mv "$$output" "$(F46_MERGE_PAIRS_OUTPUT)"
-
-F46_SUPERNODE_ALIGNMENT_OUTPUT ?= ptmp/firrtl-ingest/F46/supernode-alignment.json
-.PHONY: f46_supernode_alignment
-f46_supernode_alignment:
-	@mkdir -p "$(dir $(F46_SUPERNODE_ALIGNMENT_OUTPUT))"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/compare_f46_supernode_members.py \
-		--baseline "$(F39_MEMBERSHIP_BASELINE)" --gsim "$(F39_MEMBERSHIP_GSIM)" \
-		$(if $(strip $(F39_MEMBERSHIP_CANDIDATE)),--candidate "$(F39_MEMBERSHIP_CANDIDATE)",) \
-		--output "$(F46_SUPERNODE_ALIGNMENT_OUTPUT)"
-
 F44_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F44
-F44_PREPARTITION_OUTPUT ?= $(F44_WORK)/single-clock-prepartition-nodes
-F44_PREPARTITION_FLAT_GRH ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint/xiangshan_flat_grh.json
-F44_PREPARTITION_GRH_IDENTITY ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint/model/generation-identity.json
-F44_PREPARTITION_FLAT_IDENTITY ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint/xiangshan_flat_grh.prefix-identity.json
+F44_PREPARTITION_OUTPUT ?= $(F44_WORK)/prepartition-nodes
 F44_PREPARTITION_FIRRTL ?= $(REPO_ROOT)/build/xs/rtl/rtl/SimTop.fir
 F44_GSIM_BUILD ?= $(F44_WORK)/gsim-build
 F44_GSIM_BINARY ?= $(F44_GSIM_BUILD)/gsim/gsim
-F44_GSIM_PERFORMANCE_BINARY ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/benchmark/gsim-matched/gsim-compile/emu
-F44_PREPARTITION_GSIM_REGISTRATION ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F43/r05-vs-gsim/registration.json
-.PHONY: f44_gsim_build f44_prepartition_gsim_snapshot f44_prepartition_nodes
+.PHONY: f44_gsim_build f44_prepartition_gsim_snapshot
 f44_gsim_build:
 	@$(MAKE) --no-print-directory f34_gsim_build F34_WORK="$(F44_WORK)" F34_GSIM_BUILD="$(F44_GSIM_BUILD)"
 f44_prepartition_gsim_snapshot: f44_gsim_build
@@ -1003,24 +807,11 @@ f44_prepartition_gsim_snapshot: f44_gsim_build
 		--trace-input-sha256="$$(sha256sum "$(abspath $(F44_PREPARTITION_FIRRTL))" | cut -d' ' -f1)" \
 		"$(abspath $(F44_PREPARTITION_FIRRTL))" > "$(abspath $(F44_PREPARTITION_OUTPUT))/gsim/gsim.log" 2>&1
 
-f44_prepartition_nodes: f44_gsim_build
-	@mkdir -p "$(abspath $(F44_WORK))/tmp" "$(abspath $(F44_WORK))/launch"
-	@set -o pipefail; TMPDIR="$(abspath $(F44_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/capture_f44_prepartition_nodes.py \
-		--flat-grh "$(abspath $(F44_PREPARTITION_FLAT_GRH))" \
-		--grh-identity "$(abspath $(F44_PREPARTITION_GRH_IDENTITY))" \
-		--flat-prefix-identity "$(abspath $(F44_PREPARTITION_FLAT_IDENTITY))" \
-		--firrtl "$(abspath $(F44_PREPARTITION_FIRRTL))" \
-		--gsim-binary "$(abspath $(F44_GSIM_BINARY))" \
-		--gsim-performance-binary "$(abspath $(F44_GSIM_PERFORMANCE_BINARY))" \
-		--gsim-registration "$(abspath $(F44_PREPARTITION_GSIM_REGISTRATION))" \
-		--output "$(abspath $(F44_PREPARTITION_OUTPUT))" 2>&1 | tee "$(abspath $(F44_WORK))/launch/prepartition-nodes.log"
-
 F45_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F45
-F45_FIRRTL ?= $(F44_PREPARTITION_FIRRTL)
-F45_GRH_CHECKPOINT_DIR ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F42/xiangshan-step-checkpoint
+F45_FIRRTL ?= $(XS_FIRRTL_INPUT)
+F45_GRH_MANIFEST ?= $(XS_FIRRTL_MANIFEST)
 F45_GRH_THREADS ?= 10
 F45_GRH_STAGES ?= ingest final-dce
-F45_GRH_REPLAY_FINAL_DCE ?= 0
 F45_GRH_AUDIT_VALUE_CYCLES ?= 0
 F45_GSIM_BUILD ?= $(F45_WORK)/gsim/gsim-build
 F45_GSIM_BINARY ?= $(F45_GSIM_BUILD)/gsim/gsim
@@ -1030,17 +821,14 @@ F45_COMPARE_GSIM_INGEST ?= $(F45_WORK)/gsim/ingest
 F45_COMPARE_GSIM_DCE ?= $(F45_WORK)/gsim/final-dce
 
 .PHONY: f45_capture_grh f45_gsim_build f45_capture_gsim f45_compare_node_edges f45_test_node_edges
-f45_capture_grh:
+f45_capture_grh: $(if $(filter $(XS_FIRRTL_MANIFEST),$(F45_GRH_MANIFEST)),xs_firrtl_inputs)
 	@mkdir -p "$(abspath $(F45_WORK))/grh/tmp"
 	@set -e; for stage in $(F45_GRH_STAGES); do \
-		replay=; if [ "$$stage" = final-dce ] && [ "$(F45_GRH_REPLAY_FINAL_DCE)" = 1 ]; then replay=--replay-final-dce; fi; \
 		audit=; if [ "$$stage" = final-dce ] && [ "$(F45_GRH_AUDIT_VALUE_CYCLES)" = 1 ]; then audit=--audit-value-cycles; fi; \
 		TMPDIR="$(abspath $(F45_WORK))/grh/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/capture_f45_grh.py \
-			$$replay $$audit \
+			$$audit \
 			--stage "$$stage" --output "$(abspath $(F45_WORK))/grh/$$stage" --firrtl "$(abspath $(F45_FIRRTL))" \
-			--sources-manifest "$(abspath $(F45_GRH_CHECKPOINT_DIR))/sources.json" \
-			--generation-identity "$(abspath $(F45_GRH_CHECKPOINT_DIR))/model/generation-identity.json" \
-			--final-checkpoint "$(abspath $(F45_GRH_CHECKPOINT_DIR))/xiangshan_flat_grh.json" --threads "$(F45_GRH_THREADS)" \
+			--sources-manifest "$(abspath $(F45_GRH_MANIFEST))" --threads "$(F45_GRH_THREADS)" \
 			> "$(abspath $(F45_WORK))/grh/$$stage.log" 2>&1; \
 	done
 
@@ -1200,7 +988,7 @@ test_f36_gsim_inventory: f36_work
 
 .PHONY: test_f37_core_dialects
 F37_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F37
-F37_TEST_TARGETS ?= op-definition-tests grh-tests grh-roundtrip-tests grh-sim-foundation-tests array-update-tests firrtl-array-update store-json store-json-ir store-load-origin-attrs load-json-file store-semantic-tree-json transform-pass-manager transform-verify grh-to-grhsim-tests grhsim-dialect-tests grhsim-virtual-partition-tests grhsim-nba-schedule-tests grhsim-readable-store transform-f32-pipeline grhsim-transform-tests transform-f33-pipeline grhsim-firrtl-nodes grhsim-cpu-st-cpp-tests
+F37_TEST_TARGETS ?= op-definition-tests grh-tests grh-roundtrip-tests grh-sim-foundation-tests array-update-tests firrtl-array-update store-json store-json-ir store-load-origin-attrs load-json-file store-semantic-tree-json transform-pass-manager transform-verify transform-f32-pipeline transform-grh-passes transform-f33-pipeline
 F37_EMPTY :=
 F37_SPACE := $(F37_EMPTY) $(F37_EMPTY)
 F37_TEST_REGEX ?= ^($(subst $(F37_SPACE),|,$(strip $(F37_TEST_TARGETS))))$$
@@ -1776,14 +1564,14 @@ F21_CANDIDATE_WORK ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F21/candidates
 .PHONY: f21_dce_candidates f21_dce_compare f21_dce_matrix
 f21_dce_candidates:
 	@mkdir -p "$(abspath $(F21_CANDIDATE_WORK))"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_f21_node_candidates.py gsim \
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/f21_node_candidates.py gsim \
 		--input "$(abspath $(F21_GSIM_INIT_GRAPH))" --output "$(abspath $(F21_CANDIDATE_WORK))/gsim-probe.json" \
 		--candidates "$(abspath $(F21_CANDIDATE_WORK))/all-candidates.txt"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_f21_node_candidates.py grh \
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/f21_node_candidates.py grh \
 		--input "$(abspath $(F21_GRH_BEFORE))" --output "$(abspath $(F21_CANDIDATE_WORK))/grh-probe.json" \
 		--candidates "$(abspath $(F21_CANDIDATE_WORK))/all-candidates.txt" \
 		--unmatched "$(abspath $(F21_CANDIDATE_WORK))/unmatched.txt"
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_f21_split_map.py \
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/f21_split_map.py \
 		--init "$(abspath $(F21_GSIM_INIT_GRAPH))" --topo "$(abspath $(F21_GSIM_BEFORE))" \
 		--candidates "$(abspath $(F21_CANDIDATE_WORK))/all-candidates.txt" \
 		--unmatched "$(abspath $(F21_CANDIDATE_WORK))/unmatched.txt" \
@@ -1797,7 +1585,7 @@ f21_dce_compare: f21_dce_matrix
 	@$(MAKE) --no-print-directory f21_dce_dag
 
 f21_dce_dag:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_f21_dce_compare.py \
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/f21_dce_compare.py \
 		--gsim "$(abspath $(F21_GSIM_AFTER))" --grh "$(abspath $(F21_GRH_AFTER))" \
 		--candidates "$(abspath $(F21_DAG_CANDIDATES))" \
 		--unmatched "$(abspath $(F21_DAG_UNMATCHED))" \
@@ -1916,7 +1704,7 @@ test_f21_dce_tools:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_f21_dce_tools.py
 
 test_f21_dce: test_transform_dead_code_elim test_transform_split_static_array test_grh_semantic_tree test_f19_semantic_json \
-	test_transform_comb_loop_elim test_transform_simplify test_grhsim_flow test_xs_firrtl_workflow test_f21_dce_tools
+	test_transform_comb_loop_elim test_transform_simplify test_xs_firrtl_workflow test_f21_dce_tools
 
 test_f21_dce_asan:
 	mkdir -p $(WOLVRIX_TEST_TMP) $(WOLVRIX_TEST_CCACHE)
@@ -1941,14 +1729,12 @@ test_ingest_session: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 INGEST_SESSION_TEST_WORK="$(INGEST_SESSION_TEST_WORK)" $(PYTHON) -m unittest discover -s scripts -p test_ingest_session.py
 
 INGEST_MIXED_TEST_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F07
-.PHONY: generate_ingest_mixed test_ingest_mixed test_ingest_python
-generate_ingest_mixed:
+.PHONY: test_ingest_mixed test_ingest_python
+test_ingest_mixed:
 	mkdir -p "$(INGEST_MIXED_TEST_WORK)/tmp" "$(INGEST_MIXED_TEST_WORK)/ccache"
 	TMPDIR="$(INGEST_MIXED_TEST_WORK)/tmp" CCACHE_DIR="$(INGEST_MIXED_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR="$(INGEST_MIXED_TEST_WORK)/tmp" CCACHE_DIR="$(INGEST_MIXED_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target ingest-mixed -j 4
 	TMPDIR="$(INGEST_MIXED_TEST_WORK)/tmp" CCACHE_DIR="$(INGEST_MIXED_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^ingest-mixed$$' --output-on-failure
-test_ingest_mixed: generate_ingest_mixed
-	TMPDIR="$(INGEST_MIXED_TEST_WORK)/tmp" $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/ingest-mixed -f run.mk run
 test_ingest_python: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 INGEST_MIXED_TEST_WORK="$(INGEST_MIXED_TEST_WORK)/python" $(PYTHON) -m unittest discover -s scripts -p 'test_ingest*.py'
 
@@ -1973,12 +1759,6 @@ test_firrtl_node_attributes test_firrtl_semantic_tree:
 
 FIRRTL_PARSER_TEST_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F03
 FIRRTL_F09_TEST_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F09
-.PHONY: test_grhsim_firrtl_nodes
-test_grhsim_firrtl_nodes:
-	mkdir -p "$(FIRRTL_F09_TEST_WORK)/tmp" "$(FIRRTL_F09_TEST_WORK)/ccache"
-	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-firrtl-nodes -j 4
-	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^grhsim-firrtl-nodes$$' --output-on-failure
 .PHONY: test_firrtl_parser
 test_firrtl_parser:
 	mkdir -p "$(FIRRTL_PARSER_TEST_WORK)/tmp" "$(FIRRTL_PARSER_TEST_WORK)/ccache"
@@ -1987,69 +1767,54 @@ test_firrtl_parser:
 	TMPDIR="$(FIRRTL_PARSER_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_PARSER_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^firrtl-parser$$' --output-on-failure
 
 FIRRTL_COMB_TEST_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F04
-.PHONY: generate_firrtl_comb test_firrtl_comb test_firrtl_aggregate test_firrtl_widths
-generate_firrtl_comb test_firrtl_aggregate test_firrtl_widths:
+.PHONY: test_firrtl_comb test_firrtl_aggregate test_firrtl_widths
+test_firrtl_comb test_firrtl_aggregate test_firrtl_widths:
 	mkdir -p "$(FIRRTL_COMB_TEST_WORK)/tmp" "$(FIRRTL_COMB_TEST_WORK)/ccache"
 	TMPDIR="$(FIRRTL_COMB_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_COMB_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR="$(FIRRTL_COMB_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_COMB_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target $(if $(filter generate_firrtl_comb,$@),firrtl-comb,$(subst _,-,$(patsubst test_%,%,$@))) -j 4
-	TMPDIR="$(FIRRTL_COMB_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_COMB_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^$(if $(filter generate_firrtl_comb,$@),firrtl-comb,$(subst _,-,$(patsubst test_%,%,$@)))$$' --output-on-failure
-test_firrtl_comb: generate_firrtl_comb
-	TMPDIR="$(FIRRTL_COMB_TEST_WORK)/tmp" $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/firrtl-comb -f run.mk run
+	TMPDIR="$(FIRRTL_COMB_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_COMB_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target $(subst _,-,$(patsubst test_%,%,$@)) -j 4
+	TMPDIR="$(FIRRTL_COMB_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_COMB_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^$(subst _,-,$(patsubst test_%,%,$@))$$' --output-on-failure
 
 FIRRTL_STATE_TEST_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F05
-.PHONY: generate_firrtl_state test_firrtl_state
-generate_firrtl_state:
+.PHONY: test_firrtl_state
+test_firrtl_state:
 	mkdir -p "$(FIRRTL_STATE_TEST_WORK)/tmp" "$(FIRRTL_STATE_TEST_WORK)/ccache"
 	TMPDIR="$(FIRRTL_STATE_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_STATE_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR="$(FIRRTL_STATE_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_STATE_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target firrtl-state -j 4
 	TMPDIR="$(FIRRTL_STATE_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_STATE_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^firrtl-state$$' --output-on-failure
-test_firrtl_state: generate_firrtl_state
-	TMPDIR="$(FIRRTL_STATE_TEST_WORK)/tmp" $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/firrtl-state -f run.mk run
 
 FIRRTL_F06_TEST_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F06
-.PHONY: generate_firrtl_memory test_firrtl_memory
-generate_firrtl_memory:
+.PHONY: test_firrtl_memory
+test_firrtl_memory:
 	mkdir -p "$(FIRRTL_F06_TEST_WORK)/tmp" "$(FIRRTL_F06_TEST_WORK)/ccache"
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target firrtl-memory -j 4
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^firrtl-memory$$' --output-on-failure
-test_firrtl_memory: generate_firrtl_memory
-	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/firrtl-memory -f run.mk run
 
-.PHONY: generate_firrtl_effects test_firrtl_effects
-generate_firrtl_effects:
+.PHONY: test_firrtl_effects
+test_firrtl_effects:
 	mkdir -p "$(FIRRTL_F06_TEST_WORK)/tmp" "$(FIRRTL_F06_TEST_WORK)/ccache"
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target firrtl-effects -j 4
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^firrtl-effects$$' --output-on-failure
-test_firrtl_effects: generate_firrtl_effects
-	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/firrtl-effects -f run.mk run
 
 FIRRTL_INPUT ?= $(CURDIR)/ptmp/xs/rtl/rtl/SimTop.fir
 FIRRTL_NODE_MODULE ?= RenameTable
 .PHONY: inspect_firrtl_node_retention
-FIRRTL_PARTITION_MAX_NODES ?= 35
 .PHONY: inspect_firrtl_partitions
-inspect_firrtl_partitions:
-	mkdir -p "$(FIRRTL_F09_TEST_WORK)/tmp" "$(FIRRTL_F09_TEST_WORK)/ccache"
-	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target inspect-firrtl-nodes -j 4
-	sha256sum "$(FIRRTL_INPUT)"
-	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" /usr/bin/time -v $(WOLVRIX_BUILD_DIR)/bin/inspect-firrtl-nodes "$(FIRRTL_INPUT)" "$(FIRRTL_NODE_MODULE)" "$(FIRRTL_F09_TEST_WORK)/$(FIRRTL_NODE_MODULE)-n$(FIRRTL_PARTITION_MAX_NODES).txt" "$(FIRRTL_PARTITION_MAX_NODES)"
+inspect_firrtl_partitions: inspect_firrtl_node_retention
+
 inspect_firrtl_node_retention:
 	mkdir -p "$(FIRRTL_F09_TEST_WORK)/tmp" "$(FIRRTL_F09_TEST_WORK)/ccache"
 	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F09_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target inspect-firrtl-nodes -j 4
 	sha256sum "$(FIRRTL_INPUT)"
 	TMPDIR="$(FIRRTL_F09_TEST_WORK)/tmp" /usr/bin/time -v $(WOLVRIX_BUILD_DIR)/bin/inspect-firrtl-nodes "$(FIRRTL_INPUT)" "$(FIRRTL_NODE_MODULE)" "$(FIRRTL_F09_TEST_WORK)/$(FIRRTL_NODE_MODULE)-retention.txt"
-.PHONY: generate_firrtl_target test_firrtl_target
-generate_firrtl_target:
+.PHONY: test_firrtl_target
+test_firrtl_target:
 	mkdir -p "$(FIRRTL_F06_TEST_WORK)/tmp" "$(FIRRTL_F06_TEST_WORK)/ccache"
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" CCACHE_DIR="$(FIRRTL_F06_TEST_WORK)/ccache" $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target firrtl-target -j 4
 	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" $(WOLVRIX_BUILD_DIR)/bin/firrtl-target "$(FIRRTL_INPUT)"
-test_firrtl_target: generate_firrtl_target
-	TMPDIR="$(FIRRTL_F06_TEST_WORK)/tmp" $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/firrtl-target -f run.mk run
 FIRRTL_INSPECT_FLAGS ?=
 .PHONY: inspect_firrtl_inputs
 inspect_firrtl_inputs:
@@ -2076,34 +1841,12 @@ freeze_firrtl_inputs verify_firrtl_inputs:
 test_firrtl_parser_inputs:
 	PYTHONDONTWRITEBYTECODE=1 FIRRTL_INPUT_TEST_WORK="$(FIRRTL_PARSER_TEST_WORK)/input-gate-tests" FIRRTL_INSPECTOR="$(WOLVRIX_BUILD_DIR)/bin/inspect-firrtl" $(PYTHON) -m unittest discover -s scripts -p test_firrtl_parser_inputs.py
 
-.PHONY: test_remove_grhsim_ir_foundation
-test_remove_grhsim_ir_foundation:
-	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grh-sim-foundation-tests grhsim-dialect-tests -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grh-sim-foundation-tests|grhsim-dialect-tests)$$' --output-on-failure
-
-.PHONY: test_grh_to_grhsim
-test_grh_to_grhsim:
-	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grh-to-grhsim-tests grh-sim-foundation-tests grhsim-dialect-tests -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grh-to-grhsim-tests|grh-sim-foundation-tests|grhsim-dialect-tests)$$' --output-on-failure
-
 .PHONY: test_grh_type_boundaries
 test_grh_type_boundaries:
-	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grh-sim-foundation-tests transform-hier-flatten transform-instance-inline -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grh-sim-foundation-tests|transform-hier-flatten|transform-instance-inline)$$' --output-on-failure
+	mkdir -p $(WOLVRIX_TEST_TMP) $(WOLVRIX_TEST_CCACHE)
+	TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grh-sim-foundation-tests transform-hier-flatten transform-instance-inline -j 4
+	TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grh-sim-foundation-tests|transform-hier-flatten|transform-instance-inline)$$' --output-on-failure
 
-.PHONY: test_grhsim_transforms
-test_grhsim_transforms:
-	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-transform-tests grh-to-grhsim-tests grh-sim-foundation-tests grhsim-dialect-tests -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grhsim-transform-tests|grh-to-grhsim-tests|grh-sim-foundation-tests|grhsim-dialect-tests)$$' --output-on-failure
-
-FIRRTL_INGEST_COMPARE_BASELINE ?= $(FIRRTL_INGEST_BENCH_WORK)
 FIRRTL_INGEST_COMPARE_CANDIDATE ?= $(FIRRTL_INGEST_BENCH_WORK)
 FIRRTL_INGEST_COMPARE_OUTPUT ?= $(FIRRTL_INGEST_BENCH_WORK)/comparison.json
 FIRRTL_INGEST_COMPARE_ARGS ?=
@@ -2573,141 +2316,18 @@ package_f16_native:
 	cp -R "$(REPO_ROOT)/.venv/lib/python3.12/site-packages/wolvrix/adapters" "$(abspath $(F16_NATIVE_DIR))/python/wolvrix/"
 	ln -sf ../../_wolvrix.so "$(abspath $(F16_NATIVE_DIR))/python/wolvrix/_wolvrix.so"
 
-SV_INGEST_BENCH_FILELIST ?= $(XS_GRHSIM_FILELIST_ABS)
-SV_INGEST_BENCH_READ_ARGS ?= $(XS_GRHSIM_BUILD_ABS)/wolvrix_read_args.txt
+SV_INGEST_BENCH_CUSTOM_INPUTS := $(strip $(SV_INGEST_BENCH_FILELIST)$(SV_INGEST_BENCH_READ_ARGS))
+SV_INGEST_BENCH_FILELIST ?= $(XS_SV_FILELIST_ABS)
+SV_INGEST_BENCH_READ_ARGS ?= $(abspath $(XS_SV_READ_ARGS))
 .PHONY: benchmark_xs_sv_ingest
-benchmark_xs_sv_ingest: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
+benchmark_xs_sv_ingest: $(if $(SV_INGEST_BENCH_CUSTOM_INPUTS),,xs_sv_inputs) $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	@mkdir -p "$(abspath $(FIRRTL_INGEST_BENCH_WORK))"
 	@set -o pipefail; $(PYTHON) scripts/benchmark_xs_firrtl_ingest.py \
 		--sv-filelist "$(abspath $(SV_INGEST_BENCH_FILELIST))" \
 		--sv-read-args "$(abspath $(SV_INGEST_BENCH_READ_ARGS))" --top "$(XS_SIM_TOP)" \
 		--output "$(abspath $(FIRRTL_INGEST_BENCH_WORK))" \
 		$(FIRRTL_INGEST_BENCH_ARGS) 2>&1 | tee "$(abspath $(FIRRTL_INGEST_BENCH_WORK))/benchmark.log"
-.PHONY: debug_grhsim_transforms
-debug_grhsim_transforms:
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp gdb -q -batch -ex 'catch throw' -ex run -ex bt --args $(WOLVRIX_BUILD_DIR)/bin/grhsim-transform-tests
-
-.PHONY: test_grhsim_virtual_partitions test_grhsim_nba_schedule
-test_grhsim_virtual_partitions test_grhsim_nba_schedule:
-	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-virtual-partition-tests grhsim-nba-schedule-tests grhsim-transform-tests -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grhsim-virtual-partition-tests|grhsim-nba-schedule-tests|grhsim-transform-tests)$$' --output-on-failure
-
 .PHONY: test_ingest_expression_width
-GRHSIM_CPU_ST_CPP_JOBS ?= 4
-GRHSIM_CPU_ST_CPP_CASES ?= run
-.PHONY: generate_grhsim_cpu_st_cpp test_grhsim_cpu_st_cpp test_grhsim_cpu_st_cpp_single_clock run_grhsim_cpu_st_cpp
-.PHONY: test_grhsim_readable_store
-test_grhsim_readable_store:
-	mkdir -p $(CURDIR)/ptmp/grhsim-readable/build-tmp $(CURDIR)/ptmp/grhsim-readable/ccache
-	TMPDIR=$(CURDIR)/ptmp/grhsim-readable/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/grhsim-readable/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/grhsim-readable/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/grhsim-readable/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-readable-store store-json store-load-origin-attrs load-json-file -j 4
-	TMPDIR=$(CURDIR)/ptmp/grhsim-readable/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/grhsim-readable/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(grhsim-readable-store|store-json|store-load-origin-attrs|load-json-file)$$' --output-on-failure
-
-.PHONY: test_grhsim_readable_python
-test_grhsim_readable_python:
-	mkdir -p $(CURDIR)/ptmp/grhsim-readable/build-tmp $(CURDIR)/ptmp/grhsim-readable/ccache $(CURDIR)/ptmp/grhsim-readable/pip-cache
-	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then \
-		TMPDIR=$(CURDIR)/ptmp/grhsim-readable/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/grhsim-readable/ccache PIP_CACHE_DIR=$(CURDIR)/ptmp/grhsim-readable/pip-cache $(MAKE) --no-print-directory py_install; \
-	fi
-	PYTHONDONTWRITEBYTECODE=1 GRHSIM_READABLE_TEST_WORK=$(CURDIR)/ptmp/grhsim-readable/python $(PYTHON) -m unittest discover -s scripts -p test_grhsim_readable.py
-	TMPDIR=$(CURDIR)/ptmp/grhsim-readable/build-tmp $(MAKE) -C $(CURDIR)/ptmp/grhsim-readable/python -j 4 run
-
-.PHONY: test_grhsim_readable_cpp
-test_grhsim_readable_cpp: generate_grhsim_cpu_st_cpp
-	mkdir -p $(CURDIR)/ptmp/grhsim-readable/build-tmp
-	TMPDIR=$(CURDIR)/ptmp/grhsim-readable/build-tmp $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/grhsim-cpu-st-cpp -j 4 \
-		readable-emission-b16 readable-emission-b16-repeat \
-		readable-emission-b1024 readable-emission-b1024-repeat \
-		phases-b16-tu4096 phases-b1024-tu1048576 chunk-control-b16 chunk-control-b1024 \
-		effects-b16 effects-b1024 init-b16 init-b1024 waveform-b16 waveform-b1024 \
-		snapshot-identity-b16 snapshot-identity-b1024 large-store-construction
-
-.PHONY: inspect_grhsim_readable_model
-GRHSIM_READABLE_MODEL ?= $(CURDIR)/ptmp/grhsim-readable/xiangshan/model
-inspect_grhsim_readable_model:
-	@test -s "$(GRHSIM_READABLE_MODEL)/grhsim.txt"
-	jq -e '{top, readable_names, source_comments, readable_frames, function_count: (.functions | length), source_count: (.sources | length), largest_function: ([.functions[].lines] | max)}' "$(GRHSIM_READABLE_MODEL)/manifest.json"
-	jq --stream empty "$(GRHSIM_READABLE_MODEL)/code-map.json"
-	@echo "Readable model JSON validated with bounded memory."
-
-generate_grhsim_cpu_st_cpp:
-	mkdir -p $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(CURDIR)/ptmp/remove-grhsim-ir/ccache
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target grhsim-cpu-st-cpp-tests -j 4
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp CCACHE_DIR=$(CURDIR)/ptmp/remove-grhsim-ir/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^grhsim-cpu-st-cpp-tests$$' --output-on-failure
-test_grhsim_cpu_st_cpp: generate_grhsim_cpu_st_cpp
-	$(MAKE) --no-print-directory run_grhsim_cpu_st_cpp
-test_grhsim_cpu_st_cpp_single_clock: generate_grhsim_cpu_st_cpp
-	$(MAKE) --no-print-directory run_grhsim_cpu_st_cpp GRHSIM_CPU_ST_CPP_CASES="single-clock-next single-clock-next-no-inline single-clock-next-grouped \
-		single-clock-grouped-next-fanout single-clock-change-driven-tasks single-clock-next-after-dpi-exception \
-		single-clock-compact-next-arrays single-clock-grouped-next-after-dpi-exception single-clock-bitmap-next-after-dpi-exception \
-		single-clock-array-group-after-dpi-exception single-clock-reset-divider single-clock-mixed-writer \
-		single-clock-compact-compute-dispatch single-clock-array-write-activation single-clock-small-array-commit"
-run_grhsim_cpu_st_cpp:
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/grhsim-cpu-st-cpp -j $(GRHSIM_CPU_ST_CPP_JOBS) $(GRHSIM_CPU_ST_CPP_CASES)
-
-.PHONY: test_grhsim_flow
-GRHSIM_FLOW_TEST_WORK ?= $(CURDIR)/ptmp/remove-grhsim-ir/r6-flow-tests
-GRHSIM_FLOW_TEST_TMP ?= $(CURDIR)/ptmp/remove-grhsim-ir/build-tmp
-test_grhsim_flow: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
-	@mkdir -p "$(GRHSIM_FLOW_TEST_TMP)"
-	PYTHONDONTWRITEBYTECODE=1 GRHSIM_FLOW_TEST_WORK="$(GRHSIM_FLOW_TEST_WORK)" $(PYTHON) -m unittest discover -s scripts -p test_grhsim_flow.py
-	TMPDIR="$(abspath $(GRHSIM_FLOW_TEST_TMP))" $(MAKE) -C "$(GRHSIM_FLOW_TEST_WORK)" -j 4 run
-
-.PHONY: check_remove_grhsim_ir test_remove_grhsim_ir_tooling
-REMOVE_GRHSIM_IR_AUDIT_REPORT ?= $(CURDIR)/ptmp/remove-grhsim-ir/production-audit.json
-check_remove_grhsim_ir:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/check_remove_grhsim_ir.py --build "$(WOLVRIX_BUILD_DIR)" \
-		--report "$(REMOVE_GRHSIM_IR_AUDIT_REPORT)" $(if $(strip $(REMOVE_GRHSIM_IR_AUDIT_MODEL)),--model-dir "$(REMOVE_GRHSIM_IR_AUDIT_MODEL)",)
-
-test_remove_grhsim_ir_tooling:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_remove_grhsim_ir_tooling.py
-
-.PHONY: test_grhsim_provenance
-test_grhsim_provenance:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_provenance.py
-
-.PHONY: test_grhsim_grh_reader
-test_grhsim_grh_reader:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_grh_reader.py
-
-.PHONY: test_grhsim_execution_counts inspect_remove_grhsim_ir_execution
-test_grhsim_execution_counts: generate_grhsim_cpu_st_cpp
-	TMPDIR=$(CURDIR)/ptmp/remove-grhsim-ir/build-tmp $(MAKE) -C $(WOLVRIX_BUILD_DIR)/artifacts/grhsim-cpu-st-cpp -j 2 execution-counts-b16 execution-counts-b1024
-	PYTHONDONTWRITEBYTECODE=1 WOLVRIX_TEST_BUILD_DIR="$(WOLVRIX_BUILD_DIR)" $(PYTHON) -m unittest discover -s scripts -p test_grhsim_execution_counts.py
-
-REMOVE_GRHSIM_IR_EXECUTION_REPORT ?= $(CURDIR)/ptmp/remove-grhsim-ir/native-execution.json
-inspect_remove_grhsim_ir_execution:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_execution_counts.py \
-		--model-dir "$(REMOVE_GRHSIM_IR_EXECUTION_MODEL)" --run1 "$(REMOVE_GRHSIM_IR_EXECUTION_RUN1)" \
-		--run2 "$(REMOVE_GRHSIM_IR_EXECUTION_RUN2)" --report "$(REMOVE_GRHSIM_IR_EXECUTION_REPORT)" \
-		$(if $(strip $(REMOVE_GRHSIM_IR_GRAPH)),--graph "$(REMOVE_GRHSIM_IR_GRAPH)",)
-
-.PHONY: inspect_remove_grhsim_ir_graph
-REMOVE_GRHSIM_IR_GRAPH_REPORT ?= $(CURDIR)/ptmp/remove-grhsim-ir/graph-census.json
-inspect_remove_grhsim_ir_graph:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_grh_reader.py --model "$(REMOVE_GRHSIM_IR_GRAPH)" \
-		--report "$(REMOVE_GRHSIM_IR_GRAPH_REPORT)" $(if $(strip $(REMOVE_GRHSIM_IR_GRAPH_TOP)),--top "$(REMOVE_GRHSIM_IR_GRAPH_TOP)",)
-
-.PHONY: inspect_remove_grhsim_ir_families
-REMOVE_GRHSIM_IR_FAMILY_REPORT ?= $(CURDIR)/ptmp/remove-grhsim-ir/native-families
-inspect_remove_grhsim_ir_families:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_declared_pack_census.py \
-		--post-conversion-json "$(REMOVE_GRHSIM_IR_GRAPH)" --out-dir "$(REMOVE_GRHSIM_IR_FAMILY_REPORT)" \
-		$(if $(strip $(REMOVE_GRHSIM_IR_FAMILY_FINAL)),--final-json "$(REMOVE_GRHSIM_IR_FAMILY_FINAL)",) \
-		$(if $(strip $(REMOVE_GRHSIM_IR_EXECUTION_MODEL)),--native-model-dir "$(REMOVE_GRHSIM_IR_EXECUTION_MODEL)" --run1 "$(REMOVE_GRHSIM_IR_EXECUTION_RUN1)" --run2 "$(REMOVE_GRHSIM_IR_EXECUTION_RUN2)",) \
-		$(if $(strip $(REMOVE_GRHSIM_IR_PACK_REPORT)),--pack-members "$(REMOVE_GRHSIM_IR_PACK_REPORT)",)
-
-.PHONY: inspect_remove_grhsim_ir_pairs
-REMOVE_GRHSIM_IR_PAIR_REPORT ?= $(CURDIR)/ptmp/remove-grhsim-ir/native-pairs
-inspect_remove_grhsim_ir_pairs:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_paired_cone_diff.py \
-		--grhsim-final "$(REMOVE_GRHSIM_IR_GRAPH)" --gsim-json "$(REMOVE_GRHSIM_IR_GSIM)" \
-		--gsim-sha256 "$(REMOVE_GRHSIM_IR_GSIM_SHA256)" --out-dir "$(REMOVE_GRHSIM_IR_PAIR_REPORT)" \
-		$(if $(strip $(REMOVE_GRHSIM_IR_EXECUTION_MODEL)),--model-dir "$(REMOVE_GRHSIM_IR_EXECUTION_MODEL)" --run1 "$(REMOVE_GRHSIM_IR_EXECUTION_RUN1)" --run2 "$(REMOVE_GRHSIM_IR_EXECUTION_RUN2)",)
-
 test_ingest_expression_width:
 	mkdir -p $(CURDIR)/ptmp/ingest_width_tmp $(CURDIR)/ptmp/ingest_width_ccache
 	TMPDIR=$(CURDIR)/ptmp/ingest_width_tmp CCACHE_DIR=$(CURDIR)/ptmp/ingest_width_ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
@@ -2742,15 +2362,6 @@ test_array_create:
 	TMPDIR=$(CURDIR)/ptmp/array-create-tests/tmp CCACHE_DIR=$(CURDIR)/ptmp/array-create-tests/ccache $(CMAKE) -S $(WOLVRIX_DIR) -B $(WOLVRIX_BUILD_DIR)
 	TMPDIR=$(CURDIR)/ptmp/array-create-tests/tmp CCACHE_DIR=$(CURDIR)/ptmp/array-create-tests/ccache $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target array-create-tests transform-verify -j 2
 	TMPDIR=$(CURDIR)/ptmp/array-create-tests/tmp CCACHE_DIR=$(CURDIR)/ptmp/array-create-tests/ccache ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^(array-create-tests|transform-verify)$$' --output-on-failure
-
-.PHONY: test_grhsim_whole_opt
-test_grhsim_whole_opt: test_grhsim_transforms
-
-.PHONY: test_grhsim_select_state_stores
-test_grhsim_select_state_stores: test_grhsim_nba_schedule
-
-.PHONY: test_grhsim_split_phases
-test_grhsim_split_phases: test_grhsim_virtual_partitions
 
 .PHONY: test_transform_simplify
 test_transform_simplify:
@@ -2796,15 +2407,9 @@ test_transform_memory_read_retime:
 	TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) $(CMAKE) --build $(WOLVRIX_BUILD_DIR) --target transform-memory-read-retime -j 2
 	TMPDIR=$(WOLVRIX_TEST_TMP) CCACHE_DIR=$(WOLVRIX_TEST_CCACHE) ctest --test-dir $(WOLVRIX_BUILD_DIR) -R '^transform-memory-read-retime$$' --output-on-failure
 
-.PHONY: test_grhsim_event_lowering
-test_grhsim_event_lowering: test_grh_to_grhsim test_grhsim_virtual_partitions
-
-.PHONY: test_grhsim_cpu_phases
-test_grhsim_cpu_phases: test_grhsim_nba_schedule test_grhsim_cpu_st_cpp
-
 F42_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F42
-F42_TEST_TARGETS := grh-to-grhsim-tests grhsim-virtual-partition-tests grhsim-cpu-st-cpp-tests firrtl-state firrtl-memory
-F42_TEST_REGEX := ^(grh-to-grhsim-tests|grhsim-virtual-partition-tests|grhsim-cpu-st-cpp-tests|firrtl-state|firrtl-memory)$$
+F42_TEST_TARGETS := firrtl-state firrtl-memory
+F42_TEST_REGEX := ^(firrtl-state|firrtl-memory)$$
 .PHONY: test_f42_native
 test_f42_native:
 	@mkdir -p "$(F42_WORK)/tmp" "$(F42_WORK)/ccache"
@@ -2812,194 +2417,54 @@ test_f42_native:
 	@set -o pipefail; ulimit -v 12582912; TMPDIR="$(F42_WORK)/tmp" CCACHE_DIR="$(F42_WORK)/ccache" $(CMAKE) --build "$(WOLVRIX_BUILD_DIR)" --target $(F42_TEST_TARGETS) -j 2 2>&1 | tee "$(F42_WORK)/native-build.log"
 	@set -o pipefail; TMPDIR="$(F42_WORK)/tmp" ctest --test-dir "$(WOLVRIX_BUILD_DIR)" -R '$(F42_TEST_REGEX)' --output-on-failure 2>&1 | tee "$(F42_WORK)/native-test.log"
 
-.PHONY: test_grhsim_cpu_stores
-test_grhsim_cpu_stores: test_grhsim_nba_schedule test_grhsim_cpu_st_cpp
-
-.PHONY: test_grhsim_cpu_phase_emit
-.PHONY: test_array_create_cpu
-test_array_create_cpu: test_grhsim_cpu_st_cpp
-
-test_grhsim_cpu_phase_emit: test_grhsim_cpu_st_cpp
-
-.PHONY: analyze_grhsim_cpu_profile
-analyze_grhsim_cpu_profile:
-	$(PYTHON) $(CURDIR)/scripts/grhsim_cpu_profile.py --profile "$(GRHSIM_CPU_PROFILE)" --binary "$(GRHSIM_CPU_PROFILE_BINARY)" --model "$(GRHSIM_CPU_PROFILE_MODEL)" --expected-samples "$(GRHSIM_CPU_PROFILE_SAMPLES)" $(if $(GRHSIM_CPU_PROFILE_TOP),--top "$(GRHSIM_CPU_PROFILE_TOP)",) $(if $(GRHSIM_CPU_PROFILE_JSON),--output-json "$(GRHSIM_CPU_PROFILE_JSON)",)
-
-.PHONY: test_grhsim_cpu_profile
-test_grhsim_cpu_profile:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_cpu_profile.py
-
-.PHONY: analyze_grhsim_pc_costs
-analyze_grhsim_pc_costs:
-	@test -n "$(GRHSIM_PC_SUMMARY)" -a -n "$(GRHSIM_PC_BINARY)" -a -n "$(GRHSIM_PC_OUTPUT)" || { echo "Set GRHSIM_PC_SUMMARY, GRHSIM_PC_BINARY and GRHSIM_PC_OUTPUT"; exit 1; }
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_pc_costs.py \
-		--summary "$(GRHSIM_PC_SUMMARY)" --binary "$(GRHSIM_PC_BINARY)" \
-		--output "$(GRHSIM_PC_OUTPUT)" $(if $(GRHSIM_PC_PROFILE),--profile "$(GRHSIM_PC_PROFILE)",) \
-		$(if $(GRHSIM_PC_TOP),--top "$(GRHSIM_PC_TOP)",) \
-		$(if $(GRHSIM_PC_FOCUS_SYMBOL),--focus-symbol '$(GRHSIM_PC_FOCUS_SYMBOL)',) \
-		$(if $(GRHSIM_PC_CONSTANT_REPORT),--constant-report "$(GRHSIM_PC_CONSTANT_REPORT)",) \
-		$(if $(filter 1,$(GRHSIM_PC_SKIP_DISASSEMBLY)),--skip-disassembly,) \
-		$(if $(filter 1,$(GRHSIM_PC_CONSTANT_CONTROL_SCAN)),--constant-control-scan,)
-
-.PHONY: test_grhsim_module_attribution
-test_grhsim_module_attribution:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_module_attribution.py
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_module_attribution.py --selftest
-
-.PHONY: profile_grhsim_ir
-profile_grhsim_ir:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/profile_grhsim_ir.py --flow "$(GRHSIM_IR_PROFILE_FLOW)" --output "$(GRHSIM_IR_PROFILE_OUTPUT)" --baseline-seconds "$(GRHSIM_IR_PROFILE_BASELINE_SECONDS)" --expected-endpoint "$(GRHSIM_BENCH_EXPECTED_ENDPOINT)"
-
-.PHONY: reemit_grhsim
-GRHSIM_REEMIT_MAX_FUNCTION_LINES ?=
-GRHSIM_REEMIT_MAX_TU_BYTES ?= 1048576
-GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES ?= 4294967296
-GRHSIM_REEMIT_INSPECTION_ARTIFACTS ?= 1
-reemit_grhsim: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/reemit_grhsim.py \
-		--model "$(GRHSIM_REEMIT_MODEL)" --flow "$(GRHSIM_REEMIT_FLOW)" \
-		$(if $(strip $(GRHSIM_REEMIT_MAX_FUNCTION_LINES)),--max-function-lines "$(GRHSIM_REEMIT_MAX_FUNCTION_LINES)",) \
-		--max-tu-bytes "$(GRHSIM_REEMIT_MAX_TU_BYTES)" \
-		--max-output-file-bytes "$(GRHSIM_REEMIT_MAX_OUTPUT_FILE_BYTES)" \
-		$(grhsim_cpp_switches) \
-		$(if $(filter 0,$(GRHSIM_REEMIT_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
-		$(if $(filter 1,$(GRHSIM_REEMIT_EXECUTION_COUNTERS)),--execution-counters,) \
-		$(if $(filter 1,$(GRHSIM_REEMIT_OVERWRITE)),--overwrite,) \
-		$(if $(filter 1,$(GRHSIM_REEMIT_CHECKPOINT_ONLY)),--checkpoint-only,) \
-		$(if $(strip $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES)),--max-supernode-nodes $(GRHSIM_REEMIT_MAX_SUPERNODE_NODES),) \
-		$(if $(filter 1,$(GRHSIM_REEMIT_ISOLATE_RISING_CALLS)),--isolate-rising-calls,) \
-		$(if $(filter 1,$(GRHSIM_REEMIT_GROUP_NEXT_STATE)),--group-next-state,$(if $(filter 0,$(GRHSIM_REEMIT_GROUP_NEXT_STATE)),--no-group-next-state,)) \
-		$(if $(filter 1,$(GRHSIM_REEMIT_CHANGE_DRIVEN_SYSTEM_TASKS)),--change-driven-system-tasks,$(if $(filter 0,$(GRHSIM_REEMIT_CHANGE_DRIVEN_SYSTEM_TASKS)),--no-change-driven-system-tasks,)) \
-		$(if $(strip $(GRHSIM_REEMIT_MERGE_WHEN_SIZE)),--merge-when-size $(GRHSIM_REEMIT_MERGE_WHEN_SIZE),) \
-		$(if $(strip $(GRHSIM_REEMIT_MERGE_TRACE)),--merge-trace "$(abspath $(GRHSIM_REEMIT_MERGE_TRACE))",)
-
-.PHONY: grhsim_tu_trace
-# Diagnostic: compile ONE generated model TU with -ftime-trace to locate the
-# -O3 hot pass. GRHSIM_TRACE_TU = path to grhsim_SimTop_tuN.cpp; artifacts
-# (object + trace json) land in ptmp/grhsim-tu-trace/.
-grhsim_tu_trace:
-	@test -n "$(GRHSIM_TRACE_TU)" && test -f "$(GRHSIM_TRACE_TU)" || { echo "[FAIL] set GRHSIM_TRACE_TU=<model dir>/grhsim_SimTop_tuN.cpp"; exit 1; }
-	@mkdir -p ptmp/grhsim-tu-trace
-	cd "$(dir $(GRHSIM_TRACE_TU))" && $${CXX:-clang++} -std=c++20 -O3 $(GRHSIM_TRACE_FLAGS) -ftime-trace -c "$(notdir $(GRHSIM_TRACE_TU))" -o "$(CURDIR)/ptmp/grhsim-tu-trace/$(notdir $(GRHSIM_TRACE_TU)).o"
-	@mv "$(CURDIR)/ptmp/grhsim-tu-trace/$(notdir $(GRHSIM_TRACE_TU)).json" "$(CURDIR)/ptmp/grhsim-tu-trace/$(notdir $(GRHSIM_TRACE_TU) .cpp).json" 2>/dev/null || true
-	@ls -la ptmp/grhsim-tu-trace/
-
-GRHSIM_BENCH_CPU ?= 2
-GRHSIM_BENCH_PAIRS ?= 3
-GRHSIM_BENCH_MAKE_TARGET ?= run_xs_grhsim_emu
-GRHSIM_BENCH_BUILD_VAR ?= XS_GRHSIM_BUILD
-GRHSIM_BENCH_EMU_RELPATH ?= emu/emu
-GRHSIM_BENCH_EXPECTED_ENDPOINT ?= 238535,99996,100001,0x80000cde
-GRHSIM_BENCH_PERF_STAT ?= 0
-.PHONY: benchmark_grhsim_ir
-benchmark_grhsim_ir:
-	$(PYTHON) scripts/benchmark_grhsim_ir.py --old "$(GRHSIM_BENCH_OLD)" --new "$(GRHSIM_BENCH_NEW)" \
-		--output "$(GRHSIM_BENCH_OUTPUT)" --cpu "$(GRHSIM_BENCH_CPU)" \
-		--pairs "$(GRHSIM_BENCH_PAIRS)" --baseline-seconds "$(GRHSIM_BENCH_BASELINE_SECONDS)" \
-		--make-target "$(GRHSIM_BENCH_MAKE_TARGET)" --build-var "$(GRHSIM_BENCH_BUILD_VAR)" \
-		--emu-relpath "$(GRHSIM_BENCH_EMU_RELPATH)" --expected-endpoint "$(GRHSIM_BENCH_EXPECTED_ENDPOINT)" \
-		$(if $(filter 1,$(GRHSIM_BENCH_PERF_STAT)),--perf-stat,)
-
-.PHONY: test_benchmark_grhsim_ir
-test_benchmark_grhsim_ir:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_benchmark_grhsim_ir.py
-
 .PHONY: test_xs_workflow
 test_xs_workflow:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_xs_workflow.py
 
-.PHONY: test_xs_firrtl_workflow test_xs_grhsim_reset
-test_xs_grhsim_reset:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p 'test_xs_grhsim_reset.py'
+.PHONY: test_xs_firrtl_workflow test_grh_snapshot
+test_grh_snapshot:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grh_snapshot.py
 
 test_xs_firrtl_workflow: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p 'test_xs_firrtl*.py'
-
-F24_ACTIVATION_GSIM_MODEL ?= $(CURDIR)/ptmp/firrtl-ingest/F24/gsim-current-full/build/default-xiangshan/model
-F24_ACTIVATION_NATIVE_STATS ?=
-F24_ACTIVATION_EVIDENCE ?=
-F24_ACTIVATION_OUTPUT ?= $(CURDIR)/ptmp/firrtl-ingest/F24/activation-audit/gsim-scalar-edges.json
-.PHONY: analyze_f24_activation_edges test_f24_activation_edges
-analyze_f24_activation_edges:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/analyze_f24_activation_edges.py \
-		--gsim-model "$(abspath $(F24_ACTIVATION_GSIM_MODEL))" --graph "$(XS_SIM_TOP)" \
-		$(if $(strip $(F24_ACTIVATION_NATIVE_STATS)),--native-activation-stats "$(abspath $(F24_ACTIVATION_NATIVE_STATS))",) \
-		$(if $(strip $(F24_ACTIVATION_EVIDENCE)),--same-input-evidence "$(abspath $(F24_ACTIVATION_EVIDENCE))",) \
-		--output "$(abspath $(F24_ACTIVATION_OUTPUT))"
-
-test_f24_activation_edges:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p 'test_analyze_f24_activation_edges.py'
 
 XS_FIRRTL_COMPARE_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F10/components
 XS_FIRRTL_COMPARE_SV_DIR ?= $(abspath $(XS_RTL_BUILD))/rtl
 XS_FIRRTL_COMPARE_TOPS ?= RenameTable sram_array_1p128x138m69s1h0l1b_icache_meta Rob
 XS_FIRRTL_COMPARE_CYCLES ?= 10000
 XS_FIRRTL_COMPARE_EXTRA_ARGS ?=
+XS_FIRRTL_COMPONENT_MANIFEST_ARG = $(if $(strip $(XS_FIRRTL_SOURCES_MANIFEST)),--sources-manifest "$(abspath $(XS_FIRRTL_SOURCES_MANIFEST))",)
 XS_FIRRTL_COMPARE_ARGS = --firrtl "$(abspath $(XS_FIRRTL_INPUT))" \
 	--sv-dir "$(XS_FIRRTL_COMPARE_SV_DIR)" --output "$(XS_FIRRTL_COMPARE_WORK)" \
 	--cycles "$(XS_FIRRTL_COMPARE_CYCLES)" \
 	$(foreach top,$(XS_FIRRTL_COMPARE_TOPS),--top "$(top)") \
 	$(foreach dir,$(XS_FIRRTL_INCLUDE_DIRS),--include-dir "$(dir)") \
-	$(XS_FIRRTL_COMPARE_EXTRA_ARGS)
-.PHONY: generate_xs_firrtl_compare xs_firrtl_compare_drivers xs_firrtl_compare_trace test_xs_firrtl_components run_xs_firrtl_components
+	$(XS_FIRRTL_COMPONENT_MANIFEST_ARG) $(XS_FIRRTL_COMPARE_EXTRA_ARGS)
+.PHONY: generate_xs_firrtl_compare xs_firrtl_compare_trace xs_firrtl_compare_observe
 generate_xs_firrtl_compare: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py generate $(XS_FIRRTL_COMPARE_ARGS)
-xs_firrtl_compare_drivers:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py drivers $(XS_FIRRTL_COMPARE_ARGS)
 xs_firrtl_compare_trace:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py trace-activity $(XS_FIRRTL_COMPARE_ARGS)
-.PHONY: xs_firrtl_compare_observe
 xs_firrtl_compare_observe:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py observe-sv $(XS_FIRRTL_COMPARE_ARGS)
-.PHONY: xs_firrtl_compare_observe_audit
-xs_firrtl_compare_observe_audit:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py audit-sv-observation $(XS_FIRRTL_COMPARE_ARGS)
-.PHONY: xs_firrtl_compare_prefix
-xs_firrtl_compare_prefix:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py compare-prefix $(XS_FIRRTL_COMPARE_ARGS)
 .PHONY: xs_firrtl_compare_inputs_audit
 xs_firrtl_compare_inputs_audit:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_compare.py audit-inputs $(XS_FIRRTL_COMPARE_ARGS)
 .PHONY: xs_firrtl_compare_rob_oob_audit
 xs_firrtl_compare_rob_oob_audit:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_rob_oob_audit.py --work "$(XS_FIRRTL_COMPARE_WORK)/Rob" --firrtl "$(XS_FIRRTL_INPUT)" --sv-dir "$(XS_FIRRTL_COMPARE_SV_DIR)"
-.PHONY: xs_firrtl_compare_defined
-xs_firrtl_compare_defined:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_rob_oob_audit.py --defined-comparison --work "$(XS_FIRRTL_COMPARE_WORK)/Rob" --firrtl "$(XS_FIRRTL_INPUT)" --sv-dir "$(XS_FIRRTL_COMPARE_SV_DIR)"
-test_xs_firrtl_components: generate_xs_firrtl_compare
-	$(MAKE) --no-print-directory run_xs_firrtl_components
-run_xs_firrtl_components:
-	$(MAKE) --no-print-directory -C "$(XS_FIRRTL_COMPARE_WORK)" -f run.mk run
-
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_rob_source.py --firrtl "$(XS_FIRRTL_INPUT)" --sv-dir "$(XS_FIRRTL_COMPARE_SV_DIR)" \
+		--output "$(XS_FIRRTL_COMPARE_WORK)/Rob/source-audit.json"
 XS_FIRRTL_REPLACER_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F10/replacer
 XS_FIRRTL_REPLACER_ARGS = --firrtl "$(abspath $(XS_FIRRTL_INPUT))" \
 	--sv-dir "$(XS_FIRRTL_COMPARE_SV_DIR)" --output "$(XS_FIRRTL_REPLACER_WORK)" \
-	$(foreach dir,$(XS_FIRRTL_INCLUDE_DIRS),--include-dir "$(dir)")
-.PHONY: test_xs_firrtl_replacer_oracle generate_xs_firrtl_replacer xs_firrtl_replacer_drivers test_xs_firrtl_replacer run_xs_firrtl_replacer analyze_xs_firrtl_replacer monitor_xs_firrtl_replacer
+	$(foreach dir,$(XS_FIRRTL_INCLUDE_DIRS),--include-dir "$(dir)") $(XS_FIRRTL_COMPONENT_MANIFEST_ARG)
+.PHONY: test_xs_firrtl_replacer_oracle generate_xs_firrtl_replacer xs_firrtl_replacer_minimal_inputs
 test_xs_firrtl_replacer_oracle:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_xs_firrtl_replacer.py
-generate_xs_firrtl_replacer:
+generate_xs_firrtl_replacer: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_replacer.py generate $(XS_FIRRTL_REPLACER_ARGS)
-xs_firrtl_replacer_drivers:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_replacer.py drivers $(XS_FIRRTL_REPLACER_ARGS)
-test_xs_firrtl_replacer: generate_xs_firrtl_replacer
-	$(MAKE) --no-print-directory run_xs_firrtl_replacer
-run_xs_firrtl_replacer:
-	$(MAKE) --no-print-directory -C "$(XS_FIRRTL_REPLACER_WORK)" -f run.mk run
-analyze_xs_firrtl_replacer:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_replacer.py diagnose --output "$(XS_FIRRTL_REPLACER_WORK)"
-monitor_xs_firrtl_replacer:
-	$(MAKE) --no-print-directory -C "$(XS_FIRRTL_REPLACER_WORK)/verilator" -f run.mk monitor
-.PHONY: test_xs_firrtl_replacer_noopt
-test_xs_firrtl_replacer_noopt:
-	$(MAKE) --no-print-directory -C "$(XS_FIRRTL_REPLACER_WORK)/verilator" -f run.mk run-noopt
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_replacer.py compare-noopt --output "$(XS_FIRRTL_REPLACER_WORK)"
-	$(MAKE) --no-print-directory analyze_xs_firrtl_replacer
-.PHONY: xs_firrtl_replacer_minimal_inputs test_xs_firrtl_replacer_minimal
 xs_firrtl_replacer_minimal_inputs:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_replacer.py minimal --output "$(XS_FIRRTL_REPLACER_WORK)"
-test_xs_firrtl_replacer_minimal: xs_firrtl_replacer_minimal_inputs
-	$(MAKE) --no-print-directory -C "$(XS_FIRRTL_REPLACER_WORK)/minimal" -f run.mk run
 XS_FIRRTL_REFERENCE_WORK ?= $(CURDIR)/ptmp/firrtl-ingest/F10/reference-noopt
 XS_FIRRTL_REFERENCE_LANGUAGE ?=
 .PHONY: capture_xs_firrtl_reference_identity capture_xs_firrtl_reference_result
@@ -3012,506 +2477,6 @@ capture_xs_firrtl_reference_identity:
 capture_xs_firrtl_reference_result:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_replacer.py reference-result --output "$(XS_FIRRTL_REFERENCE_WORK)"
 
-# ---------------------------------------------------------------------------
-# Native work/cost comparison between the GrhSIM-IR emu and the gsim emu on the
-# 100k CoreMark caliber (perf stat 3+3, icache/TLB group, no-difftest net work,
-# perf record symbol attribution). All runs are perf-instrumented diagnostics;
-# their Host times are recorded but never mixed into performance baselines.
-GRHSIM_NATIVE_IR_FLOW ?=
-GRHSIM_NATIVE_GSIM_BUILD ?= $(XS_GSIM_PGO_BUILD)
-GRHSIM_NATIVE_OUTPUT ?=
-GRHSIM_NATIVE_PAIRS ?= 3
-GRHSIM_NATIVE_IR_BASELINE_SECONDS ?= 55.864333
-GRHSIM_NATIVE_GSIM_BASELINE_SECONDS ?= 27.376
-.PHONY: analyze_grhsim_native_work
-analyze_grhsim_native_work:
-	@test -n "$(GRHSIM_NATIVE_IR_FLOW)" || { echo "[FAIL] set GRHSIM_NATIVE_IR_FLOW=<grhsim-ir flow dir>"; exit 1; }
-	@test -n "$(GRHSIM_NATIVE_OUTPUT)" || { echo "[FAIL] set GRHSIM_NATIVE_OUTPUT=<new dir under ptmp>"; exit 1; }
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_native_work_compare.py \
-		--ir-flow "$(GRHSIM_NATIVE_IR_FLOW)" --gsim-build "$(GRHSIM_NATIVE_GSIM_BUILD)" \
-		--output "$(GRHSIM_NATIVE_OUTPUT)" --pairs "$(GRHSIM_NATIVE_PAIRS)" \
-		--ir-baseline-seconds "$(GRHSIM_NATIVE_IR_BASELINE_SECONDS)" \
-		--gsim-baseline-seconds "$(GRHSIM_NATIVE_GSIM_BASELINE_SECONDS)" \
-		$(if $(GRHSIM_NATIVE_PASSES),--passes "$(GRHSIM_NATIVE_PASSES)",)
-
-.PHONY: test_grhsim_native_work_compare
-test_grhsim_native_work_compare:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_native_work_compare.py
-
-# gsim native runtime-profile calibers + two-sided dynOps factor decomposition
-# (NO00008). Requires a gsim-rtprof build (make xs_gsim_emu_rtprof). Runs the
-# diagnostic emu twice through run_xs_gsim_emu with EMU_RUNTIME_PROFILE injected
-# via XS_EMU_PREFIX; counts are deterministic and must be bit-identical.
-GSIM_RTPROF_IR_DYN_LOG ?=
-GSIM_RTPROF_OUTPUT ?=
-GSIM_RTPROF_RUNS ?= 2
-GSIM_RTPROF_CUTOFF ?= 300
-.PHONY: analyze_gsim_runtime_profile
-analyze_gsim_runtime_profile:
-	@test -n "$(GSIM_RTPROF_IR_DYN_LOG)" || { echo "[FAIL] set GSIM_RTPROF_IR_DYN_LOG=<archived grhsim-dyn emu log>"; exit 1; }
-	@test -n "$(GSIM_RTPROF_OUTPUT)" || { echo "[FAIL] set GSIM_RTPROF_OUTPUT=<new dir under ptmp>"; exit 1; }
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/gsim_runtime_profile_compare.py \
-		--gsim-build "$(XS_GSIM_RTPROF_BUILD)" \
-		--anchor-model "$(XS_GSIM_PGO_BUILD)/gsim-compile/model" \
-		--ir-dyn-log "$(GSIM_RTPROF_IR_DYN_LOG)" \
-		--output "$(GSIM_RTPROF_OUTPUT)" \
-		--runs "$(GSIM_RTPROF_RUNS)" --cutoff "$(GSIM_RTPROF_CUTOFF)"
-
-.PHONY: test_gsim_runtime_profile_compare
-test_gsim_runtime_profile_compare:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_gsim_runtime_profile_compare.py
-
-# NO00012 per-value change-rate profile + monitored-set activation economics +
-# wide-value cost baseline (diagnostic). Consumes the two diagnostic run logs
-# from the dyn+vchg build (ptmp/no00012_vchg_profile_20260925/dyn_flow.sh),
-# the mapped checkpoint, and the generated model dir of the diagnostic build.
-GRHSIM_VCHG_MODEL ?=
-GRHSIM_VCHG_RUN1 ?=
-GRHSIM_VCHG_RUN2 ?=
-GRHSIM_VCHG_GEN_MODEL ?=
-GRHSIM_VCHG_OUTPUT ?=
-.PHONY: analyze_grhsim_vchg_profile
-analyze_grhsim_vchg_profile:
-	@test -n "$(GRHSIM_VCHG_MODEL)" || { echo "[FAIL] set GRHSIM_VCHG_MODEL=<mapped checkpoint json>"; exit 1; }
-	@test -n "$(GRHSIM_VCHG_RUN1)" || { echo "[FAIL] set GRHSIM_VCHG_RUN1=<run1 emu log>"; exit 1; }
-	@test -n "$(GRHSIM_VCHG_RUN2)" || { echo "[FAIL] set GRHSIM_VCHG_RUN2=<run2 emu log>"; exit 1; }
-	@test -n "$(GRHSIM_VCHG_GEN_MODEL)" || { echo "[FAIL] set GRHSIM_VCHG_GEN_MODEL=<generated model dir>"; exit 1; }
-	@test -n "$(GRHSIM_VCHG_OUTPUT)" || { echo "[FAIL] set GRHSIM_VCHG_OUTPUT=<new dir under ptmp>"; exit 1; }
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_vchg_profile.py \
-		--model "$(GRHSIM_VCHG_MODEL)" \
-		--run1 "$(GRHSIM_VCHG_RUN1)" --run2 "$(GRHSIM_VCHG_RUN2)" \
-		--gen-model "$(GRHSIM_VCHG_GEN_MODEL)" \
-		--output "$(GRHSIM_VCHG_OUTPUT)"
-
-.PHONY: test_grhsim_vchg_profile
-test_grhsim_vchg_profile:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_vchg_profile.py
-
-.PHONY: analyze_grhsim_localization
-analyze_grhsim_localization:
-	@$(PYTHON) scripts/grhsim_localization_stats.py --flow "$(GRHSIM_LOCALIZATION_FLOW)" \
-		--state-suffix '$(GRHSIM_LOCALIZATION_STATE_SUFFIX)' $(if $(filter 1,$(GRHSIM_LOCALIZATION_DEAD_CONES)),--dead-cones-only,)
-
-# Codegen probe: compile one emitted model translation unit into an analysis
-# directory. Pass the retained model PCH to match its production header setup.
-GRHSIM_PROBE_MODEL ?= $(XS_GRHSIM_BUILD_ABS)/model
-GRHSIM_PROBE_MODE ?= asm
-GRHSIM_PROBE_CXXFLAGS ?= -std=c++20 -O3 -march=native -fno-strict-aliasing -DWOLVRIX_GRHSIM_PERF=0 -DWOLVRIX_GRHSIM_SN_TIMING=0
-GRHSIM_PROBE_PCH ?=
-.PHONY: probe_grhsim_ir_codegen
-probe_grhsim_ir_codegen:
-	@test -n "$(GRHSIM_PROBE_SRC)" || { echo "[FAIL] set GRHSIM_PROBE_SRC=<model cpp>"; exit 1; }
-	@test -n "$(GRHSIM_PROBE_OUT)" || { echo "[FAIL] set GRHSIM_PROBE_OUT=<output dir>"; exit 1; }
-	@mkdir -p "$(GRHSIM_PROBE_OUT)"
-	@out="$(GRHSIM_PROBE_OUT)/$$(basename "$(GRHSIM_PROBE_SRC)" .cpp).$(if $(filter asm,$(GRHSIM_PROBE_MODE)),s,o)"; \
-	echo "[PROBE] $(CXX) $(GRHSIM_PROBE_CXXFLAGS) $(if $(GRHSIM_PROBE_PCH),-include-pch $(GRHSIM_PROBE_PCH),) -I$(GRHSIM_PROBE_MODEL) $(GRHSIM_PROBE_SRC) -> $$out"; \
-	if [ "$(GRHSIM_PROBE_MODE)" = "asm" ]; then \
-		$(CXX) $(GRHSIM_PROBE_CXXFLAGS) $(if $(GRHSIM_PROBE_PCH),-include-pch "$(GRHSIM_PROBE_PCH)",) -I"$(GRHSIM_PROBE_MODEL)" -S "$(GRHSIM_PROBE_SRC)" -o "$$out"; \
-	else \
-		$(CXX) $(GRHSIM_PROBE_CXXFLAGS) $(if $(GRHSIM_PROBE_PCH),-include-pch "$(GRHSIM_PROBE_PCH)",) -I"$(GRHSIM_PROBE_MODEL)" -c "$(GRHSIM_PROBE_SRC)" -o "$$out"; \
-	fi
-
-.PHONY: analyze_grhsim_predicates
-analyze_grhsim_predicates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_predicate_stats.py --model "$(GRHSIM_PREDICATE_MODEL)" $(if $(GRHSIM_PREDICATE_REFERENCE),--reference "$(GRHSIM_PREDICATE_REFERENCE)",)
-
-.PHONY: analyze_grhsim_state_reads
-analyze_grhsim_state_reads:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_state_read_stats.py --model "$(GRHSIM_STATE_READ_MODEL)" $(if $(GRHSIM_STATE_READ_REFERENCE),--reference "$(GRHSIM_STATE_READ_REFERENCE)",) $(if $(filter 1,$(GRHSIM_STATE_READ_NOTIFY)),--notify,) $(if $(filter 1,$(GRHSIM_STATE_READ_PROJECTED_ONLY)),--projected-only,) $(if $(filter 1,$(GRHSIM_STATE_READ_FEEDBACK)),--feedback,) $(if $(filter 1,$(GRHSIM_STATE_READ_PACK)),--pack-states,) $(if $(filter 1,$(GRHSIM_STATE_READ_SUMMARY)),--summary-only,)
-
-.PHONY: analyze_grhsim_compute_storage
-analyze_grhsim_compute_storage:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_compute_storage_stats.py --model "$(GRHSIM_COMPUTE_STORAGE_MODEL)" $(if $(GRHSIM_COMPUTE_STORAGE_REFERENCE),--reference "$(GRHSIM_COMPUTE_STORAGE_REFERENCE)",)
-
-.PHONY: analyze_grhsim_mux_fusion
-analyze_grhsim_mux_fusion:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_mux_fusion_stats.py --model "$(GRHSIM_MUX_FUSION_MODEL)" $(if $(GRHSIM_MUX_FUSION_REFERENCE),--reference "$(GRHSIM_MUX_FUSION_REFERENCE)",)
-
-.PHONY: analyze_grhsim_op_mix
-analyze_grhsim_op_mix:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_op_mix_stats.py --model "$(GRHSIM_OP_MIX_MODEL)" $(if $(GRHSIM_OP_MIX_TOP),--top "$(GRHSIM_OP_MIX_TOP)",)
-
-.PHONY: analyze_grhsim_dynamic
-analyze_grhsim_dynamic:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_dynamic_stats.py --log "$(GRHSIM_DYNAMIC_LOG)" --model "$(GRHSIM_DYNAMIC_MODEL)"
-
-.PHONY: analyze_grhsim_cone_guard
-analyze_grhsim_cone_guard:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_cone_guard_census.py --model "$(GRHSIM_CONE_MODEL)" $(if $(GRHSIM_CONE_DYNLOG),--dynlog "$(GRHSIM_CONE_DYNLOG)",) $(if $(GRHSIM_CONE_SAMPLES),--samples "$(GRHSIM_CONE_SAMPLES)",) $(if $(GRHSIM_CONE_OUT),--out "$(GRHSIM_CONE_OUT)",)
-
-.PHONY: analyze_grhsim_migration_census
-analyze_grhsim_migration_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_migration_census.py --model "$(GRHSIM_MIGRATION_MODEL)" $(if $(GRHSIM_MIGRATION_RUN),--run "$(GRHSIM_MIGRATION_RUN)",) --output "$(GRHSIM_MIGRATION_OUTPUT)" $(if $(GRHSIM_MIGRATION_CYCLES),--cycles "$(GRHSIM_MIGRATION_CYCLES)",)
-
-.PHONY: test_grhsim_migration_census
-test_grhsim_migration_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_migration_census.py
-
-.PHONY: analyze_grhsim_migration
-analyze_grhsim_migration:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_migration_gates.py \
-		--old-model "$(GRHSIM_MIGRATION_OLD_MODEL)" --new-model "$(GRHSIM_MIGRATION_NEW_MODEL)" \
-		$(if $(GRHSIM_MIGRATION_BASELINE_RUN),--baseline-run "$(GRHSIM_MIGRATION_BASELINE_RUN)",) \
-		$(if $(GRHSIM_MIGRATION_RUN1),--run1 "$(GRHSIM_MIGRATION_RUN1)",) \
-		$(if $(GRHSIM_MIGRATION_RUN2),--run2 "$(GRHSIM_MIGRATION_RUN2)",) \
-		$(if $(GRHSIM_MIGRATION_SHRINK_MIN),--shrink-min "$(GRHSIM_MIGRATION_SHRINK_MIN)",) \
-		--output "$(GRHSIM_MIGRATION_OUTPUT)"
-
-.PHONY: test_grhsim_migration_gates
-test_grhsim_migration_gates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_migration_gates.py
-
-.PHONY: analyze_grhsim_demonitor_census
-analyze_grhsim_demonitor_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_demonitor_census.py --model "$(GRHSIM_DEMONITOR_MODEL)" $(if $(GRHSIM_DEMONITOR_RUN),--run "$(GRHSIM_DEMONITOR_RUN)",) --output "$(GRHSIM_DEMONITOR_OUTPUT)" $(if $(GRHSIM_DEMONITOR_CYCLES),--cycles "$(GRHSIM_DEMONITOR_CYCLES)",)
-
-.PHONY: test_grhsim_demonitor_census
-test_grhsim_demonitor_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_demonitor_census.py
-
-.PHONY: analyze_grhsim_demonitor
-analyze_grhsim_demonitor:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_demonitor_gates.py \
-		--old-model "$(GRHSIM_DEMONITOR_OLD_MODEL)" --new-model "$(GRHSIM_DEMONITOR_NEW_MODEL)" \
-		$(if $(GRHSIM_DEMONITOR_BASELINE_RUN),--baseline-run "$(GRHSIM_DEMONITOR_BASELINE_RUN)",) \
-		$(if $(GRHSIM_DEMONITOR_RUN1),--run1 "$(GRHSIM_DEMONITOR_RUN1)",) \
-		$(if $(GRHSIM_DEMONITOR_RUN2),--run2 "$(GRHSIM_DEMONITOR_RUN2)",) \
-		$(if $(GRHSIM_DEMONITOR_SHRINK_FRAC),--shrink-frac "$(GRHSIM_DEMONITOR_SHRINK_FRAC)",) \
-		--output "$(GRHSIM_DEMONITOR_OUTPUT)"
-
-.PHONY: test_grhsim_demonitor_gates
-test_grhsim_demonitor_gates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_demonitor_gates.py
-
-.PHONY: analyze_grhsim_edgecomplete_census
-analyze_grhsim_edgecomplete_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_edgecomplete_census.py --model "$(GRHSIM_EDGECOMPLETE_MODEL)" $(if $(GRHSIM_EDGECOMPLETE_RUN),--run "$(GRHSIM_EDGECOMPLETE_RUN)",) --output "$(GRHSIM_EDGECOMPLETE_OUTPUT)" $(if $(GRHSIM_EDGECOMPLETE_PROFILE),--profile-output "$(GRHSIM_EDGECOMPLETE_PROFILE)",) $(if $(GRHSIM_EDGECOMPLETE_CYCLES),--cycles "$(GRHSIM_EDGECOMPLETE_CYCLES)",)
-
-.PHONY: test_grhsim_edgecomplete_census
-test_grhsim_edgecomplete_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_edgecomplete_census.py
-
-.PHONY: analyze_grhsim_edgecomplete
-analyze_grhsim_edgecomplete:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_edgecomplete_gates.py \
-		$(if $(filter 1,$(GRHSIM_CHECKPOINT_ALLOW_SOURCE_RENUMBER)),--allow-grh-source-renumber,) \
-		--old-model "$(GRHSIM_EDGECOMPLETE_OLD_MODEL)" --new-model "$(GRHSIM_EDGECOMPLETE_NEW_MODEL)" \
-		--baseline-run "$(GRHSIM_EDGECOMPLETE_BASELINE_RUN)" \
-		$(if $(GRHSIM_EDGECOMPLETE_RUN1),--run1 "$(GRHSIM_EDGECOMPLETE_RUN1)",) \
-		$(if $(GRHSIM_EDGECOMPLETE_RUN2),--run2 "$(GRHSIM_EDGECOMPLETE_RUN2)",) \
-		--output "$(GRHSIM_EDGECOMPLETE_OUTPUT)"
-
-.PHONY: test_grhsim_edgecomplete_gates
-test_grhsim_edgecomplete_gates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_edgecomplete_gates.py
-
-.PHONY: analyze_grhsim_migrate_ec_census
-analyze_grhsim_migrate_ec_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_migrate_ec_census.py --model "$(GRHSIM_MIGRATE_EC_MODEL)" $(if $(GRHSIM_MIGRATE_EC_RUN),--run "$(GRHSIM_MIGRATE_EC_RUN)",) --output "$(GRHSIM_MIGRATE_EC_OUTPUT)" $(if $(GRHSIM_MIGRATE_EC_PROFILE),--profile-output "$(GRHSIM_MIGRATE_EC_PROFILE)",) $(if $(GRHSIM_MIGRATE_EC_CYCLES),--cycles "$(GRHSIM_MIGRATE_EC_CYCLES)",)
-
-.PHONY: test_grhsim_migrate_ec_census
-test_grhsim_migrate_ec_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_migrate_ec_census.py
-
-.PHONY: analyze_grhsim_migrate_ec
-analyze_grhsim_migrate_ec:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_migrate_ec_gates.py \
-		$(if $(filter 1,$(GRHSIM_CHECKPOINT_ALLOW_SOURCE_RENUMBER)),--allow-grh-source-renumber,) \
-		--old-model "$(GRHSIM_MIGRATE_EC_OLD_MODEL)" --new-model "$(GRHSIM_MIGRATE_EC_NEW_MODEL)" \
-		--baseline-run "$(GRHSIM_MIGRATE_EC_BASELINE_RUN)" \
-		$(if $(GRHSIM_MIGRATE_EC_RUN1),--run1 "$(GRHSIM_MIGRATE_EC_RUN1)",) \
-		$(if $(GRHSIM_MIGRATE_EC_RUN2),--run2 "$(GRHSIM_MIGRATE_EC_RUN2)",) \
-		$(if $(GRHSIM_MIGRATE_EC_CENSUS),--census "$(GRHSIM_MIGRATE_EC_CENSUS)",) \
-		--output "$(GRHSIM_MIGRATE_EC_OUTPUT)"
-
-.PHONY: test_grhsim_migrate_ec_gates
-test_grhsim_migrate_ec_gates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_migrate_ec_gates.py
-
-.PHONY: test_grhsim_checkpoint_identity
-test_grhsim_checkpoint_identity:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_checkpoint_identity.py
-
-.PHONY: analyze_grhsim_residue_fold_census
-analyze_grhsim_residue_fold_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_residue_fold_census.py --model "$(GRHSIM_RESIDUE_MODEL)" $(if $(GRHSIM_RESIDUE_RUN),--run "$(GRHSIM_RESIDUE_RUN)",) --output "$(GRHSIM_RESIDUE_OUTPUT)" $(if $(GRHSIM_RESIDUE_CYCLES),--cycles "$(GRHSIM_RESIDUE_CYCLES)",)
-
-.PHONY: test_grhsim_residue_fold_census
-test_grhsim_residue_fold_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_residue_fold_census.py
-
-.PHONY: analyze_grhsim_residue_fold
-analyze_grhsim_residue_fold:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_residue_fold_gates.py \
-		--old-model "$(GRHSIM_RESIDUE_OLD_MODEL)" --new-model "$(GRHSIM_RESIDUE_NEW_MODEL)" \
-		$(if $(GRHSIM_RESIDUE_BASELINE_RUN),--baseline-run "$(GRHSIM_RESIDUE_BASELINE_RUN)",) \
-		$(if $(GRHSIM_RESIDUE_RUN1),--run1 "$(GRHSIM_RESIDUE_RUN1)",) \
-		$(if $(GRHSIM_RESIDUE_RUN2),--run2 "$(GRHSIM_RESIDUE_RUN2)",) \
-		$(if $(GRHSIM_RESIDUE_CENSUS_SELECTED),--census-selected "$(GRHSIM_RESIDUE_CENSUS_SELECTED)",) \
-		$(if $(GRHSIM_RESIDUE_NEUTRAL_DIR),--neutral-dir "$(GRHSIM_RESIDUE_NEUTRAL_DIR)",) \
-		$(if $(GRHSIM_RESIDUE_NEUTRAL_REF),--neutral-ref "$(GRHSIM_RESIDUE_NEUTRAL_REF)",) \
-		$(foreach log,$(GRHSIM_RESIDUE_HDLBITS_LOGS),--hdlbits-log "$(log)") \
-		$(if $(GRHSIM_RESIDUE_EXPECTED_DYNAMIC),--expected-dynamic "$(GRHSIM_RESIDUE_EXPECTED_DYNAMIC)",) \
-		--output "$(GRHSIM_RESIDUE_OUTPUT)"
-
-.PHONY: test_grhsim_residue_fold_gates
-test_grhsim_residue_fold_gates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_residue_fold_gates.py
-
-.PHONY: analyze_grhsim_kind_cost_census
-analyze_grhsim_kind_cost_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_kind_cost_census.py --model "$(GRHSIM_KINDCOST_MODEL)" --run "$(GRHSIM_KINDCOST_RUN)" --emu "$(GRHSIM_KINDCOST_EMU)" --output "$(GRHSIM_KINDCOST_OUTPUT)" $(if $(GRHSIM_KINDCOST_CYCLES),--cycles "$(GRHSIM_KINDCOST_CYCLES)",)
-
-.PHONY: test_grhsim_kind_cost_census
-test_grhsim_kind_cost_census:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_kind_cost_census.py
-
-GRHSIM_MODCMP_ROOT ?= ptmp/no00020_gsim_module_compare_20260926
-GRHSIM_MODCMP_GSIM ?= $(GRHSIM_MODCMP_ROOT)/gsim-export/SimTop_PreCoarsen.json
-GRHSIM_MODCMP_GRHSIM_PRE ?= $(GRHSIM_MODCMP_ROOT)/flow/grhsim_pre_partition.json
-GRHSIM_MODCMP_GRHSIM_FINAL ?= $(GRHSIM_MODCMP_ROOT)/flow/xiangshan_grhsim_ir.json
-GRHSIM_MODCMP_GRHSIM_FULL ?= $(GRHSIM_MODCMP_ROOT)/flow/xiangshan_grhsim_ir_full.json
-GRHSIM_MODCMP_GRHSIM_ARCHIVE ?= ptmp/no00015_edge_complete_20260925/flow/xiangshan_grhsim_ir.json
-GRHSIM_MODCMP_OUTPUT ?= $(GRHSIM_MODCMP_ROOT)/analysis
-
-.PHONY: analyze_grhsim_gsim_module_compare
-analyze_grhsim_gsim_module_compare:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_gsim_module_compare.py \
-		--gsim-json "$(GRHSIM_MODCMP_GSIM)" \
-		--grhsim-pre "$(GRHSIM_MODCMP_GRHSIM_PRE)" \
-		--grhsim-final "$(GRHSIM_MODCMP_GRHSIM_FINAL)" \
-		--grhsim-full "$(GRHSIM_MODCMP_GRHSIM_FULL)" \
-		--grhsim-archive "$(GRHSIM_MODCMP_GRHSIM_ARCHIVE)" \
-		--out-dir "$(GRHSIM_MODCMP_OUTPUT)" $(if $(GRHSIM_MODCMP_TOP_N),--top-n "$(GRHSIM_MODCMP_TOP_N)",) $(if $(GRHSIM_MODCMP_G2REF),--g2-reference "$(GRHSIM_MODCMP_G2REF)",)
-
-.PHONY: test_grhsim_gsim_module_compare
-test_grhsim_gsim_module_compare:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_gsim_module_compare.py
-
-GRHSIM_BUCKET_ROOT ?= ptmp/no00021_bucket_dyn_price_20260927
-GRHSIM_BUCKET_MODEL ?= ptmp/no00019_migrate_ec_20260926/flow/xiangshan_grhsim_ir.json
-GRHSIM_BUCKET_RUN ?= ptmp/no00019_migrate_ec_20260926/run1/logs/xs_grhsim_no00019_migrateec_run1_20260926.log
-GRHSIM_BUCKET_OUTPUT ?= $(GRHSIM_BUCKET_ROOT)/analysis
-GRHSIM_BUCKET_EXPECT_OPS ?= {"(reg-to-mem)": 409314, "(packed)": 271174, "(events)": 63336}
-GRHSIM_BUCKET_EXPECT_WR ?= 20799649516
-
-.PHONY: analyze_grhsim_bucket_dyn_price
-analyze_grhsim_bucket_dyn_price:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_bucket_dyn_price.py \
-		--model "$(GRHSIM_BUCKET_MODEL)" \
-		--run "$(GRHSIM_BUCKET_RUN)" \
-		--output "$(GRHSIM_BUCKET_OUTPUT)" \
-		--expect-ops '$(GRHSIM_BUCKET_EXPECT_OPS)' \
-		--expect-vchg-wr "$(GRHSIM_BUCKET_EXPECT_WR)" $(if $(GRHSIM_BUCKET_CYCLES),--cycles "$(GRHSIM_BUCKET_CYCLES)",)
-
-.PHONY: test_grhsim_bucket_dyn_price
-test_grhsim_bucket_dyn_price:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_bucket_dyn_price.py
-
-GRHSIM_GCONE_ROOT ?= ptmp/no00022_writenet_factor_20260927
-GRHSIM_GCONE_MODEL ?= ptmp/no00019_migrate_ec_20260926/flow/xiangshan_grhsim_ir.json
-GRHSIM_GCONE_RUN ?= ptmp/no00019_migrate_ec_20260926/run1/logs/xs_grhsim_no00019_migrateec_run1_20260926.log
-GRHSIM_GCONE_OUTPUT ?= $(GRHSIM_GCONE_ROOT)/gcone
-GRHSIM_GCONE_EXPECT_FAMILIES ?= {"fpRat/arch_table": 34, "fpRat/difftest_table": 32, "vecRat/arch_table": 47, "vecRat/difftest_table": 31}
-
-.PHONY: analyze_grhsim_rat_gcone
-analyze_grhsim_rat_gcone:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_rat_gcone_census.py \
-		--model "$(GRHSIM_GCONE_MODEL)" \
-		--run "$(GRHSIM_GCONE_RUN)" \
-		--output "$(GRHSIM_GCONE_OUTPUT)/run1" \
-		--expect-families '$(GRHSIM_GCONE_EXPECT_FAMILIES)' $(if $(GRHSIM_GCONE_CYCLES),--cycles "$(GRHSIM_GCONE_CYCLES)",) \
-		$(if $(GRHSIM_GCONE_EXPECT_MEMORIES),--expect-memories '$(GRHSIM_GCONE_EXPECT_MEMORIES)',)
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_rat_gcone_census.py \
-		--model "$(GRHSIM_GCONE_MODEL)" \
-		--run "$(GRHSIM_GCONE_RUN)" \
-		--output "$(GRHSIM_GCONE_OUTPUT)/run2" \
-		--expect-families '$(GRHSIM_GCONE_EXPECT_FAMILIES)' $(if $(GRHSIM_GCONE_CYCLES),--cycles "$(GRHSIM_GCONE_CYCLES)",) \
-		$(if $(GRHSIM_GCONE_EXPECT_MEMORIES),--expect-memories '$(GRHSIM_GCONE_EXPECT_MEMORIES)',)
-	diff "$(GRHSIM_GCONE_OUTPUT)/run1/summary.json" "$(GRHSIM_GCONE_OUTPUT)/run2/summary.json"
-	diff "$(GRHSIM_GCONE_OUTPUT)/run1/summary.md" "$(GRHSIM_GCONE_OUTPUT)/run2/summary.md"
-
-.PHONY: test_grhsim_rat_gcone
-test_grhsim_rat_gcone:
-	@mkdir -p "$(REPO_ROOT)/ptmp/grhsim-rat-gcone-tests"
-	TMPDIR="$(REPO_ROOT)/ptmp/grhsim-rat-gcone-tests" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_rat_gcone_census.py
-
-GRHSIM_RESIDUAL_ROOT ?= ptmp/no00023_residual_write_cones_20260927
-GRHSIM_RESIDUAL_PARENT ?= ptmp/no00022_writenet_factor_20260927
-GRHSIM_RESIDUAL_RUN ?= $(GRHSIM_RESIDUAL_PARENT)/run1/run.log
-GRHSIM_RESIDUAL_OUTPUT ?= $(GRHSIM_RESIDUAL_ROOT)/analysis/run1
-
-.PHONY: analyze_grhsim_residual_write_cones test_grhsim_residual_write_cones
-analyze_grhsim_residual_write_cones:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_residual_write_cones.py \
-		--pre "$(GRHSIM_RESIDUAL_ROOT)/flow/pre_partition.json" \
-		--final "$(GRHSIM_RESIDUAL_ROOT)/flow/xiangshan_grhsim_ir.json" \
-		--archive "$(GRHSIM_RESIDUAL_PARENT)/flow/xiangshan_grhsim_ir.json" \
-		--dynamic-model "$(GRHSIM_RESIDUAL_PARENT)/flow-dyn2/xiangshan_grhsim_ir.json" \
-		--gsim "$(GRHSIM_MODCMP_GSIM)" --run "$(GRHSIM_RESIDUAL_RUN)" \
-		--output "$(GRHSIM_RESIDUAL_OUTPUT)"
-
-test_grhsim_residual_write_cones:
-	@mkdir -p "$(REPO_ROOT)/ptmp/grhsim-residual-write-tests"
-	TMPDIR="$(REPO_ROOT)/ptmp/grhsim-residual-write-tests" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_residual_write_cones.py
-
-.PHONY: inspect_grhsim_residual_write_cones
-inspect_grhsim_residual_write_cones:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_residual_write_cones.py \
-		--gsim "$(GRHSIM_MODCMP_GSIM)" --inspect-report "$(GRHSIM_RESIDUAL_OUTPUT)/summary.json" \
-		--output "$(GRHSIM_RESIDUAL_ROOT)/details"
-
-GRHSIM_ICLASS_DISASM ?= ptmp/no00018_iclass_20260926/disasm_full.txt
-
-GRHSIM_BIT_UPDATE_ROOT ?= ptmp/no00025_bit_update_census_20260927
-GRHSIM_BIT_UPDATE_PARENT ?= ptmp/no00024_or_write_recovery_20260927/flow
-GRHSIM_BIT_UPDATE_OUTPUT ?= $(GRHSIM_BIT_UPDATE_ROOT)/analysis/run1
-.PHONY: analyze_grhsim_bit_updates test_grhsim_bit_updates
-analyze_grhsim_bit_updates:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_bit_update_census.py \
-		--pre "$(GRHSIM_BIT_UPDATE_ROOT)/flow/pre_partition.json" \
-		--final "$(GRHSIM_BIT_UPDATE_ROOT)/flow/xiangshan_grhsim_ir.json" \
-		--parent "$(GRHSIM_BIT_UPDATE_PARENT)/xiangshan_grhsim_ir.json" \
-		--dynamic "$(GRHSIM_BIT_UPDATE_ROOT)/dynamic/xiangshan_grhsim_ir.json" \
-		--run1 "$(GRHSIM_BIT_UPDATE_ROOT)/dynamic-run1.log" \
-		--run2 "$(GRHSIM_BIT_UPDATE_ROOT)/dynamic-run2.log" \
-		--gsim "$(GRHSIM_MODCMP_GSIM)" --output "$(GRHSIM_BIT_UPDATE_OUTPUT)"
-
-test_grhsim_bit_updates:
-	@mkdir -p "$(REPO_ROOT)/ptmp/grhsim-bit-update-tests"
-	TMPDIR="$(REPO_ROOT)/ptmp/grhsim-bit-update-tests" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_bit_update_census.py
-
-.PHONY: test_grhsim_paired_cone_diff
-test_grhsim_paired_cone_diff:
-	@mkdir -p "$(REPO_ROOT)/ptmp/grhsim-paired-cone-tests"
-	TMPDIR="$(REPO_ROOT)/ptmp/grhsim-paired-cone-tests" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_paired_cone_diff.py
-
-GRHSIM_GUARDED_BASE ?= ptmp/declsym_baseline_20260928/flow
-GRHSIM_GUARDED_DYNAMIC ?= ptmp/no00026_declared_pack_census_20260928
-GRHSIM_GUARDED_OUTPUT ?= ptmp/no00028_guarded_write_census_20260928/analysis/run1
-GRHSIM_GUARDED_REFERENCE ?=
-GRHSIM_GUARDED_PRODUCTION ?= ptmp/no00028_guarded_write_census_20260928/flow
-
-.PHONY: analyze_grhsim_guarded_writes test_grhsim_guarded_writes verify_grhsim_guarded_production
-analyze_grhsim_guarded_writes:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_guarded_write_census.py \
-		--pre "$(GRHSIM_GUARDED_BASE)/pre_partition.json" \
-		--final "$(GRHSIM_GUARDED_BASE)/xiangshan_grhsim_ir.json" \
-		--dynamic "$(GRHSIM_GUARDED_DYNAMIC)/dynamic/xiangshan_grhsim_ir.json" \
-		--model-dir "$(GRHSIM_GUARDED_DYNAMIC)/dynamic/model" \
-		--run1 "$(GRHSIM_GUARDED_DYNAMIC)/dynamic-run1.log" \
-		--run2 "$(GRHSIM_GUARDED_DYNAMIC)/dynamic-run2.log" \
-		--output "$(GRHSIM_GUARDED_OUTPUT)" \
-		$(if $(GRHSIM_GUARDED_REFERENCE),--reference "$(GRHSIM_GUARDED_REFERENCE)",)
-
-test_grhsim_guarded_writes:
-	@mkdir -p "$(REPO_ROOT)/ptmp/grhsim-guarded-write-tests"
-	TMPDIR="$(REPO_ROOT)/ptmp/grhsim-guarded-write-tests" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_guarded_write_census.py
-
-verify_grhsim_guarded_production:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_guarded_write_census.py \
-		--verify-production "$(GRHSIM_GUARDED_PRODUCTION)" --baseline "$(GRHSIM_GUARDED_BASE)"
-
-GRHSIM_ICLASS_EMU ?= ptmp/no00015_edge_complete_20260925/flow/emu/emu
-GRHSIM_ICLASS_PERF_ROOT ?= ptmp/no00018_iclass_20260926
-GRHSIM_ICLASS_MODEL ?= ptmp/no00015_edge_complete_20260925/flow/xiangshan_grhsim_ir.json
-GRHSIM_ICLASS_RUN ?= ptmp/no00015_edge_complete_20260925/run1/logs/xs_grhsim_no00015_edgecomplete_run1_20260926.log
-GRHSIM_ICLASS_PHASE ?= ptmp/no00018_iclass_20260926/phase_ref.csv
-GRHSIM_ICLASS_OUTPUT ?= ptmp/no00018_iclass_20260926/analysis
-
-.PHONY: analyze_grhsim_dyn_iclass
-analyze_grhsim_dyn_iclass:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_dyn_iclass_profile.py --disasm "$(GRHSIM_ICLASS_DISASM)" --emu "$(GRHSIM_ICLASS_EMU)" \
-		--perf "$(GRHSIM_ICLASS_PERF_ROOT)/perf1/perf.data" \
-		--perf "$(GRHSIM_ICLASS_PERF_ROOT)/perf2/perf.data" \
-		--perf "$(GRHSIM_ICLASS_PERF_ROOT)/perf3/perf.data" \
-		--perf "$(GRHSIM_ICLASS_PERF_ROOT)/perf4/perf.data" \
-		--perf "$(GRHSIM_ICLASS_PERF_ROOT)/perf5/perf.data" \
-		$(if $(GRHSIM_ICLASS_MODEL),--model "$(GRHSIM_ICLASS_MODEL)",) \
-		$(if $(GRHSIM_ICLASS_RUN),--run "$(GRHSIM_ICLASS_RUN)",) \
-		$(if $(GRHSIM_ICLASS_PHASE),--phase-csv "$(GRHSIM_ICLASS_PHASE)",) \
-		--output "$(GRHSIM_ICLASS_OUTPUT)" $(if $(GRHSIM_ICLASS_CYCLES),--cycles "$(GRHSIM_ICLASS_CYCLES)",)
-
-.PHONY: test_grhsim_dyn_iclass
-test_grhsim_dyn_iclass:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_grhsim_dyn_iclass_profile.py
-
-.PHONY: analyze_grhsim_topocut
-analyze_grhsim_topocut:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_topocut_stats.py --model "$(GRHSIM_TOPOCUT_MODEL)"
-
-.PHONY: analyze_grhsim_boundary_layout
-analyze_grhsim_boundary_layout:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_boundary_layout_stats.py --model "$(GRHSIM_BOUNDARY_LAYOUT_MODEL)"
-
-.PHONY: analyze_grhsim_change_implication
-analyze_grhsim_change_implication:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_change_implication_stats.py --model "$(GRHSIM_CHANGE_IMPLICATION_MODEL)"
-
-.PHONY: analyze_grhsim_slice_chains
-analyze_grhsim_slice_chains:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_slice_chain_stats.py --model "$(GRHSIM_SLICE_CHAIN_MODEL)"
-
-.PHONY: analyze_grhsim_algebra_residue
-analyze_grhsim_algebra_residue:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_algebra_residue_stats.py --model "$(GRHSIM_ALGEBRA_MODEL)"
-
-# Module-level simulation-time attribution (pdocs/grhsim.md section 6):
-# supernode origin manifest + purity stats, then NNLS-calibrated module attribution.
-GRHSIM_ORIGIN_MODEL ?= $(XS_GRHSIM_JSON_ABS)
-GRHSIM_ORIGIN_EMIT_MANIFEST ?= $(XS_GRHSIM_EMIT_CPP_DIR)/manifest.json
-GRHSIM_ORIGIN_MANIFEST ?= ptmp/grhsim-attribution/supernode_origin_manifest.json
-GRHSIM_ORIGIN_REPORT ?= ptmp/grhsim-attribution/supernode_origin_report.md
-GRHSIM_SN_TIMING_TSV ?= ptmp/grhsim-attribution/sn_timing.tsv
-GRHSIM_ATTRIBUTION_TSV ?= ptmp/grhsim-attribution/module_attribution.tsv
-GRHSIM_ATTRIBUTION_REPORT ?= ptmp/grhsim-attribution/module_attribution.md
-.PHONY: analyze_grhsim_supernode_origins analyze_grhsim_module_attribution
-analyze_grhsim_supernode_origins:
-	@mkdir -p $(dir $(GRHSIM_ORIGIN_MANIFEST))
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_supernode_origin_stats.py --model "$(GRHSIM_ORIGIN_MODEL)" \
-		--emit-manifest "$(GRHSIM_ORIGIN_EMIT_MANIFEST)" \
-		--manifest "$(GRHSIM_ORIGIN_MANIFEST)" --report "$(GRHSIM_ORIGIN_REPORT)"
-analyze_grhsim_module_attribution:
-	@mkdir -p $(dir $(GRHSIM_ATTRIBUTION_TSV))
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_module_attribution.py \
-		--manifest "$(GRHSIM_ORIGIN_MANIFEST)" --timing "$(GRHSIM_SN_TIMING_TSV)" \
-		--out-tsv "$(GRHSIM_ATTRIBUTION_TSV)" --report "$(GRHSIM_ATTRIBUTION_REPORT)"
-
-# End-to-end module-level attribution pipeline (pdocs/grhsim.md section 6):
-#   model+emu (SN_TIMING=1) -> instrumented difftest run (sn_timing TSV)
-#   -> origin manifest + purity report -> NNLS module attribution.
-# Heavy stages are skippable when their artifacts already exist:
-#   make run_grhsim_module_attribution                # full pipeline from current model
-#   make run_grhsim_module_attribution SKIP_EMU_BUILD=1 SKIP_EMU_RUN=1  # re-join only
-#   make run_grhsim_module_attribution GRHSIM_ORIGIN_MODEL=<other.json> # analyze a checkpoint
-GRHSIM_ATTRIBUTION_EMU_PREFIX ?= EMU_RUNTIME_PROFILE=1 WOLVRIX_GRHSIM_SN_PROFILE=$(CURDIR)/$(GRHSIM_SN_TIMING_TSV) taskset -c $(if $(GRHSIM_BENCH_CPU),$(GRHSIM_BENCH_CPU),2)
-.PHONY: run_grhsim_module_attribution grhsim_attribution_emu grhsim_attribution_run
-run_grhsim_module_attribution:
-	@$(MAKE) --no-print-directory grhsim_attribution_emu
-	@$(MAKE) --no-print-directory grhsim_attribution_run
-	@$(MAKE) --no-print-directory analyze_grhsim_supernode_origins
-	@$(MAKE) --no-print-directory analyze_grhsim_module_attribution
-	@echo "[DONE] module attribution: $(GRHSIM_ATTRIBUTION_REPORT)"
-
-# Build the instrumented emu (per-supernode rdtscp probes). Skip with SKIP_EMU_BUILD=1.
-grhsim_attribution_emu:
-ifneq ($(SKIP_EMU_BUILD),1)
-	@$(MAKE) --no-print-directory xs_grhsim_build_emu WOLVRIX_GRHSIM_SN_TIMING=1
-else
-	@echo "[SKIP] emu build (SKIP_EMU_BUILD=1)"
-endif
-
-# Run the instrumented emu under difftest, dumping the per-supernode timing TSV.
-# Skip with SKIP_EMU_RUN=1 (reuse an existing $(GRHSIM_SN_TIMING_TSV)).
-grhsim_attribution_run:
-ifneq ($(SKIP_EMU_RUN),1)
-	@mkdir -p $(dir $(GRHSIM_SN_TIMING_TSV))
-	@$(MAKE) --no-print-directory run_xs_grhsim_emu XS_EMU_PREFIX="$(GRHSIM_ATTRIBUTION_EMU_PREFIX)"
-	@test -s "$(GRHSIM_SN_TIMING_TSV)" || { echo "[FAIL] timing TSV not produced: $(GRHSIM_SN_TIMING_TSV) (model built with WOLVRIX_GRHSIM_SN_TIMING=1?)"; exit 1; }
-else
-	@echo "[SKIP] emu run (SKIP_EMU_RUN=1)"
-endif
-
 XS_MUX1H_CENSUS_OUTPUT ?= ptmp/mux1h-census
 XS_MUX1H_CENSUS_FIR ?= $(XS_SIM_TOP_FIR)
 .PHONY: analyze_xs_mux1h test_xs_mux1h_census
@@ -3520,55 +2485,6 @@ analyze_xs_mux1h:
 
 test_xs_mux1h_census:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_xiangshan_mux1h_census.py
-
-.PHONY: analyze_grhsim_used_bits
-analyze_grhsim_used_bits:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_used_bits_stats.py --model "$(GRHSIM_USED_BITS_MODEL)"
-
-.PHONY: analyze_grhsim_priority_cond
-analyze_grhsim_priority_cond:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_guard_absorb_stats.py --model "$(GRHSIM_GUARD_ABSORB_MODEL)"
-
-.PHONY: analyze_grhsim_cone_replicate
-analyze_grhsim_cone_replicate:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_cone_replicate_stats.py --model "$(GRHSIM_CONE_REPLICATE_MODEL)"
-
-.PHONY: analyze_grhsim_task_read_cache
-analyze_grhsim_task_read_cache:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_task_read_cache_stats.py --model "$(GRHSIM_TASK_CACHE_MODEL)" $(if $(GRHSIM_TASK_CACHE_LOG),--log "$(GRHSIM_TASK_CACHE_LOG)",)
-
-.PHONY: analyze_grhsim_lane_fusion
-analyze_grhsim_lane_fusion:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_lane_fusion_stats.py --model "$(GRHSIM_LANE_FUSION_MODEL)"
-
-.PHONY: analyze_grhsim_lut_cones
-analyze_grhsim_lut_cones:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_lut_cone_stats.py --model "$(GRHSIM_LUT_CONE_MODEL)" $(if $(GRHSIM_LUT_CONE_MAX_INPUTS),--max-inputs "$(GRHSIM_LUT_CONE_MAX_INPUTS)",) $(if $(GRHSIM_LUT_CONE_MIN_OPS),--min-ops "$(GRHSIM_LUT_CONE_MIN_OPS)",) $(if $(GRHSIM_LUT_CONE_RATIO),--ratio "$(GRHSIM_LUT_CONE_RATIO)",) $(if $(GRHSIM_LUT_CONE_MIN_CROSSING),--min-crossing "$(GRHSIM_LUT_CONE_MIN_CROSSING)",) $(if $(filter 1,$(GRHSIM_LUT_CONE_SELECT)),--select,) $(if $(filter 1,$(GRHSIM_LUT_CONE_CROSS)),--cross,) $(if $(filter 1,$(GRHSIM_LUT_CONE_TABLES)),--tables,) $(if $(filter 1,$(GRHSIM_LUT_CONE_GROUP)),--group,) $(if $(filter 1,$(GRHSIM_LUT_CONE_CONCAT_SINKS)),--concat-sinks,) $(if $(filter 1,$(GRHSIM_LUT_CONE_PROFIT_GATE)),--profit-gate,) $(if $(filter 1,$(GRHSIM_LUT_CONE_WIDE_CONES)),--wide-cones,)
-
-.PHONY: analyze_grhsim_commit_history
-analyze_grhsim_commit_history:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_commit_history_stats.py --model "$(GRHSIM_COMMIT_HISTORY_MODEL)"
-
-.PHONY: analyze_grhsim_commit_cluster
-analyze_grhsim_commit_cluster:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_commit_cluster_stats.py --model "$(GRHSIM_COMMIT_CLUSTER_MODEL)" $(if $(GRHSIM_COMMIT_CLUSTER_TOP),--top "$(GRHSIM_COMMIT_CLUSTER_TOP)",)
-
-.PHONY: analyze_grhsim_replicate
-analyze_grhsim_replicate:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_replicate_stats.py --model "$(GRHSIM_REPLICATE_MODEL)"
-
-.PHONY: analyze_grhsim_history_sharing
-analyze_grhsim_history_sharing:
-	$(PYTHON) $(CURDIR)/scripts/grhsim_history_sharing_stats.py "$(GRHSIM_HISTORY_BASELINE)" "$(GRHSIM_HISTORY_CANDIDATE)"
-
-# Stage-07 7c: the reg-to-mem pass, its test/analysis targets
-# (test_grhsim_reg_to_mem*, inspect/analyze/rewrite/summarize_grhsim_reg_to_mem,
-# measure_grhsim_reg_to_mem_build, benchmark_grhsim_reg_to_mem) and the
-# companion scripts (scripts/benchmark_grhsim_reg_to_mem.py,
-# scripts/test_grhsim_reg_to_mem_rtl.py) are retired — preserve-aggregate RTL
-# carries the array structure the pass used to recover. The rationale and the
-# negative-result knowledge stay in wolvrix/docs/history/grhsim-ir/passes/reg-to-mem.md
-# and git history. Current state splitting is described in pdocs/grhsim.md.
 
 .PHONY: py_install
 PY_INSTALL_WORK ?= $(REPO_ROOT)/ptmp/py-install
@@ -3580,37 +2496,14 @@ py_install:
 	@mkdir -p "$(PY_INSTALL_WORK)/tmp" "$(PY_INSTALL_WORK)/pip-cache"
 	@TMPDIR="$(PY_INSTALL_WORK)/tmp" PIP_CACHE_DIR="$(PY_INSTALL_WORK)/pip-cache" PIP_DISABLE_PIP_VERSION_CHECK=1 $(PIP) install --no-build-isolation $(PY_INSTALL_CONFIG_SETTINGS) -e $(WOLVRIX_DIR)
 
-.PHONY: run_xs_bugcase_grhsim
-XS_BUGCASE_GRHSIM_WORK ?= $(REPO_ROOT)/ptmp/xs-bugcase-grhsim
-run_xs_bugcase_grhsim: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
-	@mkdir -p "$(XS_BUGCASE_GRHSIM_WORK)/ccache"
-	@set +e; passed=0; failed=0; \
-	  export CCACHE_DIR="$(XS_BUGCASE_GRHSIM_WORK)/ccache"; \
-	  summary="$(XS_BUGCASE_GRHSIM_WORK)/summary.txt"; \
-	  : > "$$summary"; \
-	  for index in $$(seq 1 27); do \
-	    case_tag=$$(printf 'CASE_%03d' "$$index"); \
-	    target=run; if [ "$$index" -le 5 ]; then target=run_grhsim; fi; \
-	    log="$(XS_BUGCASE_GRHSIM_WORK)/$${case_tag}.log"; \
-	    echo "[RUN] $$case_tag $$target"; \
-	    if $(MAKE) --no-print-directory -C "$(REPO_ROOT)/testcase/xs-bugcase/$$case_tag" "$$target" OUT_DIR_BASE="$(XS_BUGCASE_GRHSIM_WORK)/$$case_tag" OUT="$(XS_BUGCASE_GRHSIM_WORK)/$$case_tag" >"$$log" 2>&1; then \
-	      echo "PASS $$case_tag" | tee -a "$$summary"; passed=$$((passed + 1)); \
-	    else \
-	      echo "FAIL $$case_tag ($$log)" | tee -a "$$summary"; failed=$$((failed + 1)); \
-	    fi; \
-	  done; \
-	  echo "Result: $$passed/27 passed, $$failed failed" | tee -a "$$summary"; \
-	  test "$$failed" -eq 0
-
 $(HDLBITS_EMITTED_DUT) $(HDLBITS_EMITTED_JSON): $(HDLBITS_DUT_SRC) $(HDLBITS_WOLVRIX_SCRIPT) check_id
 	@mkdir -p $(HDLBITS_OUT_DIR)
 	$(PYTHON) $(HDLBITS_WOLVRIX_SCRIPT) $(DUT) $(HDLBITS_OUT_DIR)
 
 $(HDLBITS_SIM_BIN): $(HDLBITS_EMITTED_DUT) $(HDLBITS_TB_SRC) check_id
 	@mkdir -p $(HDLBITS_OUT_DIR)
-	$(VERILATOR) $(VERILATOR_FLAGS) --cc $(HDLBITS_EMITTED_DUT) --exe $(HDLBITS_TB_SRC) \
+	CCACHE_DISABLE=1 $(VERILATOR) $(VERILATOR_FLAGS) --build --cc $(HDLBITS_EMITTED_DUT) --exe $(HDLBITS_TB_SRC) \
 		--top-module top_module --prefix $(HDLBITS_VERILATOR_PREFIX) -Mdir $(HDLBITS_OUT_DIR) -o $(HDLBITS_SIM_BIN_NAME)
-	CCACHE_DISABLE=1 $(MAKE) -C $(HDLBITS_OUT_DIR) -f $(HDLBITS_VERILATOR_PREFIX).mk $(HDLBITS_SIM_BIN_NAME)
 
 run_hdlbits_test:
 ifneq ($(strip $(DUT)),)
@@ -3635,56 +2528,6 @@ run_all_hdlbits_tests:
 		echo "==== Running DUT=$$dut ===="; \
 		$(MAKE) --no-print-directory run_hdlbits_test DUT=$$dut SKIP_PY_INSTALL=1 || exit $$?; \
 	done
-
-run_hdlbits_grhsim:
-ifneq ($(strip $(DUT)),)
-  ifeq ($(DUT),$(filter $(DUT),$(HDLBITS_GRHSIM_DUTS)))
-	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then \
-		$(MAKE) --no-print-directory py_install; \
-	fi
-	@$(MAKE) --no-print-directory -C $(HDLBITS_ROOT) run_grhtb \
-		DUT=$(DUT) \
-		PYTHON=$(PYTHON) \
-		BUILD_DIR=$(abspath $(HDLBITS_GRHSIM_BUILD_DIR)) \
-		GRHSIM_SCRIPT=$(HDLBITS_GRHSIM_SCRIPT) \
-		WOLVRIX_GRHSIM_WAVEFORM=$(WOLVRIX_GRHSIM_WAVEFORM) \
-		WOLVRIX_GRHSIM_PERF=$(WOLVRIX_GRHSIM_PERF) \
-		WOLVRIX_GRHSIM_SN_TIMING=$(WOLVRIX_GRHSIM_SN_TIMING)
-  else
-	$(error DUT=$(DUT) not found in grhtb; available: $(HDLBITS_GRHSIM_DUTS))
-  endif
-else
-	@echo "DUT not set; running all available GrhSIM DUTs: $(HDLBITS_GRHSIM_DUTS)"
-	@$(MAKE) --no-print-directory run_all_hdlbits_grhsim_tests
-endif
-
-run_all_hdlbits_grhsim_tests:
-	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then $(MAKE) --no-print-directory py_install; fi
-	@for dut in $(HDLBITS_GRHSIM_DUTS); do \
-		echo "==== Running GrhSIM DUT=$$dut ===="; \
-		$(MAKE) --no-print-directory run_hdlbits_grhsim DUT=$$dut SKIP_PY_INSTALL=1 || exit $$?; \
-	done
-
-HDLBITS_GRHSIM_REPORT_DIR ?= $(CURDIR)/ptmp/hdlbits-grhsim-full/$(RUN_ID)
-.PHONY: run_all_hdlbits_grhsim_tests_report
-run_all_hdlbits_grhsim_tests_report:
-	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then $(MAKE) --no-print-directory py_install; fi
-	@mkdir -p "$(HDLBITS_GRHSIM_REPORT_DIR)"
-	@passed=0; failed=0; failed_duts=""; \
-	for dut in $(HDLBITS_GRHSIM_DUTS); do \
-		printf '[HDLBITS] DUT=%s ' "$$dut"; \
-		if $(MAKE) --no-print-directory run_hdlbits_grhsim DUT="$$dut" SKIP_PY_INSTALL=1 \
-			> "$(HDLBITS_GRHSIM_REPORT_DIR)/dut_$$dut.log" 2>&1; then \
-			passed=$$((passed + 1)); echo PASS; \
-		else \
-			failed=$$((failed + 1)); failed_duts="$$failed_duts $$dut"; echo FAIL; \
-		fi; \
-	done; \
-	printf 'passed=%s failed=%s total=%s\nfailed_duts=%s\n' \
-		"$$passed" "$$failed" "$$((passed + failed))" "$${failed_duts# }" \
-		| tee "$(HDLBITS_GRHSIM_REPORT_DIR)/summary.txt"; \
-	echo "[HDLBITS] Logs: $(HDLBITS_GRHSIM_REPORT_DIR)"; \
-	test "$$failed" -eq 0
 
 ifneq ($(strip $(SKIP_WOLF_BUILD)),1)
 RUN_C910_TEST_DEPS := py_install
@@ -3765,7 +2608,7 @@ run_c910_ref_test:
 	fi
 
 # XiangShan: generate sim-verilog
-.PHONY: xs_firrtl_rtl xs_firrtl_inputs xs_firrtl_pipeline_manifest xs_firrtl_harness_inputs xs_firrtl_grhsim xs-firrtl-grhsim xs_firrtl_grhsim_emu check_xs_firrtl_compile_budget xs_firrtl_grhsim_build_emu run_xs_firrtl_grhsim_emu
+.PHONY: xs_firrtl_rtl xs_firrtl_inputs xs_firrtl_pipeline_manifest xs_firrtl_harness_inputs
 xs_firrtl_rtl:
 	@mkdir -p "$(abspath $(XS_FIRRTL_RTL_BUILD))" "$(XS_LOG_DIR_ABS)"
 	@set -o pipefail; $(XS_MILL_ENV) NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT) sim-verilog \
@@ -3784,13 +2627,11 @@ xs_firrtl_inputs: $(abspath $(XS_FIRRTL_SOURCES_MANIFEST))
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_inputs.py \
 		--sources-manifest "$(abspath $(XS_FIRRTL_SOURCES_MANIFEST))" \
 		$(if $(filter 1,$(XS_FIRRTL_INPUT_EXPLICIT)),--firrtl "$(abspath $(XS_FIRRTL_INPUT))",) \
-		$(XS_FIRRTL_SINGLE_CLOCK_MODELS) \
 		--top "$(XS_SIM_TOP)" --output "$(abspath $(XS_FIRRTL_MANIFEST))"
 else
 xs_firrtl_inputs: $(abspath $(XS_FIRRTL_INPUT))
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_inputs.py \
 		--firrtl "$(abspath $(XS_FIRRTL_INPUT))" --top "$(XS_SIM_TOP)" --output "$(abspath $(XS_FIRRTL_MANIFEST))" \
-		$(XS_FIRRTL_SINGLE_CLOCK_MODELS) \
 		$(foreach s,$(XS_FIRRTL_SV_SOURCES),--sv-source "$(s)") \
 		$(foreach d,$(XS_FIRRTL_INCLUDE_DIRS),--include-dir "$(d)") \
 		$(foreach d,$(XS_SIM_DEFINES),--define "$(d)") \
@@ -3802,47 +2643,19 @@ xs_firrtl_inputs: $(abspath $(XS_FIRRTL_INPUT))
 		--init-policy "$(XS_FIRRTL_INIT_POLICY)" --invalid-policy "$(XS_FIRRTL_INVALID_POLICY)"
 endif
 
-# Keep the requested F24 order reviewable next to the run artifacts.  The
-# actual execution emits the same names into XS_FIRRTL_STAGE_LOG; this manifest
-# is intentionally static so a failed or timed-out run still records the plan.
 xs_firrtl_pipeline_manifest: xs_firrtl_inputs
-	@mkdir -p "$(abspath $(XS_FIRRTL_BUILD))"
-	@{ \
-		echo '{'; \
-		echo '  "schema": "wolvrix.xs.firrtl-pipeline.v1",'; \
-		echo '  "top": "$(XS_SIM_TOP)",'; \
-		echo '  "generation_timeout": "$(XS_FIRRTL_GENERATION_TIMEOUT)",'; \
-		echo '  "stages": ['; \
-		echo '    "ingest-firrtl", "xmr-resolve", "hier-flatten",'; \
-		if [[ "$(XS_FIRRTL_SIMULATION_MODEL)" == single-clock ]]; then \
-			echo '    "event-exemption",'; \
-		fi; \
-		echo '    "remove-singleton-state-axis", "comb-loop-elim",'; \
-		echo '    "split-static-array", "dead-code-elim", "expr-opt", "used-bits",'; \
-		echo '    "split-nodes", "dead-code-elim", "constant-analysis", "dead-code-elim",'; \
-		echo '    "alias-analysis", "pattern-detect", "common-expr", "dead-code-elim",'; \
-		echo '    "grh-to-grhsim",'; \
-		if [[ "$(XS_FIRRTL_SIMULATION_MODEL)" == single-clock ]]; then \
-			echo '    "event-free-activity-partition",'; \
-		else \
-			echo '    "split-event-output", "activity-partition", "split-compute-nba",'; \
-		fi; \
-		echo '    "emit-grhsim-cpp"'; \
-		echo '  ]'; \
-	echo '}'; \
-	} > "$(abspath $(XS_FIRRTL_PIPELINE_MANIFEST))"
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_inputs.py \
+		--sources-manifest "$(abspath $(XS_FIRRTL_MANIFEST))" --top "$(XS_SIM_TOP)" \
+		--pipeline --output "$(abspath $(XS_FIRRTL_PIPELINE_MANIFEST))"
 
 xs_firrtl_harness_inputs: $(if $(strip $(XS_FIRRTL_SOURCES_MANIFEST)),xs_firrtl_inputs,$(abspath $(XS_FIRRTL_INPUT)))
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/xs_firrtl_harness.py \
 		--firrtl $(if $(strip $(XS_FIRRTL_SOURCES_MANIFEST)),"$$(jq -er '.sources[] | select(.language == "firrtl") | .path' "$(abspath $(XS_FIRRTL_MANIFEST))")","$(abspath $(XS_FIRRTL_INPUT))") --generated-dir "$(abspath $(XS_FIRRTL_HARNESS_SOURCE))" \
 		--xs-root "$(XS_ROOT_ABS)" --output-dir "$(abspath $(XS_FIRRTL_HARNESS_INPUTS))" \
-		$(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),--extra-source "$(CURDIR)/testcase/xs-components/src/f42/sim_jtag_model.cpp" --extra-source "$(CURDIR)/testcase/xs-components/src/f42/sd_card_model.cpp" --extra-source "$(XS_ROOT_ABS)/difftest/src/test/csrc/gsim/unimpl-blackbox.cpp",) \
 		--configuration "NUM_CORES=$(XS_NUM_CORES)" --configuration "WITH_CHISELDB=$(XS_WITH_CHISELDB)" \
-		--configuration "WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN)" --configuration "GRHSIM=1" \
+		--configuration "WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN)" \
 		--configuration "SIM_TOP=$(XS_SIM_TOP)" --configuration "CC=$(CC)" --configuration "CXX=$(CXX)" \
-		--configuration "AR=$(AR)" --configuration "MAKE=$(MAKE)" --configuration "PYTHON=$(PYTHON)" \
-		--configuration "MODEL_CXXFLAGS=-std=c++20 -O3 -march=native -fno-strict-aliasing -DWOLVRIX_GRHSIM_PERF=$(WOLVRIX_GRHSIM_PERF) -DWOLVRIX_GRHSIM_SN_TIMING=$(WOLVRIX_GRHSIM_SN_TIMING)" \
-		--configuration "WOLVRIX_GRHSIM_WAVEFORM=$(WOLVRIX_GRHSIM_WAVEFORM)" \
+		--configuration "AR=$(AR)" --configuration "MAKE=$(MAKE_COMMAND)" --configuration "PYTHON=$(PYTHON)" \
 		$(if $(filter 1,$(XS_FIRRTL_HARNESS_REFRESH)),--refresh,)
 
 $(XS_SIM_TOP_V):
@@ -3904,140 +2717,25 @@ xs_gsim_rtl:
 		exit 1; \
 	fi
 
-$(XS_GRHSIM_FILELIST_ABS): $(XS_SIM_TOP_V) | check_xs_aggregate_rtl
+$(XS_SV_FILELIST_ABS): $(XS_SIM_TOP_V) | check_xs_aggregate_rtl
 	@mkdir -p "$(dir $@)"
-	@{ \
-		find "$(XS_RTL_DIR_ABS)" -type f -name "*.sv" -o -type f -name "*.v"; \
-		find "$(XS_VSRC_DIR_ABS)" -type f -name "*.sv" -o -type f -name "*.v"; \
-	} | LC_ALL=C sort > "$@"
+	@set -o pipefail; find "$(XS_RTL_DIR_ABS)" "$(XS_VSRC_DIR_ABS)" -type f \( -name "*.sv" -o -name "*.v" \) \
+		| LC_ALL=C sort > "$@"
 
-xs_grhsim_filelist: $(XS_GRHSIM_FILELIST_ABS)
+xs_sv_inputs: $(XS_SV_FILELIST_ABS)
+	@mkdir -p "$(dir $(abspath $(XS_SV_READ_ARGS)))"
+	@printf '%s\n' $(foreach d,$(XS_SV_INCLUDE_DIRS),-I "$(d)") $(foreach d,$(XS_SIM_DEFINES),-D "$(d)") > "$(abspath $(XS_SV_READ_ARGS))"
 
-XS_GRHSIM_DEPS := $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
-
-xs_grhsim_hier_json: $(XS_GRHSIM_FILELIST_ABS) $(XS_GRHSIM_DEPS)
-	@if [ ! -f "$(XS_DIFFTEST_MACROS)" ]; then \
-		$(MAKE) --no-print-directory -B xs_rtl; \
-	fi
-	@mkdir -p "$(XS_GRHSIM_BUILD_ABS)"
+xs_sv_hier_json: xs_sv_inputs $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 	@mkdir -p "$(XS_LOG_DIR_ABS)"
-	@$(eval RUN_ID := $(RUN_ID))
-	@$(eval XS_BUILD_LOG_FILE := $(XS_LOG_DIR_ABS)/xs_grhsim_hier_json_$(RUN_ID).log)
-	@$(eval XS_READ_ARGS_FILE := $(XS_GRHSIM_BUILD_ABS)/wolvrix_read_args.txt)
-	@echo "[LOG] Capturing hierarchical GrhSIM JSON output to: $(XS_BUILD_LOG_FILE)"
-	@printf '' > "$(XS_BUILD_LOG_FILE)"
-	@printf '' > "$(XS_READ_ARGS_FILE)"
-	@printf "%s\n" $(XS_GRHSIM_INCLUDE_FLAGS) $(XS_GRHSIM_DEFINE_FLAGS) >> "$(XS_READ_ARGS_FILE)"
-	@{ \
-		echo "[CMD] $(PYTHON) $(XS_HIER_JSON_SCRIPT) $(XS_GRHSIM_FILELIST_ABS) $(XS_SIM_TOP) $(XS_GRHSIM_HIER_JSON_ABS) $(XS_READ_ARGS_FILE) $(if $(filter 1,$(XS_GRHSIM_HIER_JSON_ROUNDTRIP)),--roundtrip,) $(if $(filter 1,$(XS_GRHSIM_HIER_JSON_SKIP_SAFE_PASSES)),--skip-safe-passes,) --log-level $(WOLF_LOG)"; \
-		$(PYTHON) $(XS_HIER_JSON_SCRIPT) \
-			$(XS_GRHSIM_FILELIST_ABS) \
-			$(XS_SIM_TOP) \
-			$(XS_GRHSIM_HIER_JSON_ABS) \
-			$(XS_READ_ARGS_FILE) \
-			$(if $(filter 1,$(XS_GRHSIM_HIER_JSON_ROUNDTRIP)),--roundtrip,) \
-			$(if $(filter 1,$(XS_GRHSIM_HIER_JSON_SKIP_SAFE_PASSES)),--skip-safe-passes,) \
-			--log-level $(WOLF_LOG); \
-	} 2>&1 | tee -a "$(XS_BUILD_LOG_FILE)"
+	@set -o pipefail; PYTHONDONTWRITEBYTECODE=1 $(PYTHON) grh-ir-visualize/tools/export_xiangshan_hier_json.py \
+		"$(XS_SV_FILELIST_ABS)" "$(XS_SIM_TOP)" "$(abspath $(XS_SV_HIER_JSON))" "$(abspath $(XS_SV_READ_ARGS))" \
+		$(if $(filter 1,$(XS_SV_HIER_JSON_ROUNDTRIP)),--roundtrip,) \
+		$(if $(filter 1,$(XS_SV_HIER_JSON_SKIP_SAFE_PASSES)),--skip-safe-passes,) --log-level "$(WOLF_LOG)" \
+		2>&1 | tee "$(XS_LOG_DIR_ABS)/xs_sv_hier_json_$(RUN_ID).log"
 
-# Pass only deviations from the Python flow's production defaults.
-XS_GRHSIM_FLAGS = \
-	$(if $(filter 1,$(XS_GRHSIM_RESUME_FROM_FLAT_GRH_JSON)),--resume-from-flat-grh,) \
-	$(if $(filter 1,$(XS_GRHSIM_ROUNDTRIP_VERIFY)),,--no-roundtrip-verify) \
-	$(if $(filter 0,$(XS_GRHSIM_STORE_GRH_CHECKPOINTS)),--no-store-grh-checkpoints,) \
-	$(if $(filter 0,$(XS_GRHSIM_INSPECTION_ARTIFACTS)),--no-inspection-artifacts,) \
-	--max-supernode-nodes $(or $(XS_GRHSIM_PARTITION_CAPACITY),$(XS_GRHSIM_MAX_SUPERNODE_NODES)) \
-	--merge-when-size $(XS_GRHSIM_MERGE_WHEN_SIZE) \
-	$(if $(strip $(XS_GRHSIM_MERGE_TRACE)),--merge-trace "$(abspath $(XS_GRHSIM_MERGE_TRACE))",) \
-	$(if $(strip $(XS_GRHSIM_MAX_FUNCTION_LINES)),--max-function-lines "$(XS_GRHSIM_MAX_FUNCTION_LINES)",) \
-	--max-tu-bytes $(XS_GRHSIM_MAX_TU_BYTES) \
-	$(grhsim_cpp_switches) \
-	$(if $(filter-out 4294967296,$(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES)),--max-output-file-bytes $(XS_GRHSIM_MAX_OUTPUT_FILE_BYTES),) \
-	$(if $(strip $(XS_GRHSIM_MODEL_OUTPUT)),--emit-cpp-dir "$(abspath $(XS_GRHSIM_MODEL_OUTPUT))",) \
-	$(if $(filter 0,$(XS_GRHSIM_OVERWRITE_CPP)),--no-overwrite-emit-cpp,) \
-	$(if $(filter 1,$(WOLVRIX_GRHSIM_WAVEFORM)),--emit-waveform,) \
-	$(if $(strip $(XS_GRHSIM_DUMP_POST_CONVERSION_JSON)),--dump-post-conversion-json "$(abspath $(XS_GRHSIM_DUMP_POST_CONVERSION_JSON))",) \
-	$(if $(strip $(XS_GRHSIM_DUMP_PRE_PARTITION_JSON)),--dump-pre-partition-json "$(abspath $(XS_GRHSIM_DUMP_PRE_PARTITION_JSON))",)
-
-xs_grhsim: $(XS_GRHSIM_FILELIST_ABS) $(XS_GRHSIM_DEPS)
-	@if [ ! -f "$(XS_DIFFTEST_MACROS)" ]; then \
-		$(MAKE) --no-print-directory -B xs_rtl; \
-	fi
-	@mkdir -p "$(XS_GRHSIM_BUILD_ABS)" "$(XS_LOG_DIR_ABS)"
-	@$(eval RUN_ID := $(RUN_ID))
-	@$(eval XS_GRHSIM_LOG_FILE := $(XS_LOG_DIR_ABS)/xs_grhsim_$(RUN_ID).log)
-	@$(eval XS_GRHSIM_READ_ARGS_FILE := $(XS_GRHSIM_BUILD_ABS)/wolvrix_read_args.txt)
-	@printf '' > "$(XS_GRHSIM_LOG_FILE)"
-	@printf '' > "$(XS_GRHSIM_READ_ARGS_FILE)"
-	@printf "%s\n" $(XS_GRHSIM_INCLUDE_FLAGS) $(XS_GRHSIM_DEFINE_FLAGS) >> "$(XS_GRHSIM_READ_ARGS_FILE)"
-	@echo "[LOG] Capturing GrhSIM checkpoint output to: $(XS_GRHSIM_LOG_FILE)"
-	@set -o pipefail; { \
-		set -- $(PYTHON) "$(XS_GRHSIM_SCRIPT)" \
-			"$(XS_GRHSIM_FILELIST_ABS)" \
-			"$(XS_SIM_TOP)" \
-			"$(XS_GRHSIM_FLAT_GRH_JSON_ABS)" \
-			"$(XS_GRHSIM_JSON_ABS)" \
-			"$(XS_GRHSIM_ROUNDTRIP_JSON_ABS)" \
-			"$(XS_GRHSIM_READ_ARGS_FILE)" \
-			"$(WOLF_LOG)" \
-			$(XS_GRHSIM_FLAGS); \
-		printf '[CMD]'; printf ' %q' "$$@"; printf '\n'; \
-		"$$@"; \
-	} 2>&1 | tee -a "$(XS_GRHSIM_LOG_FILE)"; \
-	status=$$?; \
-	echo "[EXIT] xs_grhsim $$status" | tee -a "$(XS_GRHSIM_LOG_FILE)"; \
-	exit $$status
-
-xs_firrtl_grhsim: XS_GRHSIM_MODEL_OUTPUT = $(XS_FIRRTL_BUILD)/model
-xs_firrtl_grhsim: private XS_GRHSIM_PARTITION_CAPACITY = $(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),$(GRHSIM_EVENT_PARTITION_CAPACITY))
-xs_firrtl_grhsim: private XS_GRHSIM_MAX_TU_BYTES := $(XS_FIRRTL_GRHSIM_MAX_TU_BYTES)
-xs_firrtl_grhsim: private XS_GRHSIM_MAX_OUTPUT_FILE_BYTES := $(XS_FIRRTL_GRHSIM_MAX_OUTPUT_FILE_BYTES)
-xs_firrtl_grhsim: xs_firrtl_inputs xs_firrtl_pipeline_manifest $(XS_GRHSIM_DEPS)
-	@mkdir -p "$(abspath $(XS_FIRRTL_BUILD))" "$(XS_LOG_DIR_ABS)" "$(dir $(abspath $(XS_FIRRTL_STAGE_LOG)))"
-	@set -o pipefail; stage_log="$(abspath $(XS_FIRRTL_STAGE_LOG))"; \
-	read -r started_uptime unused_uptime < /proc/uptime; \
-	printf '{"scope":"run","stage":"xs-firrtl-grhsim","event":"start","time":%(%s)T}\n' -1 >> "$$stage_log" || exit $$?; \
-	XS_FIRRTL_STAGE_LOG="$$stage_log" timeout --signal=KILL "$(XS_FIRRTL_GENERATION_TIMEOUT)" $(PYTHON) "$(XS_GRHSIM_SCRIPT)" \
-		"$(abspath $(XS_FIRRTL_MANIFEST))" "$(XS_SIM_TOP)" \
-		"$(abspath $(XS_FIRRTL_BUILD))/xiangshan_flat_grh.json" \
-		"$(abspath $(XS_FIRRTL_BUILD))/xiangshan_grhsim.json" \
-		"$(abspath $(XS_FIRRTL_BUILD))/xiangshan_grhsim_roundtrip.json" \
-		"$(abspath $(XS_FIRRTL_MANIFEST))" "$(WOLF_LOG)" \
-		--sources-manifest "$(abspath $(XS_FIRRTL_MANIFEST))" \
-		--simulation-model "$(XS_FIRRTL_SIMULATION_MODEL)" \
-		$(if $(filter event-staged,$(XS_FIRRTL_SIMULATION_MODEL)),--event-staged-max-function-ops "$(GRHSIM_EMIT_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(GRHSIM_EMIT_MAX_TU_FUNCTIONS)" $(GRHSIM_EVENT_ENTRY_DISPATCH) $(call GRHSIM_PARTITION_SWITCHES,event-staged-) $(if $(strip $(GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES)),--event-staged-segment-large-supernodes "$(GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES)"),) \
-		--clock-port "$(XS_FIRRTL_CLOCK_PORT)" --reset-port "$(XS_FIRRTL_RESET_PORT)" \
-		$(if $(strip $(XS_FIRRTL_FLATTEN_THREADS)),--flatten-threads "$(XS_FIRRTL_FLATTEN_THREADS)",) \
-		$(XS_GRHSIM_FLAGS) \
-		2>&1 | tee "$(XS_LOG_DIR_ABS)/xs_firrtl_grhsim_$(RUN_ID).log"; \
-	pipeline_status=("$$?" "$${PIPESTATUS[@]}"); \
-	status=$${pipeline_status[0]}; command_status=$${pipeline_status[1]}; tee_status=$${pipeline_status[2]}; \
-	read -r ended_uptime unused_uptime < /proc/uptime; \
-	elapsed_s=$$(awk -v start="$$started_uptime" -v end="$$ended_uptime" 'BEGIN {printf "%.2f", end-start}'); \
-	termination_reason=exit; \
-	if [ "$$command_status" -eq 137 ]; then termination_reason=timeout-or-sigkill; \
-	elif [ "$$command_status" -eq 124 ]; then termination_reason=timeout; fi; \
-	journal_status=0; \
-	printf '{"scope":"run","stage":"xs-firrtl-grhsim","event":"exit","time":%(%s)T,"exit_status":%s,"command_exit_status":%s,"tee_exit_status":%s,"elapsed_s":%s,"termination_reason":"%s"}\n' \
-		-1 "$$status" "$$command_status" "$$tee_status" "$$elapsed_s" "$$termination_reason" >> "$$stage_log" || journal_status=$$?; \
-	if [ "$$status" -eq 0 ] && [ "$$journal_status" -ne 0 ]; then status=$$journal_status; fi; \
-	exit "$$status"
-
-# Canonical FIRRTL-to-GrhSIM entry point.  Keep the historical underscore
-# target above as the implementation for scripts that still invoke it, while
-# exposing the hyphenated name used by the documented F24 pipeline.
-xs-firrtl-grhsim: xs_firrtl_grhsim
-
-.PHONY: xs_firrtl_resource_capped test_resource_capped test_resource_capped_systemd
-xs_firrtl_resource_capped:
-	+$(if $(filter single-clock,$(XS_FIRRTL_SIMULATION_MODEL)),CMAKE_BUILD_PARALLEL_LEVEL="$(XS_VM_BUILD_JOBS)",) \
-		$(PYTHON) scripts/run_resource_capped.py \
-		--memory-max-bytes "$(XS_FIRRTL_MEMORY_MAX_BYTES)" \
-		--managed-oom-preference "$(XS_FIRRTL_MANAGED_OOM_PREFERENCE)" \
-		$(if $(strip $(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)),--pressure-percent "$(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)" --pressure-seconds "$(XS_FIRRTL_MEMORY_PRESSURE_SECONDS)",) \
-		$(if $(strip $(XS_FIRRTL_RUNTIME_MAX_SECONDS)),--runtime-max-seconds "$(XS_FIRRTL_RUNTIME_MAX_SECONDS)",) \
-		--output "$(abspath $(XS_FIRRTL_RESOURCE_REPORT))" \
-		-- $(MAKE) --no-print-directory -j1 $(XS_FIRRTL_CAPPED_TARGET)
+.PHONY: test_resource_capped test_resource_capped_systemd
+LLVM_PROFDATA ?= llvm-profdata
 
 test_resource_capped:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s scripts -p test_resource_capped.py
@@ -4048,70 +2746,18 @@ test_resource_capped_systemd:
 	+PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/run_resource_capped.py \
 		--memory-max-bytes 67108864 --runtime-max-seconds 10 \
 		--managed-oom-preference omit \
-		$(if $(strip $(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)),--pressure-percent "$(XS_FIRRTL_MEMORY_PRESSURE_PERCENT)" --pressure-seconds "$(XS_FIRRTL_MEMORY_PRESSURE_SECONDS)",) \
 		--output "$(abspath $(RESOURCE_CAPPED_SMOKE_DIR))/resources.json" -- /usr/bin/true
 
-xs_firrtl_grhsim_emu: check_xs_firrtl_compile_budget xs_firrtl_harness_inputs
-	@$(MAKE) --no-print-directory xs_firrtl_grhsim \
-		XS_FIRRTL_INCLUDE_DIRS="$(abspath $(XS_FIRRTL_HARNESS_INPUTS))/generated-src $(XS_FIRRTL_INCLUDE_DIRS)"
-	@$(MAKE) --no-print-directory xs_firrtl_grhsim_build_emu XS_FIRRTL_HARNESS_REFRESH=0
+XS_REPCUT_INPUT ?=
+XS_REPCUT_WORK ?= $(XS_WORK_BASE)/repcut
+.PHONY: xs_verilator_repcut
+xs_verilator_repcut: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
+	@test -n "$(XS_REPCUT_INPUT)" || { echo "Set XS_REPCUT_INPUT to a SimTop GRH JSON file"; exit 1; }
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/wolvrix_xs_repcut.py \
+		"$(abspath $(XS_REPCUT_INPUT))" "$(abspath $(XS_REPCUT_WORK))/partitioned.json" \
+		"$(abspath $(XS_REPCUT_WORK))/partition" "$(WOLF_LOG)" "$(abspath $(XS_REPCUT_WORK))/package"
 
-check_xs_firrtl_compile_budget:
-	@budget="$(XS_FIRRTL_COMPILE_TIMEOUT)"; \
-	if [[ ! "$$budget" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([smhd])?$$ ]] || \
-		! awk -v budget="$$budget" 'BEGIN {exit !(budget+0 > 0)}'; then \
-		echo "[FAIL] Set XS_FIRRTL_COMPILE_TIMEOUT to a positive duration from the same-input GSIM C++ compile baseline (maximum 1.1x); generation timing is not a compile budget"; \
-		exit 2; \
-	fi
-
-# Model and harness compilers share the outer jobserver. An explicit nested
-# model -j would otherwise create a second, independent pool of compile jobs.
-xs_firrtl_grhsim_build_emu: check_xs_firrtl_compile_budget xs_firrtl_harness_inputs
-	@mkdir -p "$(XS_LOG_DIR_ABS)" "$(dir $(abspath $(XS_FIRRTL_STAGE_LOG)))"
-	@set -o pipefail; stage_log="$(abspath $(XS_FIRRTL_STAGE_LOG))"; \
-	read -r started_uptime unused_uptime < /proc/uptime; \
-	printf '{"scope":"run","stage":"compile-grhsim-cpp","event":"start","time":%(%s)T}\n' -1 >> "$$stage_log" || exit $$?; \
-	timeout --signal=KILL "$(XS_FIRRTL_COMPILE_TIMEOUT)" $(MAKE) --no-print-directory \
-		$(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) _xs_grhsim_build_emu \
-		XS_GRHSIM_BUILD="$(abspath $(XS_FIRRTL_BUILD))" XS_GRHSIM_EMIT_CPP_DIR="$(abspath $(XS_FIRRTL_BUILD))/model" \
-		XS_DIFFTEST_GEN_DIR="$(abspath $(XS_FIRRTL_HARNESS_INPUTS))/generated-src" \
-		THIS_MAKEFILE="$(abspath $(XS_FIRRTL_HARNESS_INPUTS))/build-identity.json" \
-		GRHSIM_MODEL_MAKE_J= \
-		EMU_THREADS=0 EMU_OPTIMIZE="-std=c++20 -O3 -march=native -fno-strict-aliasing" \
-		2>&1 | tee "$(XS_LOG_DIR_ABS)/xs_firrtl_compile_$(RUN_ID).log"; \
-	pipeline_status=("$$?" "$${PIPESTATUS[@]}"); \
-	status=$${pipeline_status[0]}; command_status=$${pipeline_status[1]}; tee_status=$${pipeline_status[2]}; \
-	read -r ended_uptime unused_uptime < /proc/uptime; \
-	elapsed_s=$$(awk -v start="$$started_uptime" -v end="$$ended_uptime" 'BEGIN {printf "%.2f", end-start}'); \
-	termination_reason=exit; \
-	if [ "$$command_status" -eq 137 ]; then termination_reason=timeout-or-sigkill; \
-	elif [ "$$command_status" -eq 124 ]; then termination_reason=timeout; fi; \
-	journal_status=0; \
-	printf '{"scope":"run","stage":"compile-grhsim-cpp","event":"exit","time":%(%s)T,"exit_status":%s,"command_exit_status":%s,"tee_exit_status":%s,"elapsed_s":%s,"termination_reason":"%s"}\n' \
-		-1 "$$status" "$$command_status" "$$tee_status" "$$elapsed_s" "$$termination_reason" >> "$$stage_log" || journal_status=$$?; \
-	if [ "$$status" -eq 0 ] && [ "$$journal_status" -ne 0 ]; then status=$$journal_status; fi; \
-	exit "$$status"
-
-run_xs_firrtl_grhsim_emu:
-	@$(MAKE) --no-print-directory _run_xs_grhsim_emu XS_GRHSIM_BUILD="$(abspath $(XS_FIRRTL_BUILD))"
-
-
-.PHONY: clean_xs_grhsim clean_xs_rtl clean_xs_retired xs_grhsim_reemit xs_grhsim_emu xs_grhsim_build_emu
-clean_xs_retired:
-	@echo "[CLEAN] Retired scalar XiangShan RTL/models and legacy wolf/repcut outputs"
-	@rm -rf -- "$(REPO_ROOT)/build/xs/rtl" "$(REPO_ROOT)/build/xs/grhsim" \
-		"$(REPO_ROOT)/build/xs/wolf" \
-		"$(REPO_ROOT)/build/xs/repcut" "$(REPO_ROOT)/ptmp/grhsim-active8" \
-		"$(REPO_ROOT)/ptmp/grhsim-active8-verify" "$(REPO_ROOT)/ptmp/xs/wolf"
-
-clean_xs_grhsim:
-	@case "$(XS_GRHSIM_BUILD_ABS)" in \
-		"$(REPO_ROOT)/ptmp/"?*|"$(REPO_ROOT)/build/"?*) ;; \
-		*) echo "[FAIL] Refusing to clean outside repository build/ptmp directories"; exit 1 ;; \
-	esac
-	@echo "[CLEAN] $(XS_GRHSIM_BUILD_ABS)"
-	@rm -rf -- "$(XS_GRHSIM_BUILD_ABS)"
-
+.PHONY: clean_xs_rtl
 clean_xs_rtl:
 	@case "$(XS_RTL_BUILD_ABS)" in \
 		"$(REPO_ROOT)/ptmp/"?*|"$(REPO_ROOT)/build/"?*) ;; \
@@ -4119,103 +2765,6 @@ clean_xs_rtl:
 	esac
 	@echo "[CLEAN] $(XS_RTL_BUILD_ABS)"
 	@rm -rf -- "$(XS_RTL_BUILD_ABS)"
-
-xs_grhsim_reemit: check_xs_aggregate_rtl
-	@$(PYTHON) scripts/reemit_grhsim.py \
-		--model "$(XS_GRHSIM_JSON_ABS)" --flow "$(XS_GRHSIM_BUILD_ABS)" \
-		--overwrite \
-		$(if $(strip $(XS_GRHSIM_MAX_FUNCTION_LINES)),--max-function-lines "$(XS_GRHSIM_MAX_FUNCTION_LINES)",) \
-		--max-tu-bytes "$(XS_GRHSIM_MAX_TU_BYTES)" \
-		$(grhsim_cpp_switches) \
-		$(if $(filter 1,$(WOLVRIX_GRHSIM_WAVEFORM)),--emit-waveform,)
-
-xs_grhsim_emu: xs_grhsim
-	@$(MAKE) --no-print-directory xs_grhsim_build_emu
-
-# Match the accepted aggregate benchmarks on the build host without extra flags.
-xs_grhsim_build_emu: check_xs_aggregate_rtl
-	@$(MAKE) --no-print-directory _xs_grhsim_build_emu
-
-.PHONY: _xs_grhsim_build_emu _run_xs_grhsim_emu
-_xs_grhsim_build_emu:
-	@test -n "$(XS_GRHSIM_EMIT_CPP_DIR)" && test -f "$(XS_GRHSIM_EMIT_CPP_DIR)/Makefile" || { echo "[FAIL] Generate the GrhSIM C++ model before build-only emu"; exit 1; }
-	@echo "[RUN] Building XiangShan emu with the GrhSIM generated model..."
-	@NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT)/difftest emu \
-		BUILD_DIR=$(XS_GRHSIM_BUILD_ABS)/emu \
-		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
-		NUM_CORES=$(XS_NUM_CORES) \
-		WITH_CHISELDB=$(XS_WITH_CHISELDB) \
-		WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) \
-		VM_BUILD_JOBS=$(if $(VM_BUILD_JOBS),$(VM_BUILD_JOBS),$(XS_VM_BUILD_JOBS)) \
-		GRHSIM=1 \
-		GRHSIM_MODEL_DIR=$(abspath $(XS_GRHSIM_EMIT_CPP_DIR)) \
-		GRHSIM_MODEL_CXXFLAGS="-std=c++20 -O3 -march=native -fno-strict-aliasing -DWOLVRIX_GRHSIM_PERF=$(WOLVRIX_GRHSIM_PERF) -DWOLVRIX_GRHSIM_SN_TIMING=$(WOLVRIX_GRHSIM_SN_TIMING)" \
-		WOLVRIX_GRHSIM_WAVEFORM=$(WOLVRIX_GRHSIM_WAVEFORM)
-
-# Compiler PGO for the GrhSIM emu: three-phase build (instrument, train on the
-# production workload with difftest on, profile-use rebuild). Emitted sources are
-# untouched; only compile/link flags change. The emu toolchain is clang (difftest
-# default), so the flags use LLVM IR PGO: phase 2 writes raw profiles under
-# XS_GRHSIM_PGO_DIR, llvm-profdata merges them, phase 3 consumes the
-# merged .profdata. The PGO dir is wiped on every build, keeping the flow
-# self-contained.
-XS_GRHSIM_PGO_JOBS ?= $(if $(VM_BUILD_JOBS),$(VM_BUILD_JOBS),$(XS_VM_BUILD_JOBS))
-XS_GRHSIM_PGO_DIR ?= $(XS_GRHSIM_BUILD_ABS)/pgo
-LLVM_PROFDATA ?= llvm-profdata
-
-.PHONY: xs_grhsim_emu_pgo xs_grhsim_build_emu_pgo
-xs_grhsim_emu_pgo: xs_grhsim
-	@$(MAKE) --no-print-directory xs_grhsim_build_emu_pgo
-
-xs_grhsim_build_emu_pgo: check_xs_aggregate_rtl
-	@test -n "$(XS_GRHSIM_EMIT_CPP_DIR)" && test -f "$(XS_GRHSIM_EMIT_CPP_DIR)/Makefile" || { echo "[FAIL] Generate the GrhSIM C++ model before PGO emu build"; exit 1; }
-	@command -v "$(LLVM_PROFDATA)" >/dev/null || { echo "[FAIL] llvm-profdata not found (set LLVM_PROFDATA)"; exit 1; }
-	@echo "[RUN] PGO phase 1/3: instrumented emu build (model + harness)"
-	@rm -rf "$(XS_GRHSIM_PGO_DIR)" && mkdir -p "$(XS_GRHSIM_PGO_DIR)"
-	@rm -f "$(XS_GRHSIM_EMIT_CPP_DIR)"/*.o "$(XS_GRHSIM_EMIT_CPP_DIR)"/libgrhsim_*.a
-	@if [ -d "$(XS_GRHSIM_BUILD_ABS)/emu/grhsim-compile" ]; then \
-		find "$(XS_GRHSIM_BUILD_ABS)/emu/grhsim-compile" -name '*.o' -delete; \
-		rm -f "$(XS_GRHSIM_BUILD_ABS)/emu/grhsim-compile/emu"; \
-	fi
-	@NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT)/difftest emu \
-		BUILD_DIR=$(XS_GRHSIM_BUILD_ABS)/emu \
-		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
-		NUM_CORES=$(XS_NUM_CORES) \
-		WITH_CHISELDB=$(XS_WITH_CHISELDB) \
-		WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) \
-		VM_BUILD_JOBS=$(XS_GRHSIM_PGO_JOBS) \
-		GRHSIM=1 \
-		GRHSIM_MODEL_DIR=$(abspath $(XS_GRHSIM_EMIT_CPP_DIR)) \
-		GRHSIM_MODEL_CXXFLAGS="-std=c++20 -O3 -fprofile-generate" \
-		PGO_CFLAGS="-fprofile-generate" \
-		PGO_LDFLAGS="-fprofile-generate" \
-		WOLVRIX_GRHSIM_WAVEFORM=$(WOLVRIX_GRHSIM_WAVEFORM)
-	@echo "[RUN] PGO phase 2/3: training run (difftest on, production run flags)"
-	@cd "$(XS_GRHSIM_BUILD_ABS)/emu" && LLVM_PROFILE_FILE="$(XS_GRHSIM_PGO_DIR)/train-%p.profraw" \
-		EMU_PROGRESS_EVERY_CYCLES="$(XS_PROGRESS_EVERY_CYCLES)" $(XS_EMU_PREFIX) ./emu \
-		-i $(XS_ROOT_ABS)/ready-to-run/coremark-2-iteration.bin \
-		--diff $(XS_ROOT_ABS)/ready-to-run/riscv64-nemu-interpreter-so \
-		-b $(XS_LOG_BEGIN) -e $(XS_LOG_END) \
-		$(if $(filter-out 0,$(XS_SIM_MAX_CYCLE)),-C $(XS_SIM_MAX_CYCLE),)
-	@echo "[RUN] PGO phase 2/3: merge profiles with $(LLVM_PROFDATA)"
-	@"$(LLVM_PROFDATA)" merge -output="$(XS_GRHSIM_PGO_DIR)/code.profdata" "$(XS_GRHSIM_PGO_DIR)"/*.profraw
-	@echo "[RUN] PGO phase 3/3: profile-use rebuild"
-	@rm -f "$(XS_GRHSIM_EMIT_CPP_DIR)"/*.o "$(XS_GRHSIM_EMIT_CPP_DIR)"/libgrhsim_*.a
-	@find "$(XS_GRHSIM_BUILD_ABS)/emu/grhsim-compile" -name '*.o' -delete
-	@rm -f "$(XS_GRHSIM_BUILD_ABS)/emu/grhsim-compile/emu"
-	@NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT)/difftest emu \
-		BUILD_DIR=$(XS_GRHSIM_BUILD_ABS)/emu \
-		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
-		NUM_CORES=$(XS_NUM_CORES) \
-		WITH_CHISELDB=$(XS_WITH_CHISELDB) \
-		WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) \
-		VM_BUILD_JOBS=$(XS_GRHSIM_PGO_JOBS) \
-		GRHSIM=1 \
-		GRHSIM_MODEL_DIR=$(abspath $(XS_GRHSIM_EMIT_CPP_DIR)) \
-		GRHSIM_MODEL_CXXFLAGS="-std=c++20 -O3 -fprofile-use=$(XS_GRHSIM_PGO_DIR)/code.profdata" \
-		PGO_CFLAGS="-fprofile-use=$(XS_GRHSIM_PGO_DIR)/code.profdata" \
-		PGO_LDFLAGS="-fprofile-use=$(XS_GRHSIM_PGO_DIR)/code.profdata" \
-		WOLVRIX_GRHSIM_WAVEFORM=$(WOLVRIX_GRHSIM_WAVEFORM)
 
 xs_ref_emu: check_xs_ref_rtl
 	@if [ ! -f "$(XS_DIFFTEST_MACROS)" ]; then \
@@ -4228,7 +2777,7 @@ xs_ref_emu: check_xs_ref_rtl
 	@echo "[LOG] Capturing build output to: $(XS_BUILD_LOG_FILE)"
 	@printf '' > "$(XS_BUILD_LOG_FILE)"
 	@echo "[CMD] NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT)/difftest emu BUILD_DIR=$(XS_REF_BUILD_ABS) GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) RTL_DIR=$(XS_REF_RTL_DIR_ABS) SIM_TOP_V=$(XS_REF_SIM_TOP_V) NUM_CORES=$(XS_NUM_CORES) RTL_SUFFIX=$(XS_RTL_SUFFIX) VM_BUILD_JOBS=$(XS_VM_BUILD_JOBS) WITH_CHISELDB=$(XS_WITH_CHISELDB) WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) $(if $(filter 1,$(XS_WAVEFORM)),EMU_TRACE=fst,)" | tee -a "$(XS_BUILD_LOG_FILE)"
-	@set -o pipefail; NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT)/difftest emu \
+	@$(if $(MAKE_DRY_RUN),exit 0;) set -o pipefail; NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) -C $(XS_ROOT)/difftest emu \
 		BUILD_DIR=$(XS_REF_BUILD_ABS) \
 		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
 		GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
@@ -4254,7 +2803,7 @@ xs_gsim_emu: xs_gsim_rtl
 	@echo "[LOG] Capturing build output to: $(XS_BUILD_LOG_FILE)"
 	@printf '' > "$(XS_BUILD_LOG_FILE)"
 	@echo "[CMD] NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu BUILD_DIR=$(XS_GSIM_BUILD_ABS) GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) RTL_DIR=$(XS_RTL_DIR_ABS) SIM_TOP_V=$(XS_SIM_TOP_V) NUM_CORES=$(XS_NUM_CORES) RTL_SUFFIX=$(XS_RTL_SUFFIX) EMU_THREADS=$(XS_EMU_THREADS) VM_BUILD_JOBS=$(XS_VM_BUILD_JOBS) EMU_RANDOMIZE=0 WITH_CHISELDB=$(XS_WITH_CHISELDB) WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) GSIM=1 GSIM_BIN=$(XS_GSIM_BIN)" | tee -a "$(XS_BUILD_LOG_FILE)"
-	NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu \
+	$(if $(MAKE_DRY_RUN),exit 0;) NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu \
 		BUILD_DIR=$(XS_GSIM_BUILD_ABS) \
 		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
 		GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
@@ -4274,8 +2823,7 @@ xs_gsim_emu: xs_gsim_rtl
 # Compiler PGO for the gsim emu, through the difftest gsim.mk three-phase flow
 # (instrumented build -> training run on the production workload with difftest
 # on -> profile-use rebuild). The toolchain is clang (gsim.mk GSIM_CXX), so the
-# flow is LLVM IR PGO; PGO_BOLT=0 keeps the technique matched with the GrhSIM
-# emu PGO build (llvm-bolt stays an orthogonal lever on both sides). The build
+# flow is LLVM IR PGO with PGO_BOLT=0. The build
 # goes to XS_GSIM_PGO_BUILD so the archived non-PGO emu under XS_GSIM_BUILD
 # stays intact for A/B. Run it with: run_xs_gsim_emu XS_GSIM_BUILD=build/xs/gsim-pgo
 xs_gsim_emu_pgo: xs_gsim_rtl
@@ -4290,7 +2838,7 @@ xs_gsim_emu_pgo: xs_gsim_rtl
 	@echo "[LOG] Capturing build output to: $(XS_BUILD_LOG_FILE)"
 	@printf '' > "$(XS_BUILD_LOG_FILE)"
 	@echo "[CMD] NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu BUILD_DIR=$(XS_GSIM_PGO_BUILD_ABS) GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) RTL_DIR=$(XS_RTL_DIR_ABS) SIM_TOP_V=$(XS_SIM_TOP_V) NUM_CORES=$(XS_NUM_CORES) RTL_SUFFIX=$(XS_RTL_SUFFIX) EMU_THREADS=$(XS_EMU_THREADS) VM_BUILD_JOBS=$(XS_VM_BUILD_JOBS) EMU_RANDOMIZE=0 WITH_CHISELDB=$(XS_WITH_CHISELDB) WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) GSIM=1 GSIM_BIN=$(XS_GSIM_BIN) PGO_WORKLOAD=$(XS_ROOT_ABS)/ready-to-run/coremark-2-iteration.bin PGO_MAX_CYCLE=$(if $(filter-out 0,$(XS_SIM_MAX_CYCLE)),$(XS_SIM_MAX_CYCLE),100000) PGO_EMU_ARGS=\"--diff $(XS_ROOT_ABS)/ready-to-run/riscv64-nemu-interpreter-so -b $(XS_LOG_BEGIN) -e $(XS_LOG_END) $(XS_RAM_TRACE_ARGS)\" PGO_BOLT=0 LLVM_PROFDATA=$(LLVM_PROFDATA)" | tee -a "$(XS_BUILD_LOG_FILE)"
-	NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu \
+	$(if $(MAKE_DRY_RUN),exit 0;) NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu \
 		BUILD_DIR=$(XS_GSIM_PGO_BUILD_ABS) \
 		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
 		GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
@@ -4334,7 +2882,7 @@ xs_gsim_emu_rtprof: xs_gsim_rtl
 	@echo "[LOG] Capturing build output to: $(XS_BUILD_LOG_FILE)"
 	@printf '' > "$(XS_BUILD_LOG_FILE)"
 	@echo "[CMD] NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu BUILD_DIR=$(XS_GSIM_RTPROF_BUILD_ABS) GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) RTL_DIR=$(XS_RTL_DIR_ABS) SIM_TOP_V=$(XS_SIM_TOP_V) NUM_CORES=$(XS_NUM_CORES) RTL_SUFFIX=$(XS_RTL_SUFFIX) EMU_THREADS=$(XS_EMU_THREADS) VM_BUILD_JOBS=$(XS_VM_BUILD_JOBS) EMU_RANDOMIZE=0 WITH_CHISELDB=$(XS_WITH_CHISELDB) WITH_CONSTANTIN=$(XS_WITH_CONSTANTIN) GSIM=1 GSIM_BIN=$(XS_GSIM_BIN) GSIM_EMIT_RUNTIME_PROFILE=1" | tee -a "$(XS_BUILD_LOG_FILE)"
-	NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu \
+	$(if $(MAKE_DRY_RUN),exit 0;) NOOP_HOME=$(XS_NOOP_HOME) $(MAKE) $(if $(strip $(XS_VM_BUILD_JOBS)),-j $(XS_VM_BUILD_JOBS),) -C $(XS_ROOT)/difftest emu \
 		BUILD_DIR=$(XS_GSIM_RTPROF_BUILD_ABS) \
 		GEN_CSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
 		GEN_VSRC_DIR=$(XS_DIFFTEST_GEN_DIR_ABS) \
@@ -4434,123 +2982,10 @@ run_xs_gsim_emu: check_xs_aggregate_rtl
 			$(if $(filter 1,$(XS_COMMIT_TRACE)),--dump-commit-trace,) \
 			2>&1 | tee "$$GSIM_LOG"
 
-.PHONY: run_xs_grhsim_emu
-run_xs_grhsim_emu: check_xs_aggregate_rtl
-	@$(MAKE) --no-print-directory _run_xs_grhsim_emu
-
-_run_xs_grhsim_emu:
-	@test -x "$(XS_GRHSIM_BUILD_ABS)/emu/emu" || { echo "[FAIL] Build the GrhSIM emu before running"; exit 1; }
-	@if { [ "$(XS_WAVEFORM)" != "0" ] || [ -n "$(XS_WAVEFORM_PATH)" ]; } && [ "$(WOLVRIX_GRHSIM_WAVEFORM)" != "1" ]; then \
-		echo "[FAIL] xs grhsim: runtime waveform requested, but model was emitted without waveform support; rebuild with WOLVRIX_GRHSIM_WAVEFORM=1"; \
-		exit 1; \
-	fi
-	@set -o pipefail; \
-	RUN_ID="$(if $(RUN_ID),$(RUN_ID),$$(date +%Y%m%d_%H%M%S))"; \
-	LOG_DIR="$(XS_LOG_DIR_ABS)"; \
-	GRHSIM_LOG="$$LOG_DIR/xs_grhsim_$${RUN_ID}.log"; \
-	GRHSIM_WAVEFORM="$(if $(XS_WAVEFORM_PATH_ABS),$(XS_WAVEFORM_PATH_ABS),$(XS_WAVEFORM_DIR_ABS)/xs_grhsim_$${RUN_ID}.fst)"; \
-	mkdir -p "$$LOG_DIR" "$$(dirname "$$GRHSIM_WAVEFORM")"; \
-	printf '' > "$$GRHSIM_LOG"; \
-		echo "[RUN] xs grhsim emu"; \
-		echo "[RUN] XS_SIM_MAX_CYCLE=$(XS_SIM_MAX_CYCLE) XS_WAVEFORM=$(XS_WAVEFORM) XS_WAVEFORM_FULL=$(XS_WAVEFORM_FULL) XS_COMMIT_TRACE=$(XS_COMMIT_TRACE) XS_PROGRESS_EVERY_CYCLES=$(XS_PROGRESS_EVERY_CYCLES) XS_LOG_BEGIN=$(XS_LOG_BEGIN) XS_LOG_END=$(XS_LOG_END) XS_WAVEFORM_PATH=$(if $(XS_WAVEFORM_PATH_ABS),$(XS_WAVEFORM_PATH_ABS),)"; \
-		echo "[LOG] grhsim: $$GRHSIM_LOG"; \
-		if [ "$(XS_WAVEFORM)" = "1" ] || [ -n "$(XS_WAVEFORM_PATH)" ]; then \
-			echo "[WAVEFORM] grhsim: $$GRHSIM_WAVEFORM"; \
-		fi; \
-		echo "[CMD] cd $(XS_GRHSIM_BUILD_ABS)/emu && EMU_PROGRESS_EVERY_CYCLES=$(XS_PROGRESS_EVERY_CYCLES) $(XS_EMU_PREFIX) ./emu -i $(XS_ROOT_ABS)/ready-to-run/coremark-2-iteration.bin $(XS_EMU_DIFF_ARGS) -b $(XS_LOG_BEGIN) -e $(XS_LOG_END) $(if $(filter-out 0,$(XS_SIM_MAX_CYCLE)),-C $(XS_SIM_MAX_CYCLE),) $(XS_RAM_TRACE_ARGS) $(if $(filter 1,$(XS_COMMIT_TRACE)),--dump-commit-trace,) $(if $(filter 1,$(XS_WAVEFORM))$(XS_WAVEFORM_PATH),$(if $(filter 1,$(XS_WAVEFORM_FULL)),--dump-wave-full,--dump-wave),) $(if $(filter 1,$(XS_WAVEFORM))$(XS_WAVEFORM_PATH),--wave-path $$GRHSIM_WAVEFORM,)"; \
-		cd $(XS_GRHSIM_BUILD_ABS)/emu && EMU_PROGRESS_EVERY_CYCLES="$(XS_PROGRESS_EVERY_CYCLES)" $(XS_EMU_PREFIX) ./emu \
-			-i $(XS_ROOT_ABS)/ready-to-run/coremark-2-iteration.bin \
-			$(XS_EMU_DIFF_ARGS) \
-			-b $(XS_LOG_BEGIN) -e $(XS_LOG_END) \
-			$(if $(filter-out 0,$(XS_SIM_MAX_CYCLE)),-C $(XS_SIM_MAX_CYCLE),) \
-			$(XS_RAM_TRACE_ARGS) \
-			$(if $(filter 1,$(XS_COMMIT_TRACE)),--dump-commit-trace,) \
-			$(if $(filter 1,$(XS_WAVEFORM))$(XS_WAVEFORM_PATH),$(if $(filter 1,$(XS_WAVEFORM_FULL)),--dump-wave-full,--dump-wave),) \
-			$(if $(filter 1,$(XS_WAVEFORM))$(XS_WAVEFORM_PATH),--wave-path $$GRHSIM_WAVEFORM,) \
-		2>&1 | tee "$$GRHSIM_LOG"
-
 clean:
 	@rm -rf build
 	@rm -rf $(C910_WORK_DIR)
 	@rm -rf $(XS_ROOT)/build
-
-
-# ---- grhsim-perf-opt goal protocol (separate from legacy benchmark gates) ----
-GRHSIM_SEARCH_BUILD ?=
-GRHSIM_SEARCH_OLD ?=
-GRHSIM_SEARCH_NEW ?=
-GRHSIM_SEARCH_OUTPUT ?=
-GRHSIM_SEARCH_THRESHOLD ?= 10
-GRHSIM_SEARCH_MAX_NEW_HOST_MS ?=
-GRHSIM_SEARCH_JOBS ?= 32
-GRHSIM_SEARCH_CPU ?= 2
-GRHSIM_SEARCH_MAKE_ARGS ?=
-
-.PHONY: grhsim_perf_search_build grhsim_perf_search_bench test_grhsim_perf_search
-grhsim_perf_search_build:
-	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_perf_search.py build \
-		--output "$(GRHSIM_SEARCH_BUILD)" --jobs "$(GRHSIM_SEARCH_JOBS)" \
-		--rtl "$(XS_RTL_DIR_ABS)" $(GRHSIM_SEARCH_MAKE_ARGS)
-
-grhsim_perf_search_bench:
-	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_perf_search.py benchmark \
-		--old "$(GRHSIM_SEARCH_OLD)" --new "$(GRHSIM_SEARCH_NEW)" \
-		--output "$(GRHSIM_SEARCH_OUTPUT)" --threshold "$(GRHSIM_SEARCH_THRESHOLD)" \
-		--cpu "$(GRHSIM_SEARCH_CPU)" --rtl "$(XS_RTL_DIR_ABS)" \
-		$(if $(strip $(GRHSIM_SEARCH_MAX_NEW_HOST_MS)),--max-new-host-ms "$(GRHSIM_SEARCH_MAX_NEW_HOST_MS)")
-
-test_grhsim_perf_search:
-	@mkdir -p ptmp/grhsim-perf-search-tests
-	@set -o pipefail; PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover \
-		-s scripts -p test_grhsim_perf_search.py -v \
-		2>&1 | tee ptmp/grhsim-perf-search-tests/unittest.log
-
-GRHSIM_NONSINK_MODEL ?=
-GRHSIM_NONSINK_OUTPUT ?=
-.PHONY: analyze_grhsim_nonsink_publications
-analyze_grhsim_nonsink_publications:
-	@test -n "$(GRHSIM_NONSINK_MODEL)" -a -n "$(GRHSIM_NONSINK_OUTPUT)" || { echo "Set GRHSIM_NONSINK_MODEL and GRHSIM_NONSINK_OUTPUT"; exit 1; }
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_nonsink_publication_stats.py \
-		--model "$(GRHSIM_NONSINK_MODEL)" --output "$(GRHSIM_NONSINK_OUTPUT)"
-
-GRHSIM_LAZY_SELECT_MODEL ?= ptmp/grhsim-perf-opt/NO00002-v1/model
-GRHSIM_LAZY_SELECT_PROFILE ?= ptmp/grhsim-perf-opt/NO00003-baseline-profile/summary.json
-GRHSIM_LAZY_SELECT_OUTPUT ?= ptmp/grhsim-perf-opt/NO00004-lazy-analysis/summary.json
-GRHSIM_LAZY_SELECT_ARGS ?=
-.PHONY: analyze_grhsim_lazy_select
-analyze_grhsim_lazy_select:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/grhsim_lazy_select_stats.py \
-		--model "$(GRHSIM_LAZY_SELECT_MODEL)" --profile "$(GRHSIM_LAZY_SELECT_PROFILE)" \
-		--output "$(GRHSIM_LAZY_SELECT_OUTPUT)" $(GRHSIM_LAZY_SELECT_ARGS)
-
-# Lossless storage for IR snapshots of failed, retired performance candidates.
-# Keep the active NO00002 baseline and every binary/source/log unchanged.
-GRHSIM_FAILED_IR_NODE ?=
-.PHONY: archive_grhsim_perf_failed_ir restore_grhsim_perf_failed_ir
-archive_grhsim_perf_failed_ir:
-	@case "$(GRHSIM_FAILED_IR_NODE)" in NO00003|NO00004) ;; *) echo "Select a retired NO00003 or NO00004 node"; exit 1;; esac
-	@rg -q '^\| 当前阶段 \| 失败' "pdocs/grhsim-perf-opt/$(GRHSIM_FAILED_IR_NODE).md"
-	@set -euo pipefail; task_dir="$(CURDIR)/ptmp/grhsim-perf-opt/$(GRHSIM_FAILED_IR_NODE)-v1"; \
-	for snapshot in xiangshan_flat_grh.json xiangshan_grhsim.json; do \
-		task_file="$$task_dir/$$snapshot"; \
-		if [ -f "$$task_file" ]; then sha256sum "$$task_file" > "$$task_file.archive.sha256"; fi; \
-		test -s "$$task_file.archive.sha256"; \
-		if [ ! -f "$$task_file.zst" ]; then zstd -q -T4 -3 --check --keep "$$task_file"; fi; \
-		task_expected=$$(cut -d ' ' -f 1 "$$task_file.archive.sha256"); \
-		task_actual=$$(zstd -q -d -c "$$task_file.zst" | sha256sum | cut -d ' ' -f 1); \
-		test "$$task_actual" = "$$task_expected"; \
-		if [ -f "$$task_file" ]; then rm -- "$$task_file"; fi; \
-		printf 'Archived and verified %s\n' "$$snapshot"; \
-	done
-
-restore_grhsim_perf_failed_ir:
-	@case "$(GRHSIM_FAILED_IR_NODE)" in NO00003|NO00004) ;; *) echo "Select a retired NO00003 or NO00004 node"; exit 1;; esac
-	@set -euo pipefail; task_dir="$(CURDIR)/ptmp/grhsim-perf-opt/$(GRHSIM_FAILED_IR_NODE)-v1"; \
-	for snapshot in xiangshan_flat_grh.json xiangshan_grhsim.json; do \
-		task_file="$$task_dir/$$snapshot"; \
-		if [ ! -f "$$task_file" ]; then zstd -q -d --keep "$$task_file.zst"; fi; \
-		sha256sum --check "$$task_file.archive.sha256"; \
-	done
 
 F29_COLLISION_NAMES ?= $(F29_FULL_WORK)/node-names-v2
 F29_COLLISION_EVIDENCE ?= $(F29_FULL_WORK)/unmatched-analysis/evidence.sqlite
@@ -4566,17 +3001,3 @@ analyze_f29_name_collisions:
 		--classification "$(abspath $(F29_COLLISION_CLASSIFICATION))" \
 		--unmatched-reasons "$(abspath $(F29_COLLISION_REASONS))" \
 		--output "$(abspath $(F29_COLLISION_WORK))" 2>&1 | tee "$(abspath $(F29_COLLISION_WORK))/analysis.log"
-
-include $(REPO_ROOT)/scripts/grhsim/simplify.mk
-include $(REPO_ROOT)/scripts/grhsim/partition.mk
-include $(REPO_ROOT)/scripts/grhsim/emit.mk
-include $(REPO_ROOT)/scripts/grhsim/runtime.mk
-include $(REPO_ROOT)/scripts/grhsim/replay.mk
-include $(REPO_ROOT)/scripts/grhsim/reference.mk
-include $(REPO_ROOT)/scripts/grhsim/difftest.mk
-include $(REPO_ROOT)/scripts/grhsim/xiangshan.mk
-include $(REPO_ROOT)/scripts/grhsim/xiangshan-build.mk
-include $(REPO_ROOT)/scripts/grhsim/rob.mk
-include $(REPO_ROOT)/scripts/grhsim/rtl-attribution.mk
-include $(REPO_ROOT)/scripts/grhsim/logperf.mk
-include $(REPO_ROOT)/scripts/grhsim/provenance.mk
