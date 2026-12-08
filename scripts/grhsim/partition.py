@@ -27,6 +27,7 @@ PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack")
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
                         partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
+                        exact_wake_sources=False,
                         same_activity=False, split_activity=False, split_activity_min_members=None, prefix="-"):
     args = [f"{prefix}capacity={capacity}"]
     if fixed_cost:
@@ -41,6 +42,8 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
         args.append(f"{prefix}unbounded-same-source")
     if unbounded_writes:
         args.append(f"{prefix}unbounded-writes")
+    if exact_wake_sources:
+        args.append(f"{prefix}exact-wake-sources")
     if same_activity:
         args.append(f"{prefix}same-activity")
     elif prefix == "--":
@@ -54,13 +57,17 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
 
 def run_partition(source, top, output, threads, capacity=192, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
-               partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
+               partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
+               exact_wake_sources=False, duplicate_epsilon=None,
                duplicate_decisions=False, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=()):
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     if same_activity is None:
         same_activity = os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY", "1") == "1"
+    exact_wake_sources = exact_wake_sources or os.environ.get("GRHSIM_PARTITION_EXACT_WAKE_SOURCES") == "1"
+    same_source_adjacent = exact_wake_sources and os.environ.get("GRHSIM_PARTITION_SAME_SOURCE_ADJACENT") == "1"
+    topo_min_cut = os.environ.get("GRHSIM_PARTITION_TOPO_MINCUT") == "1"
     split_activity = split_activity or os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY") == "1"
     if split_activity_min_members is None:
         split_activity_min_members = os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS") or None
@@ -100,8 +107,13 @@ def run_partition(source, top, output, threads, capacity=192, *, session=None, c
                             capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
                             partition_mode=partition_mode, partition_profile=partition_profile,
                             unbounded_same_source=unbounded_same_source, unbounded_writes=unbounded_writes,
+                            exact_wake_sources=exact_wake_sources,
                             same_activity=same_activity, split_activity=split_activity,
                             split_activity_min_members=split_activity_min_members))
+                        if same_source_adjacent:
+                            args.append("-same-source-adjacent")
+                        if topo_min_cut:
+                            args.append("-topo-mincut")
                     elif name == "duplicate":
                         if duplicate_epsilon is not None:
                             args.append(f"-epsilon={duplicate_epsilon}")
@@ -242,6 +254,8 @@ def main():
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
+    parser.add_argument("--exact-wake-sources", action="store_true",
+                        help="use exact wake-source sets for partitioning")
     parser.add_argument("--same-activity", action=argparse.BooleanOptionalAction,
                         default=os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY", "1") == "1",
                         help="merge adjacent operations with identical sampled need signatures")
@@ -277,6 +291,7 @@ def main():
         "partition_profile": args.partition_profile,
         "unbounded_same_source": args.unbounded_same_source,
         "unbounded_writes": args.unbounded_writes,
+        "exact_wake_sources": args.exact_wake_sources,
         "same_activity": args.same_activity,
         "split_activity": args.split_activity,
         "split_activity_min_members": args.split_activity_min_members,

@@ -191,6 +191,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="remove the capacity limit on same-source combinational merges")
     parser.add_argument("--event-staged-unbounded-writes", action="store_true",
                         help="keep write groups intact regardless of capacity")
+    parser.add_argument("--event-staged-exact-wake-sources", action="store_true",
+                        help="use exact wake-source sets for partitioning")
     parser.add_argument("--event-staged-same-activity", action=argparse.BooleanOptionalAction,
                         help="merge adjacent operations with identical sampled need signatures")
     parser.add_argument("--event-staged-split-activity", action="store_true",
@@ -271,6 +273,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--event-staged-partition-* switches require --simulation-model=event-staged")
     elif args.event_staged_unbounded_same_source or args.event_staged_unbounded_writes:
         parser.error("--event-staged-unbounded-* switches require --simulation-model=event-staged")
+    elif args.event_staged_exact_wake_sources:
+        parser.error("--event-staged-exact-wake-sources requires --simulation-model=event-staged")
     elif args.event_staged_same_activity is not None:
         parser.error("--event-staged-same-activity requires --simulation-model=event-staged")
     elif args.event_staged_split_activity or args.event_staged_split_activity_min_members is not None:
@@ -416,6 +420,7 @@ def run_event_staged(args) -> int:
         partition_profile=args.event_staged_partition_profile,
         unbounded_same_source=args.event_staged_unbounded_same_source,
         unbounded_writes=args.event_staged_unbounded_writes,
+        exact_wake_sources=args.event_staged_exact_wake_sources,
         same_activity=args.event_staged_same_activity,
         split_activity=args.event_staged_split_activity,
         split_activity_min_members=args.event_staged_split_activity_min_members,

@@ -41,6 +41,7 @@ f56_grhsim_structure:
 			$(if $(filter profile,$(F56_GRHSIM_CONFIG)),--signature-prefix "$(abspath $(F56_GRHSIM_SIGNATURE_PREFIX))") \
 			$(if $(filter 1,$(F56_GRHSIM_SAVE_SIMPLIFY)),--save-simplify-checkpoint) \
 			$(if $(filter 1,$(F56_GRHSIM_SAVE_PARTITION)),--save-partition-checkpoint) \
+			$(call GRHSIM_PARTITION_EXACT_WAKE_SWITCH) \
 			$(if $(filter 0,$(F56_GRHSIM_STRUCTURE)),--without-structure)); \
 		command=($(F56_GRHSIM_SCOPE) env LC_ALL=C /usr/bin/time -q -f '%e\t%M' -o "$$run/time.tsv" \
 			env TMPDIR="$$run/tmp" WOLVRIX_INGEST_TRANSACTION_DIR="$$run/transactions" PYTHONDONTWRITEBYTECODE=1 \

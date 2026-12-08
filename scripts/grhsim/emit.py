@@ -139,6 +139,7 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               partition_profile=getattr(args, "partition_profile", None),
                               unbounded_same_source=getattr(args, "unbounded_same_source", False),
                               unbounded_writes=getattr(args, "unbounded_writes", False),
+                              exact_wake_sources=getattr(args, "exact_wake_sources", False),
                               same_activity=getattr(args, "same_activity", None),
                               split_activity=getattr(args, "split_activity", False),
                               split_activity_min_members=getattr(args, "split_activity_min_members", None),
@@ -391,6 +392,7 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
             capacity, fixed_cost=args.fixed_cost, boundary_cost=args.boundary_cost,
             partition_mode=args.partition_mode, partition_profile=args.partition_profile,
             unbounded_same_source=args.unbounded_same_source, unbounded_writes=args.unbounded_writes,
+            exact_wake_sources=args.exact_wake_sources,
             same_activity=args.same_activity, split_activity=args.split_activity,
             split_activity_min_members=args.split_activity_min_members, prefix="--")[1:])
         if args.duplicate_epsilon is not None:
@@ -590,6 +592,8 @@ def add_partition_options(parser):
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
+    parser.add_argument("--exact-wake-sources", action="store_true",
+                        help="use exact wake-source sets for partitioning")
     parser.add_argument("--same-activity", action=argparse.BooleanOptionalAction,
                         default=os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY", "1") == "1",
                         help="merge adjacent operations with identical sampled need signatures")

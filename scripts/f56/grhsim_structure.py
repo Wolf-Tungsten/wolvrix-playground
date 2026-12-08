@@ -81,6 +81,7 @@ def main():
     parser.add_argument("--simplify-checkpoint", type=Path)
     parser.add_argument("--save-simplify-checkpoint", action="store_true")
     parser.add_argument("--save-partition-checkpoint", action="store_true")
+    parser.add_argument("--exact-wake-sources", action="store_true")
     parser.add_argument("--without-structure", action="store_true")
     parser.add_argument("--retained-instance", default="")
     parser.add_argument("--prefix-depth", type=int, default=4)
@@ -129,7 +130,8 @@ def main():
             session.read_sources(**request, out_design=simplify.DESIGN)
 
     options = dict(capacity=args.capacity, partition_mode="legacy", same_activity=args.config == "profile",
-                   split_activity=False, checkpoint=args.save_partition_checkpoint)
+                   exact_wake_sources=args.exact_wake_sources, split_activity=False,
+                   checkpoint=args.save_partition_checkpoint)
     stats_args = []
     os.environ.pop("WOLVRIX_GRHSIM_STRUCTURE_PHASES", None)
     if not args.without_structure:

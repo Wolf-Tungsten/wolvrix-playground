@@ -12,6 +12,7 @@ F56_MICRO_WOLVRIX_BUILD ?= $(if $(filter file,$(origin WOLVRIX_BUILD_DIR)),$(F56
 F56_MICRO_REPLAY_DIR = $(F56_MICRO_DIR)/grhsim/replay
 F56_MICRO_REPLAY_MEMORY_MAX ?= 32G
 F56_MICRO_WHOLE_GRHSIM_CAPTURE ?=
+F56_MICRO_CAPACITY ?= 192
 
 .PHONY: f56_micro_extract f56_micro_structure f56_micro_all f56_micro_summary f56_micro_replay
 .PHONY: _f56_micro_gsim _f56_micro_grhsim _f56_micro_replay_one _f56_micro_replay_serial
@@ -85,7 +86,7 @@ _f56_micro_replay_one _f56_micro_grhsim:
 		set -- env GRHSIM_TRACK_PROVENANCE=1 $(MAKE) --no-print-directory f56_grhsim_structure \
 			WOLVRIX_BUILD_DIR="$(abspath $(F56_MICRO_WOLVRIX_BUILD))" F56_GRHSIM_CGROUP=0 \
 			F56_TOP="$$top" F56_INPUT="$$input" F56_EXPECTED_SHA256="$$sha" F56_REQUIRED_INSTANCE= \
-			F56_GRHSIM_CONFIG=noguide F56_GRHSIM_CAPACITY=192 F56_GRHSIM_THREADS=16 F56_GRHSIM_STRUCTURE=1 \
+			F56_GRHSIM_CONFIG=noguide F56_GRHSIM_CAPACITY="$(F56_MICRO_CAPACITY)" F56_GRHSIM_THREADS=16 F56_GRHSIM_STRUCTURE=1 \
 			F56_GRHSIM_RUN_DIR="$$out/capture" F56_GRHSIM_OUTPUT_DIR="$$out" F56_GRHSIM_MANIFEST="$$event_manifest" \
 			F56_GRHSIM_SIMPLIFY_CHECKPOINT="$$checkpoint" F56_GRHSIM_SAVE_SIMPLIFY="$$save" F56_GRHSIM_SAVE_PARTITION=0; \
 		$(f56_micro_capture_status)
