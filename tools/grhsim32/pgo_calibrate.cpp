@@ -154,6 +154,7 @@ struct CalibrateOptions
     bool autoGammaDpic = true;
     double fixedGammaDpic = 1.4;
     double gammaEmp = 0.35; // bounded Stage-1 empirical hardware-efficiency transfer weight [0.0, 1.0]
+    bool autoCommScale = true; // empirically calibrate pgoRecvCommScale & pgoSendCommScale from Stage-1 input_apply/update_push ms
 };
 
 struct CalibrateStats
@@ -175,10 +176,13 @@ struct CalibrateStats
     uint64_t valsStaticFallback = 0;
     bool usedDirectDpiTiming = false;
     bool usedCleanPartTiming = false;
+    bool usedCalibratedCommScale = false;
     double dpiTotalMs = 0.0;
     double dpiTotalWorkAdded = 0.0;
     double dpiKappaUnitsPerMs = 0.0;
     double fittedGammaDpic = 2.0;
+    double fittedRecvCommScale = 1.0;
+    double fittedSendCommScale = 1.0;
     double staticPearsonR = 0.0;
     double staticSpearmanRho = 0.0;
     double pgoPearsonR = 0.0;
@@ -581,6 +585,13 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     {
         ObjectiveParams zeroDpiParams = defaultObjectiveParamsForModel(out);
         zeroDpiParams.gammaDpic = 0.0;
+        // Measure pure eval compute units against partEvalMs (exclude receiver-pull / sender-push comm,
+        // which are timed separately in partInputApplyMs / partUpdatePushMs).
+        if (opts.autoCommScale)
+        {
+            zeroDpiParams.pgoRecvCommScale = 0.0;
+            zeroDpiParams.pgoSendCommScale = 0.0;
+        }
         const auto zeroDpiScores = computePhaseScores(pgoSum.parts, bundled.words, isolatedCount, zeroDpiParams, pgoSum.activeTotalWordUnits);
 
         bool appliedDirectDpi = false;
@@ -682,14 +693,27 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     // 4b. Bounded Stage-1 empirical hardware-efficiency transfer (captures branch/I-cache/memory
     // CPI differences across RTL cones strictly from Stage-1 partEvalMs, shrunk toward 1.0).
     // Preserves direct rdtsc()-timed DPI work exact while scaling only the RTL portion.
+    // Compare partEvalMs against pure eval compute units (zero comm pollution when autoCommScale is active).
     double sumEvalMs = 0.0;
-    for (uint32_t p = isolatedCount; p < kMaxParts; ++p) sumEvalMs += prof.partEvalMs[p];
+    double sumIaMs = 0.0;
+    double sumUpMs = 0.0;
+    for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+    {
+        sumEvalMs += prof.partEvalMs[p];
+        sumIaMs += prof.partInputApplyMs[p];
+        sumUpMs += prof.partUpdatePushMs[p];
+    }
     if (!pureStaticTest && opts.gammaEmp > 0.0 && sumEvalMs > 1e-6)
     {
         const auto pgoSumWithDpi = stats.usedDirectDpiTiming
             ? evaluateFull(out, stage1Assign, isolatedCount)
             : pgoSum;
-        const auto baseObj = defaultObjectiveParamsForModel(out);
+        auto baseObj = defaultObjectiveParamsForModel(out);
+        if (opts.autoCommScale)
+        {
+            baseObj.pgoRecvCommScale = 0.0;
+            baseObj.pgoSendCommScale = 0.0;
+        }
         const auto baseScores = computePhaseScores(pgoSumWithDpi.parts, bundled.words, isolatedCount, baseObj, pgoSumWithDpi.activeTotalWordUnits);
         const double ordN = static_cast<double>(std::max<uint32_t>(1u, kMaxParts - isolatedCount));
         double sumBasePred = 0.0;
@@ -730,13 +754,58 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     }
 
     const auto finalPgoSum = evaluateFull(out, stage1Assign, isolatedCount);
+
+    // 4c. Empirically calibrate receiver-pull and sender-publish communication weights from Stage-1
+    // partInputApplyMs / partUpdatePushMs relative to partEvalMs so all phases share one physical
+    // time scale (units/ms) and receiver-pull over-weighting cannot distort compute load balance.
+    if (!pureStaticTest && opts.autoCommScale && sumEvalMs > 1e-6 && (sumIaMs > 1e-6 || sumUpMs > 1e-6))
+    {
+        auto evalCompObj = defaultObjectiveParamsForModel(out);
+        evalCompObj.pgoRecvCommScale = 0.0;
+        evalCompObj.pgoSendCommScale = 0.0;
+        const auto evalCompScores = computePhaseScores(
+            finalPgoSum.parts, bundled.words, isolatedCount, evalCompObj, finalPgoSum.activeTotalWordUnits);
+        double sumEvalComp = 0.0;
+        double sumRawRecv = 0.0;
+        double sumRawSend = 0.0;
+        constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
+        for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+        {
+            const auto &pm = finalPgoSum.parts[p];
+            sumEvalComp += (evalCompScores.load0[p] + evalCompScores.load1[p]);
+            const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
+            const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
+            sumRawRecv += 10.0 * actRecv + 0.60 * static_cast<double>(pm.unbundledRecvWords);
+            sumRawSend += 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
+        }
+        if (sumEvalComp > 1.0)
+        {
+            if (sumIaMs > 1e-6 && sumRawRecv > 1.0)
+            {
+                const double hatRecv = (sumIaMs / sumEvalMs) * (sumEvalComp / sumRawRecv);
+                out.pgoRecvCommScale = std::clamp(hatRecv, 0.10, 1.50);
+                stats.usedCalibratedCommScale = true;
+            }
+            if (sumUpMs > 1e-6 && sumRawSend > 1.0)
+            {
+                const double hatSend = (sumUpMs / sumEvalMs) * (sumEvalComp / sumRawSend);
+                out.pgoSendCommScale = std::clamp(hatSend, 0.10, 1.50);
+                stats.usedCalibratedCommScale = true;
+            }
+        }
+    }
+    stats.fittedRecvCommScale = out.pgoRecvCommScale;
+    stats.fittedSendCommScale = out.pgoSendCommScale;
+
     const auto pgoObj = defaultObjectiveParamsForModel(out);
     const auto pgoScores = computePhaseScores(finalPgoSum.parts, bundled.words, isolatedCount, pgoObj, finalPgoSum.activeTotalWordUnits);
 
     std::vector<double> ordEvalMs, ordStaticLoad, ordPgoLoad;
     for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
     {
-        ordEvalMs.push_back(prof.partEvalMs[p]);
+        const double partTotalMs = prof.partEvalMs[p] +
+            (stats.usedCalibratedCommScale ? (prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) : 0.0);
+        ordEvalMs.push_back(partTotalMs);
         ordStaticLoad.push_back(staticScores.load0[p] + staticScores.load1[p]);
         ordPgoLoad.push_back(pgoScores.load0[p] + pgoScores.load1[p]);
     }
@@ -787,6 +856,9 @@ void writeCalibrationReport(const std::filesystem::path &reportPath,
     os << "  \"lambda\": " << opts.lambda << ",\n";
     os << "  \"pgo_banked_row_ops\": " << pgoModel.pgoBankedRowOps << ",\n";
     os << "  \"pgo_gamma_dpic\": " << pgoModel.pgoGammaDpic << ",\n";
+    os << "  \"pgo_recv_comm_scale\": " << pgoModel.pgoRecvCommScale << ",\n";
+    os << "  \"pgo_send_comm_scale\": " << pgoModel.pgoSendCommScale << ",\n";
+    os << "  \"used_calibrated_comm_scale\": " << (stats.usedCalibratedCommScale ? "true" : "false") << ",\n";
     os << "  \"used_direct_dpi_timing\": " << (stats.usedDirectDpiTiming ? "true" : "false") << ",\n";
     os << "  \"used_clean_part_timing\": " << (stats.usedCleanPartTiming ? "true" : "false") << ",\n";
     os << "  \"ops_dpic_total\": " << stats.opsDpicTotal << ",\n";
@@ -1731,6 +1803,46 @@ int runSelfTest()
             std::filesystem::remove_all(tmpDir);
             throw std::runtime_error("self-test failed: emittedStmtQ4 did not scale wide op >10x over scalar op");
         }
+
+        // Test 6: Empirical receiver-pull / sender-publish comm scale calibration + POSTCUT3 round-trip
+        PgoProfileData profComm = profV2Read;
+        profComm.partInputApplyMs[1] = 1.0;
+        profComm.partInputApplyMs[2] = 2.0;
+        profComm.partInputApplyMs[3] = 2.0;
+        profComm.partUpdatePushMs[1] = 0.5;
+        profComm.partUpdatePushMs[2] = 1.0;
+        profComm.partUpdatePushMs[3] = 0.5;
+        // Amplify value widths so unscaled comm is significant relative to compute in this tiny 4-atom fixture
+        ModelData mComm = mDpi;
+        mComm.values[0].width = 4096;
+        mComm.values[1].width = 4096;
+        CalibrateStats stComm{};
+        const auto mPgoV3 = calibratePostcutModel(mComm, tabDpi, profComm, assign, 1, 256, pgoOpts, &stComm);
+        if (!stComm.usedCalibratedCommScale || !(mPgoV3.pgoRecvCommScale < 0.5) || !(mPgoV3.pgoSendCommScale < 0.6))
+        {
+            std::filesystem::remove_all(tmpDir);
+            throw std::runtime_error("self-test failed: empirical comm scale calibration did not deflate overestimated comm weights");
+        }
+        writeBinaryModel(mPgoV3, tmpDir / "model_pgo_v3.bin");
+        const auto mPgoV3Read = readBinaryModel(tmpDir / "model_pgo_v3.bin");
+        if (!mPgoV3Read.pgoCalibrated ||
+            std::abs(mPgoV3Read.pgoRecvCommScale - mPgoV3.pgoRecvCommScale) > 1e-9 ||
+            std::abs(mPgoV3Read.pgoSendCommScale - mPgoV3.pgoSendCommScale) > 1e-9)
+        {
+            std::filesystem::remove_all(tmpDir);
+            throw std::runtime_error("self-test failed: POSTCUT3 comm scale binary round-trip mismatch");
+        }
+        ReweightHgrOptions rwOpts3{};
+        rwOpts3.partitions = 2;
+        rwOpts3.outModelPath = tmpDir / "model_pgo_v3_p2.bin";
+        reweightHgrFromPgoModel(mPgoV3Read, tmpDir / "p2_v3_hgr", rwOpts3);
+        const auto mV3P2 = readBinaryModel(rwOpts3.outModelPath);
+        if (std::abs(mV3P2.pgoRecvCommScale - mPgoV3.pgoRecvCommScale) > 1e-9 ||
+            std::abs(mV3P2.pgoSendCommScale - mPgoV3.pgoSendCommScale) > 1e-9)
+        {
+            std::filesystem::remove_all(tmpDir);
+            throw std::runtime_error("self-test failed: reweight-hgr did not preserve POSTCUT3 comm scales");
+        }
     }
     std::filesystem::remove_all(tmpDir);
 
@@ -1845,6 +1957,13 @@ int main(int argc, char **argv)
             if (arg == "--lambda") opts.lambda = std::stod(needVal());
             else if (arg == "--banked-ops") opts.bankedRowOps = std::stod(needVal());
             else if (arg == "--gamma-emp") opts.gammaEmp = std::stod(needVal());
+            else if (arg == "--comm-scale")
+            {
+                const std::string v = needVal();
+                if (v == "auto") opts.autoCommScale = true;
+                else if (v == "fixed") opts.autoCommScale = false;
+                else throw std::runtime_error("invalid --comm-scale value (expected auto or fixed): " + v);
+            }
             else if (arg == "--gamma-dpic")
             {
                 const std::string v = needVal();
@@ -1879,6 +1998,8 @@ int main(int argc, char **argv)
                   << " direct_dpi=" << (stats.usedDirectDpiTiming ? 1 : 0)
                   << " clean_timing=" << (stats.usedCleanPartTiming ? 1 : 0)
                   << " gamma_dpic=" << pgoModel.pgoGammaDpic
+                  << " recv_comm_scale=" << pgoModel.pgoRecvCommScale
+                  << " send_comm_scale=" << pgoModel.pgoSendCommScale
                   << " spearman_rho=" << stats.staticSpearmanRho << "->" << stats.pgoSpearmanRho
                   << " pearson_r=" << stats.staticPearsonR << "->" << stats.pgoPearsonR
                   << std::endl;

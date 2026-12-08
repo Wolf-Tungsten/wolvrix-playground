@@ -959,6 +959,7 @@ class CleanFlowTests(unittest.TestCase):
         self.assertTrue(p22d['postcut_fused_barrier'])
         self.assertTrue(p22d['pgo_calibrate'])
         self.assertTrue(p22d['pgo_global_repartition'])
+        self.assertEqual(p22d['pgo_p2_seeds'], 16)
         self.assertEqual(p22d['pgo_warmup_cycles'], 16000)
         self.assertEqual(p22d['pgo_sample_cycles'], 84000)
         self.assertAlmostEqual(p22d['pgo_lambda'], 0.05)
@@ -989,7 +990,7 @@ class CleanFlowTests(unittest.TestCase):
             'pgo-stage1-probe',
             'pgo-postcut-calibration',
             'pgo-p2-reweight-hgr',
-            'pgo-p2-eight-solver-seeds',
+            'pgo-p2-solver-seeds',
             'pgo-p2-postcut-local-refine',
             'pgo-p2-postcut-seed-selection',
         ):
@@ -1012,14 +1013,23 @@ class CleanFlowTests(unittest.TestCase):
              'XS_P22D_WARMUP_CYCLES=4000',
              'XS_P22D_SAMPLE_CYCLES=20000',
              'XS_P22D_LAMBDA=0.1',
+             'XS_P22D_P2_SEEDS=12',
              'XS_P22D_ARGS=--no-pgo-global-repartition',
              'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
             cwd=flow.ROOT, text=True))
         self.assertTrue(override_plan['pgo_calibrate'])
         self.assertFalse(override_plan['pgo_global_repartition'])
+        self.assertIsNone(override_plan['pgo_p2_seeds'])
         self.assertEqual(override_plan['pgo_warmup_cycles'], 4000)
         self.assertEqual(override_plan['pgo_sample_cycles'], 20000)
         self.assertAlmostEqual(override_plan['pgo_lambda'], 0.1)
+
+        seeds_plan = json.loads(subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_p22d_plan',
+             'XS_P22D_P2_SEEDS=12',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True))
+        self.assertEqual(seeds_plan['pgo_p2_seeds'], 12)
 
         build_dry = subprocess.check_output(
             ['make', '--no-print-directory', '-n', 'xs_grhsim_p22d_build',
@@ -1286,8 +1296,13 @@ class CleanFlowTests(unittest.TestCase):
             selected = pipe.solve()
             self.assertTrue((pgo_out / 'initial_graph/postcut_op_table.bin').is_file())
             self.assertTrue((pgo_out / 'initial_graph/postcut_model_pgo.bin').is_file())
-            self.assertEqual((pgo_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16], b'GRHSIM_POSTCUT2\0')
+            self.assertIn((pgo_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16],
+                          (b'GRHSIM_POSTCUT2\0', b'GRHSIM_POSTCUT3\0'))
             self.assertTrue((pgo_out / 'pgo/calibration-report.json').is_file())
+            calib_rep = flow.read(pgo_out / 'pgo/calibration-report.json')
+            self.assertTrue(calib_rep['used_calibrated_comm_scale'])
+            self.assertIn('pgo_recv_comm_scale', calib_rep)
+            self.assertIn('pgo_send_comm_scale', calib_rep)
             self.assertTrue((pgo_out / 'pgo-postcut-refined/assignment.txt').is_file())
             self.assertEqual(selected, pgo_out / 'pgo-postcut-refined/assignment.txt')
             sel_meta = flow.read(pgo_out / 'selection.json')
@@ -1309,6 +1324,7 @@ class CleanFlowTests(unittest.TestCase):
             args2.postcut_refine = True
             args2.pgo_calibrate = True
             args2.pgo_global_repartition = True
+            args2.pgo_p2_seeds = 4
             args2.pgo_profile = prof_path
             pipe2 = flow.Pipeline(args2)
             pipe2.cpus = sorted(os.sched_getaffinity(0))[:8]
@@ -1325,6 +1341,8 @@ class CleanFlowTests(unittest.TestCase):
             sel_meta2 = flow.read(p2_out / 'selection.json')
             self.assertTrue(sel_meta2['pgo_calibrated'])
             self.assertTrue(sel_meta2['pgo_global_repartition'])
+            self.assertEqual(sel_meta2['pgo_p2_seeds'], 4)
+            self.assertEqual(len(sel_meta2['p2_attempts']), 4)
 
     def test_model_flags_backend_probe_fallback_ladder(self):
         import grhsim_compiler as gc

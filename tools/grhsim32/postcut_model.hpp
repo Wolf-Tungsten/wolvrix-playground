@@ -22,6 +22,8 @@ inline constexpr char kMagic[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
                                     'O', 'S', 'T', 'C', 'U', 'T', '1', '\0'};
 inline constexpr char kMagicV2[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
                                       'O', 'S', 'T', 'C', 'U', 'T', '2', '\0'};
+inline constexpr char kMagicV3[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
+                                      'O', 'S', 'T', 'C', 'U', 'T', '3', '\0'};
 inline constexpr uint32_t kMaxParts = 32;
 inline constexpr uint32_t kFlipRateScale = 1024;
 
@@ -89,10 +91,12 @@ struct ModelData
     // Inferred read-only owners (rare; 1 in XiangShan)
     std::vector<wolvrix::lib::transform::RepcutInferredOwner> inferredOwners;
 
-    // Optional PGO-calibrated extensions (POSTCUT2; completely omitted in POSTCUT1)
+    // Optional PGO-calibrated extensions (POSTCUT2/POSTCUT3; completely omitted in POSTCUT1)
     bool pgoCalibrated = false;
     double pgoGammaDpic = 6.5;
     double pgoBankedRowOps = 4.0;
+    double pgoRecvCommScale = 1.0; // calibrated multiplier on receiver-pull comm cost (POSTCUT3)
+    double pgoSendCommScale = 1.0; // calibrated multiplier on sender-publish comm cost (POSTCUT3)
     std::vector<uint16_t> valueFlipRateQ; // size == values.size(), quantized in 1/1024 units [1..1024]
 
     uint32_t demandCount() const { return demandOffsets.empty() ? 0u : static_cast<uint32_t>(demandOffsets.size() - 1); }
@@ -166,7 +170,8 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
     std::filesystem::create_directories(path.parent_path());
     std::ofstream os(path, std::ios::binary | std::ios::trunc);
     if (!os) throw std::runtime_error("cannot open postcut model for write: " + path.string());
-    os.write(m.pgoCalibrated ? kMagicV2 : kMagic, sizeof(kMagic));
+    const bool useV3 = m.pgoCalibrated && (m.pgoRecvCommScale != 1.0 || m.pgoSendCommScale != 1.0);
+    os.write(useV3 ? kMagicV3 : (m.pgoCalibrated ? kMagicV2 : kMagic), sizeof(kMagic));
     detail_io::writePod(os, m.atomCount);
 
     detail_io::writeVec(os, m.atomSinkCount);
@@ -212,6 +217,11 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
         detail_io::writePod(os, m.pgoGammaDpic);
         detail_io::writePod(os, m.pgoBankedRowOps);
         detail_io::writeVec(os, m.valueFlipRateQ);
+        if (useV3)
+        {
+            detail_io::writePod(os, m.pgoRecvCommScale);
+            detail_io::writePod(os, m.pgoSendCommScale);
+        }
     }
     if (!os) throw std::runtime_error("failed writing postcut model: " + path.string());
 }
@@ -224,11 +234,12 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
     is.read(magic, sizeof(magic));
     const bool isV1 = is && (std::memcmp(magic, kMagic, sizeof(kMagic)) == 0);
     const bool isV2 = is && (std::memcmp(magic, kMagicV2, sizeof(kMagicV2)) == 0);
-    if (!isV1 && !isV2)
+    const bool isV3 = is && (std::memcmp(magic, kMagicV3, sizeof(kMagicV3)) == 0);
+    if (!isV1 && !isV2 && !isV3)
         throw std::runtime_error("invalid postcut model magic: " + path.string());
 
     ModelData m;
-    m.pgoCalibrated = isV2;
+    m.pgoCalibrated = isV2 || isV3;
     m.atomCount = detail_io::readPod<uint32_t>(is);
 
     detail_io::readVec(is, m.atomSinkCount);
@@ -285,13 +296,18 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
         for (auto &ua : inf.userAtoms)
             detail_io::readVec(is, ua);
     }
-    if (isV2)
+    if (isV2 || isV3)
     {
         m.pgoGammaDpic = detail_io::readPod<double>(is);
         m.pgoBankedRowOps = detail_io::readPod<double>(is);
         detail_io::readVec(is, m.valueFlipRateQ);
         if (!m.valueFlipRateQ.empty() && m.valueFlipRateQ.size() != m.values.size())
-            throw std::runtime_error("POSTCUT2 valueFlipRateQ length mismatch");
+            throw std::runtime_error("POSTCUT2/3 valueFlipRateQ length mismatch");
+        if (isV3)
+        {
+            m.pgoRecvCommScale = detail_io::readPod<double>(is);
+            m.pgoSendCommScale = detail_io::readPod<double>(is);
+        }
     }
     return m;
 }
@@ -552,6 +568,8 @@ struct ObjectiveParams
     double commWeight = 1.0;      // tie-breaking & seed-selection weight on communication words
     bool fusedBarrier = false;    // single-barrier fused cycle objective env(load0 + load1) + word-masked recv ops
     bool pgoLedger = false;       // use PGO-calibrated dynamic sender-unique / receiver-pull active word ledger
+    double pgoRecvCommScale = 1.0;// calibrated multiplier on receiver-pull comm cost in PGO ledger
+    double pgoSendCommScale = 1.0;// calibrated multiplier on sender-publish comm cost in PGO ledger
 };
 
 inline ObjectiveParams defaultObjectiveParamsForModel(const ModelData &m)
@@ -564,6 +582,8 @@ inline ObjectiveParams defaultObjectiveParamsForModel(const ModelData &m)
         p.etaSum = 0.008;
         p.gammaDpic = m.pgoGammaDpic;
         p.bankedRowOps = m.pgoBankedRowOps;
+        p.pgoRecvCommScale = m.pgoRecvCommScale;
+        p.pgoSendCommScale = m.pgoSendCommScale;
     }
     return p;
 }
@@ -644,12 +664,10 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
                + params.alphaRaw * (sf * frac0)
                + params.bankedRowOps * static_cast<double>(pm.banked)
                + params.gammaDpic * dpicBits
-               + 4.0 * actSentWords
-               + 0.20 * static_cast<double>(pm.uniqueSentWords);
+               + params.pgoSendCommScale * (4.0 * actSentWords + 0.20 * static_cast<double>(pm.uniqueSentWords));
             l1 = (1.0 - params.alphaRaw) * (totE * (1.0 - frac0))
                + params.alphaRaw * (sf * (1.0 - frac0))
-               + 10.0 * actRecvWords
-               + 0.60 * static_cast<double>(pm.unbundledRecvWords);
+               + params.pgoRecvCommScale * (10.0 * actRecvWords + 0.60 * static_cast<double>(pm.unbundledRecvWords));
         }
 
         s.load0[p] = l0;

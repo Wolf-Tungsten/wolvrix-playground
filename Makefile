@@ -319,9 +319,10 @@ XS_GRHSIM32_ROUTE_I_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-route-i
 XS_GRHSIM32_ROUTE_I_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-route-i-perf
 
 # P22d PGO-calibrated global repartition target (Route-I/I5 chassis + two-stage PGO
-# emittedStmtQ4 + per-site RDTSC DPI timing + clean 84k delta + 6-axis reweight + parallel
-# 8-seed POSTCUT2 refine before select-seed). Built by overriding parameters on top of the
-# formal GrhSIM32 base targets while leaving xs_grhsim / xs_grhsim_g2f / xs_grhsim_route_i unchanged.
+# emittedStmtQ4 + per-site RDTSC DPI timing + clean 84k delta + empirical comm-scale
+# calibration + 6-axis reweight + parallel 16-seed POSTCUT3 refine before select-seed).
+# Built by overriding parameters on top of the formal GrhSIM32 base targets while leaving
+# xs_grhsim / xs_grhsim_g2f / xs_grhsim_route_i unchanged.
 XS_P22D_BPU_MODEL ?= $(XS_G2F_BPU_MODEL)
 XS_P22D_ROB_WB_META_MODEL ?= $(XS_G2F_ROB_WB_META_MODEL)
 XS_P22D_SSIT_VALID_MODEL ?= $(XS_G2F_SSIT_VALID_MODEL)
@@ -333,6 +334,7 @@ XS_P22D_COLD_ASSERT_DPI_IMPORTS ?= $(XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS)
 XS_P22D_WARMUP_CYCLES ?= 16000
 XS_P22D_SAMPLE_CYCLES ?= 84000
 XS_P22D_LAMBDA ?= 0.05
+XS_P22D_P2_SEEDS ?= 16
 XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused-barrier \
 	--repcut-fuse-load-epoch --repcut-skip-empty-update --sparse-batch-dispatch \
 	--repcut-input-summary --mux1h-table-read --repcut-defer-negedge \
@@ -342,6 +344,7 @@ XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused
 	--fold-clock-gate --repcut-single-eval-fused \
 	--postcut-model-np1b \
 	--pgo-calibrate --pgo-global-repartition \
+	--pgo-p2-seeds $(XS_P22D_P2_SEEDS) \
 	--pgo-warmup-cycles $(XS_P22D_WARMUP_CYCLES) \
 	--pgo-sample-cycles $(XS_P22D_SAMPLE_CYCLES) \
 	--pgo-lambda $(XS_P22D_LAMBDA) \

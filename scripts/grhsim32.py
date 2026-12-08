@@ -274,6 +274,8 @@ class Pipeline:
         self.pgo_sample_cycles = 84000 if raw_sample is None else int(raw_sample)
         raw_lambda = getattr(args, 'pgo_lambda', None)
         self.pgo_lambda = 0.05 if raw_lambda is None else float(raw_lambda)
+        raw_p2_seeds = getattr(args, 'pgo_p2_seeds', None)
+        self.pgo_p2_seeds = int(self.config['solver_runs']) if raw_p2_seeds is None else int(raw_p2_seeds)
         if self.pgo_global_repartition and not self.pgo_calibrate:
             raise ValueError('--pgo-global-repartition requires --pgo-calibrate')
         if (self.pgo_profile is not None or self.pgo_from_stage is not None) and not self.pgo_calibrate:
@@ -286,6 +288,8 @@ class Pipeline:
             raise ValueError('--pgo-warmup-cycles must be >= 0 and --pgo-sample-cycles must be >= 1')
         if not (0.0 <= self.pgo_lambda <= 1.0):
             raise ValueError('--pgo-lambda must be between 0.0 and 1.0')
+        if self.pgo_p2_seeds < 1:
+            raise ValueError('--pgo-p2-seeds must be >= 1')
         self._viable_seeds = []
         self._isolated_atoms = []
         self._solve_attempts = []
@@ -817,7 +821,7 @@ class Pipeline:
             p2_isolation = read(p2_graph_dir / 'isolation_pgo.json')
             p2_isolated = p2_isolation['isolated']
             p2_reduced = p2_graph_dir / 'reduced_pgo.hgr'
-            groups = solver_groups(self.cpus, self.config['solver_runs'])
+            groups = solver_groups(self.cpus, self.pgo_p2_seeds)
 
             def solve_p2(seed):
                 dest = pgo_dir / 'p2_solves' / f'seed{seed}'
@@ -900,6 +904,7 @@ class Pipeline:
                 postcut_fused_barrier=self.postcut_fused_barrier,
                 pgo_calibrated=True,
                 pgo_global_repartition=True,
+                pgo_p2_seeds=self.pgo_p2_seeds,
                 pgo_profile=str(profile_path),
                 pgo_calibration_report=str(calib_report),
                 pgo_p2_model=str(p2_model),
@@ -1615,6 +1620,7 @@ class Pipeline:
                                                   postcut_fused_barrier=self.postcut_fused_barrier if self.postcut_refine else False,
                                                   pgo_calibrate=self.pgo_calibrate,
                                                   pgo_global_repartition=self.pgo_global_repartition,
+                                                  pgo_p2_seeds=self.pgo_p2_seeds if self.pgo_global_repartition else None,
                                                   pgo_warmup_cycles=self.pgo_warmup_cycles if self.pgo_calibrate else None,
                                                   pgo_sample_cycles=self.pgo_sample_cycles if self.pgo_calibrate else None,
                                                   pgo_lambda=self.pgo_lambda if self.pgo_calibrate else None,
@@ -1753,6 +1759,8 @@ def main():
                         help='post-warmup cycles sampled for PGO activity calibration (default: 84000)')
     parser.add_argument('--pgo-lambda', type=float, default=0.05,
                         help='shrinkage weight toward static prior in [0, 1] during PGO calibration (default: 0.05)')
+    parser.add_argument('--pgo-p2-seeds', type=int, default=None,
+                        help='number of Phase P2 Mt-KaHyPar solver seeds when --pgo-global-repartition is active (default: config solver_runs)')
     parser.add_argument('--pre-bank-accumulate', action=argparse.BooleanOptionalAction, default=None,
                         help='run accumulate_bank before initial 6-axis HGR extraction')
     parser.add_argument('--repcut-fuse-load-epoch', action=argparse.BooleanOptionalAction, default=None,
@@ -1855,7 +1863,7 @@ def main():
                     stages.append('pgo-postcut-calibration')
                     if pipeline.pgo_global_repartition:
                         stages.append('pgo-p2-reweight-hgr')
-                        stages.append('pgo-p2-eight-solver-seeds')
+                        stages.append('pgo-p2-solver-seeds')
                         if pipeline.postcut_local_refine:
                             stages.append('pgo-p2-postcut-local-refine')
                         stages.append('pgo-p2-postcut-seed-selection')
@@ -1885,6 +1893,7 @@ def main():
                               postcut_fused_barrier=pipeline.postcut_fused_barrier if pipeline.postcut_refine else False,
                               pgo_calibrate=pipeline.pgo_calibrate,
                               pgo_global_repartition=pipeline.pgo_global_repartition,
+                              pgo_p2_seeds=pipeline.pgo_p2_seeds if pipeline.pgo_global_repartition else None,
                               pgo_warmup_cycles=pipeline.pgo_warmup_cycles if pipeline.pgo_calibrate else None,
                               pgo_sample_cycles=pipeline.pgo_sample_cycles if pipeline.pgo_calibrate else None,
                               pgo_lambda=pipeline.pgo_lambda if pipeline.pgo_calibrate else None,

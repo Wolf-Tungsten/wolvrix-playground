@@ -677,23 +677,31 @@ int runSelfTest()
     inf.userAtoms = {{8}, {9}};
     m.inferredOwners.push_back(inf);
 
-    for (int pgoMode = 0; pgoMode < 2; ++pgoMode)
+    for (int pgoMode = 0; pgoMode < 3; ++pgoMode)
     {
         ModelData mTest = m;
-        if (pgoMode == 1)
+        if (pgoMode >= 1)
         {
             mTest.pgoCalibrated = true;
             mTest.pgoGammaDpic = 2.0;
             mTest.pgoBankedRowOps = 0.5;
             mTest.valueFlipRateQ = {512, 64, 16};
         }
+        if (pgoMode == 2)
+        {
+            mTest.pgoRecvCommScale = 0.22;
+            mTest.pgoSendCommScale = 0.28;
+        }
         const auto tmpFile = std::filesystem::temp_directory_path() /
             ("postcut_selftest_" + std::to_string(::getpid()) + "_" + std::to_string(pgoMode) + ".bin");
         writeBinaryModel(mTest, tmpFile);
         const ModelData m2 = readBinaryModel(tmpFile);
         std::filesystem::remove(tmpFile);
-        if (m2.pgoCalibrated != (pgoMode == 1))
+        if (m2.pgoCalibrated != (pgoMode >= 1))
             throw std::runtime_error("self-test pgoCalibrated flag mismatch");
+        if (std::abs(m2.pgoRecvCommScale - mTest.pgoRecvCommScale) > 1e-9 ||
+            std::abs(m2.pgoSendCommScale - mTest.pgoSendCommScale) > 1e-9)
+            throw std::runtime_error("self-test POSTCUT3 comm scale round-trip mismatch");
 
         std::vector<uint32_t> assign = {0, 2, 3, 3, 4, 5, 6, 7, 8, 8};
         IncrementalRefiner ref(m2, assign, 1);
