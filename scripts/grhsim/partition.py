@@ -21,6 +21,7 @@ MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "merge", "duplicate", "order", "verify", "stats")
+DEFAULT_CAPACITY = 3072
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack")
 
@@ -55,7 +56,7 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
     return args
 
 
-def run_partition(source, top, output, threads, capacity=192, *, session=None, checkpoint=True, in_memory=True,
+def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
                exact_wake_sources=False, duplicate_epsilon=None,
@@ -68,6 +69,7 @@ def run_partition(source, top, output, threads, capacity=192, *, session=None, c
     exact_wake_sources = exact_wake_sources or os.environ.get("GRHSIM_PARTITION_EXACT_WAKE_SOURCES") == "1"
     same_source_adjacent = exact_wake_sources and os.environ.get("GRHSIM_PARTITION_SAME_SOURCE_ADJACENT") == "1"
     topo_min_cut = os.environ.get("GRHSIM_PARTITION_TOPO_MINCUT") == "1"
+    inline_capacity = os.environ.get("GRHSIM_PARTITION_INLINE_CAPACITY") == "1"
     split_activity = split_activity or os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY") == "1"
     if split_activity_min_members is None:
         split_activity_min_members = os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS") or None
@@ -114,6 +116,8 @@ def run_partition(source, top, output, threads, capacity=192, *, session=None, c
                             args.append("-same-source-adjacent")
                         if topo_min_cut:
                             args.append("-topo-mincut")
+                        if inline_capacity:
+                            args.append("-inline-capacity")
                     elif name == "duplicate":
                         if duplicate_epsilon is not None:
                             args.append(f"-epsilon={duplicate_epsilon}")
@@ -247,7 +251,7 @@ def check_determinism(sources, args):
 def main():
     parser = argparse.ArgumentParser(description="Run and verify the GRHSIM partition passes")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=192)
+    parser.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
     parser.add_argument("--fixed-cost", type=int, default=0)
     parser.add_argument("--boundary-cost", type=int)
     parser.add_argument("--partition-mode", choices=PARTITION_MODES)

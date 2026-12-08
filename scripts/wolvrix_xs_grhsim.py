@@ -388,6 +388,7 @@ def resolve_flat_prefix(path: Path, *, top: str) -> tuple[bool, dict]:
 
 def run_event_staged(args) -> int:
     from grhsim.emit import generate_from_existing_entry
+    from grhsim.partition import DEFAULT_CAPACITY
 
     flat = Path(args.flat_grh_json).resolve()
     final = Path(args.grhsim_json).resolve()
@@ -413,7 +414,7 @@ def run_event_staged(args) -> int:
 
     options = argparse.Namespace(
         threads=args.flatten_threads or 4,
-        capacity=args.max_supernode_nodes or 192,
+        capacity=args.max_supernode_nodes or DEFAULT_CAPACITY,
         fixed_cost=getattr(args, "event_staged_fixed_cost", 0),
         boundary_cost=args.event_staged_boundary_cost,
         partition_mode=args.event_staged_partition_mode,

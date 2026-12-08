@@ -9,7 +9,10 @@ F56_MICRO_MODULES := $(REPO_ROOT)/scripts/f56/micro-modules.json
 F56_MICRO_DIR = $(abspath $(F56_MICRO_ROOT)/$(F56_MICRO))
 F56_MICRO_GSIM_BUILD ?= $(F56_ROOT)/rounds/R00/gsim-build
 F56_MICRO_WOLVRIX_BUILD ?= $(if $(filter file,$(origin WOLVRIX_BUILD_DIR)),$(F56_ROOT)/rounds/R01/build,$(WOLVRIX_BUILD_DIR))
-F56_MICRO_REPLAY_DIR = $(F56_MICRO_DIR)/grhsim/replay
+# Keep replay outputs separate from the frozen inputs during a scan.
+F56_MICRO_REPLAY_ROOT ?=
+F56_MICRO_REPLAY_DIR = $(if $(strip $(F56_MICRO_REPLAY_ROOT)),$(abspath $(F56_MICRO_REPLAY_ROOT))/$(F56_MICRO),$(F56_MICRO_DIR))/grhsim/replay
+F56_MICRO_REPLAY_WORK = $(or $(strip $(F56_MICRO_REPLAY_ROOT)),$(F56_MICRO_WORK))
 F56_MICRO_REPLAY_MEMORY_MAX ?= 32G
 F56_MICRO_WHOLE_GRHSIM_CAPTURE ?=
 F56_MICRO_CAPACITY ?= 192
@@ -103,14 +106,16 @@ f56_micro_all:
 		for name in $$modules; do if [[ "$$name" != loadUnit0 ]]; then run "$$name"; fi; done
 	@$(MAKE) --no-print-directory f56_micro_summary
 
+f56_micro_summary: private micro_summary_work = $(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),$(F56_MICRO_REPLAY_WORK),$(F56_MICRO_WORK))
 f56_micro_summary:
-	@mkdir -p "$(F56_MICRO_WORK)/tmp"
-	@TMPDIR="$(abspath $(F56_MICRO_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) "$(REPO_ROOT)/scripts/f56/micro_summary.py" \
-		--root "$(abspath $(F56_ROOT))" --modules "$(F56_MICRO_MODULES)" $(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),--replay) \
+	@mkdir -p "$(micro_summary_work)/tmp"
+	@TMPDIR="$(abspath $(micro_summary_work))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) "$(REPO_ROOT)/scripts/f56/micro_summary.py" \
+		--root "$(abspath $(F56_ROOT))" --modules "$(F56_MICRO_MODULES)" --capacity "$(F56_MICRO_CAPACITY)" \
+		$(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),--replay $(if $(strip $(F56_MICRO_REPLAY_ROOT)),--replay-root "$(abspath $(F56_MICRO_REPLAY_ROOT))")) \
 		$(if $(strip $(F56_MICRO_WHOLE_GRHSIM_CAPTURE)),--whole-grhsim-capture "$(abspath $(F56_MICRO_WHOLE_GRHSIM_CAPTURE))")
 
 f56_micro_replay:
-	@set -eu; work="$(abspath $(F56_MICRO_WORK))"; mkdir -p "$$work"; \
+	@set -eu; work="$(abspath $(F56_MICRO_REPLAY_WORK))"; mkdir -p "$$work"; \
 		command=(env LC_ALL=C /usr/bin/time -q -f '%e\t%M' -o "$$work/replay-time.tsv" \
 			$(MAKE) --no-print-directory _f56_micro_replay_serial); \
 		if [[ "$(F56_MICRO_REPLAY_MEMORY_MAX)" != 0 ]]; then \

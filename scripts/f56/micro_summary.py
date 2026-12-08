@@ -36,10 +36,10 @@ def usable(status):
     return not status.exists() or status.read_text(encoding="ascii").strip() == "0"
 
 
-def load_capture(directory, side, label, *, replay):
+def load_capture(directory, side, label, *, replay, replay_root):
     output = directory / side
     if replay and side == "grhsim":
-        output /= "replay"
+        output = (replay_root / directory.name if replay_root else directory) / side / "replay"
     if not usable(directory / "extract.status") or not usable(output / "structure.status"):
         return None
     stats = read_json(output / f"structure-{label}.json")
@@ -205,12 +205,12 @@ def relative(left, right):
     return (right - left) / left
 
 
-def collect_rows(micro, modules, whole, replay):
+def collect_rows(micro, modules, whole, replay, replay_root):
     rows = []
     for short, instance in modules.items():
         row = {"module": short}
         for side, label in SIDES:
-            capture = load_capture(micro / short, side, label, replay=replay)
+            capture = load_capture(micro / short, side, label, replay=replay, replay_root=replay_root)
             row[f"whole_{side}_sn"], row[f"whole_{side}_xv"] = whole[side].get(instance, (None, None))
             if not capture:
                 continue
@@ -255,7 +255,7 @@ def cell(value, field):
     return str(value)
 
 
-def write_summary(micro, rows, replay, grhsim_supplement):
+def write_summary(output, rows, replay, grhsim_supplement, capacity):
     columns = {
         "module": "模块",
         **{f"{side}_{field}": f"{side.upper()} {title}" for side, _ in SIDES for field, title in FIELDS.items()},
@@ -271,7 +271,7 @@ def write_summary(micro, rows, replay, grhsim_supplement):
     table = [[cell(row.get(field), field) for field in columns] for row in [*rows, totals]]
     tsv = "\n".join("\t".join(row) for row in [list(columns), *table]) + "\n"
     notes = ["# F56 微观模型组结构读数", "",
-             f"GSIM 容量 15，GRHSIM noguide 容量 192（{'化简检查点重放' if replay else '首次采集'}）。"
+             f"GSIM 容量 15，GRHSIM noguide 容量 {capacity}（{'化简检查点重放' if replay else '首次采集'}）。"
              "XV 按跨超节点读取的值去重，含普通数据值和状态读。相对差为 (GRHSIM − GSIM) ÷ GSIM。", "",
              "整机 SN 先按最多成员的完整来源实例归属，平票取字典序首项，再汇总到所选实例及其子树。"
              "整机 XV 按生产者来源实例归属，GSIM 使用原始跨节点读记录，"
@@ -286,8 +286,8 @@ def write_summary(micro, rows, replay, grhsim_supplement):
                                      for row in [list(columns.values()), ["---", *["---:"] * (len(columns) - 1)],
                                                  *table])]) + "\n"
     stem = "summary-replay" if replay else "summary"
-    write_text(micro / f"{stem}.tsv", tsv)
-    write_text(micro / f"{stem}.md", markdown)
+    write_text(output / f"{stem}.tsv", tsv)
+    write_text(output / f"{stem}.md", markdown)
 
 
 def main():
@@ -296,18 +296,21 @@ def main():
     parser.add_argument("--micro-root", type=Path)
     parser.add_argument("--modules", type=Path, required=True)
     parser.add_argument("--replay", action="store_true")
+    parser.add_argument("--replay-root", type=Path)
+    parser.add_argument("--capacity", type=int, default=192)
     parser.add_argument("--whole-grhsim-capture", type=Path)
     args = parser.parse_args()
     micro = args.micro_root or args.root / "micro"
-    micro.mkdir(parents=True, exist_ok=True)
+    output = (args.replay_root or micro) if args.replay else micro
+    output.mkdir(parents=True, exist_ok=True)
     modules = read_json(args.modules)
     if not modules:
         parser.error(f"No micro models in {args.modules}")
-    whole = baseline_totals(args.root, micro, tuple(modules.values()))
+    whole = baseline_totals(args.root, output, tuple(modules.values()))
     if args.whole_grhsim_capture:
         supplement_grhsim_values(args.root, args.whole_grhsim_capture, tuple(modules.values()), whole["grhsim"])
-    rows = collect_rows(micro, modules, whole, args.replay)
-    write_summary(micro, rows, args.replay, args.whole_grhsim_capture)
+    rows = collect_rows(micro, modules, whole, args.replay, args.replay_root)
+    write_summary(output, rows, args.replay, args.whole_grhsim_capture, args.capacity)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import struct
 import subprocess
 import time
 
-from grhsim import simplify, emit
+from grhsim import simplify, emit, partition
 
 
 ROOT = emit.ROOT
@@ -276,7 +276,7 @@ def main():
     parser.add_argument("--decoder-families-only", action="store_true")
     parser.add_argument("--activity-outputs-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=192)
+    parser.add_argument("--capacity", type=int, default=partition.DEFAULT_CAPACITY)
     emit.add_partition_options(parser)
     parser.add_argument("--compile-jobs", type=int, default=1)
     parser.add_argument("--cxx", default="clang++")

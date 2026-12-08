@@ -607,7 +607,7 @@ def add_partition_options(parser):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=192)
+    parser.add_argument("--capacity", type=int, default=partition.DEFAULT_CAPACITY)
     add_partition_options(parser)
     parser.add_argument("--max-function-ops", type=int, default=64)
     parser.add_argument("--max-tu-functions", type=int, default=32,
