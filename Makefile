@@ -2734,6 +2734,17 @@ xs_sv_hier_json: xs_sv_inputs $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 		$(if $(filter 1,$(XS_SV_HIER_JSON_SKIP_SAFE_PASSES)),--skip-safe-passes,) --log-level "$(WOLF_LOG)" \
 		2>&1 | tee "$(XS_LOG_DIR_ABS)/xs_sv_hier_json_$(RUN_ID).log"
 
+GRHSIM_MT_BASELINE ?= $(REPO_ROOT)/ptmp/grhsim-mt/baseline-newxs
+GRHSIM_MT_CENSUS_WORK ?= $(REPO_ROOT)/ptmp/grhsim-mt/M2-1
+GRHSIM_MT_CENSUS_ARGS ?=
+.PHONY: xs_sv_frontend_census
+xs_sv_frontend_census: $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
+	@mkdir -p "$(abspath $(GRHSIM_MT_CENSUS_WORK))/tmp"
+	@set -o pipefail; ulimit -c 0; TMPDIR="$(abspath $(GRHSIM_MT_CENSUS_WORK))/tmp" \
+		$(PYTHON) -B -u -X faulthandler scripts/grhsim_mt/census_sv_frontend.py \
+		"$(abspath $(GRHSIM_MT_BASELINE))" "$(abspath $(GRHSIM_MT_CENSUS_WORK))" \
+		$(GRHSIM_MT_CENSUS_ARGS) 2>&1 | tee -a "$(abspath $(GRHSIM_MT_CENSUS_WORK))/frontend.log"
+
 .PHONY: test_resource_capped test_resource_capped_systemd
 LLVM_PROFDATA ?= llvm-profdata
 
