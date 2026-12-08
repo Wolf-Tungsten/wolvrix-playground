@@ -1326,6 +1326,42 @@ class CleanFlowTests(unittest.TestCase):
             self.assertTrue(sel_meta2['pgo_calibrated'])
             self.assertTrue(sel_meta2['pgo_global_repartition'])
 
+    def test_model_flags_backend_probe_fallback_ladder(self):
+        import grhsim_compiler as gc
+        gc.model_flags.cache_clear()
+        try:
+            # 1. Clean compiler passes on base flags.
+            with patch.object(gc, '_passes_backend_probes', return_value=True):
+                self.assertEqual(gc.model_flags('/fake/clean-cxx'),
+                                 ('-std=c++20', '-O3', '-march=native'))
+            gc.model_flags.cache_clear()
+
+            # 2. AVX-512 miscompile (e.g. LLVM 19.1.x on Zen 4) selects -mno-avx512f.
+            with patch.object(gc.platform, 'machine', return_value='x86_64'), \
+                    patch.object(gc, '_passes_backend_probes',
+                                 side_effect=lambda _c, f, _d: '-mno-avx512f' in f):
+                self.assertEqual(gc.model_flags('/fake/clang19-zen4'),
+                                 ('-std=c++20', '-O3', '-march=native', '-mno-avx512f'))
+            gc.model_flags.cache_clear()
+
+            # 3. AVX2 gather miscompile (e.g. LLVM 19.1.x on Skylake) falls back to -fno-slp-vectorize.
+            with patch.object(gc.platform, 'machine', return_value='x86_64'), \
+                    patch.object(gc, '_passes_backend_probes',
+                                 side_effect=lambda _c, f, _d: '-fno-slp-vectorize' in f):
+                self.assertEqual(gc.model_flags('/fake/clang19-skylake'),
+                                 ('-std=c++20', '-O3', '-march=native', '-fno-slp-vectorize'))
+            gc.model_flags.cache_clear()
+
+            # 4. Real host /usr/bin/clang++ (if present) must pass all probes under returned flags.
+            clang = Path('/usr/bin/clang++')
+            if clang.is_file():
+                flags = gc.model_flags(str(clang))
+                self.assertEqual(flags[:3], ('-std=c++20', '-O3', '-march=native'))
+                with tempfile.TemporaryDirectory() as tmp:
+                    self.assertTrue(gc._passes_backend_probes(str(clang), flags, Path(tmp)))
+        finally:
+            gc.model_flags.cache_clear()
+
 
 if __name__ == '__main__':
     unittest.main()
