@@ -36,8 +36,7 @@ PREFIX = ('xmr-resolve', 'hier-flatten', 'comb-loop-elim', 'split-static-array',
           'dead-code-elim', 'expr-opt', 'used-bits', 'split-nodes', 'dead-code-elim')
 GSIM_TIMERS = ('ConstantAnalysis#0', 'RemoveDeadNodes#1')
 INSTRUMENTATION_ENV = ('WOLVRIX_HIER_FLATTEN_PROFILE', 'WOLVRIX_SIMPLIFY_PHASE_TIMING',
-                       'WOLVRIX_CLE_DEBUG', 'WOLVRIX_GRHSIM_PERF',
-                       'WOLVRIX_GRHSIM_SN_TIMING')
+                       'WOLVRIX_CLE_DEBUG')
 
 
 def environment():

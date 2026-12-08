@@ -9,23 +9,27 @@ logic, and does not extend or call a shared xs-components case template.
 `cases.json` records the real XiangShan source file used as the origin for each
 case, the extracted DUT top, scale, and benchmark TB.
 
-Run the full matrix:
+List the cases:
 
 ```bash
-make -C testcase/xs-components matrix
+make -C testcase/xs-components list
 ```
 
-Run one case:
+Generate both input formats for one case and build its GSIM model:
 
 ```bash
-make -C testcase/xs-components CASE=XsReal000PipelineLoadunitLarge one
+make -C testcase/xs-components CASE=XsReal000PipelineLoadunitLarge generate gsim
 ```
 
-Outputs are under `testcase/xs-components/build/<case>/`:
+Outputs are under `ptmp/xs-components/<case>/`:
 
 - `chisel-fir/<case>.fir`: FIRRTL source for GSIM.
-- `chisel-sv/<case>.sv`: SystemVerilog source for GrhSIM.
+- `chisel-sv/<case>.sv`: SystemVerilog source.
 - `gsim/model/`: generated GSIM C++ model.
+
+The GSIM/GrhSIM `one` and `matrix` recipes and their output paths are recorded
+at `grhsim-mt/pre-delete`:
+
 - `grhsim/model/`: generated GrhSIM C++ model.
 - `tb/<case>_bench.log`: co-simulation verification and benchmark log.
 - `stats/model_stats.json`: per-case performance and static model stats.

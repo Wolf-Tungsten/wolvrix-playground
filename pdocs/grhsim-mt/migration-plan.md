@@ -17,6 +17,7 @@
 - 新侧现有的 grhsim 流程全部删除，只保留 FIRRTL 输入能力。
 - 迁移前期输入仍是香山的 SV 输出（slang 前端），与旧流程一致，便于同输入对比。FIRRTL 输入在最后一个阶段才接入。
 - 验收入口保持 `make xs_grhsim_p22d`（clang/clang++），32 线程、CoreMark、NEMU DiffTest。
+- 不含 CModel（决策 D9）：五个可替换模型全部用 RTL。`tools/{bpu,rob_wb_meta,diff_rat_buffer}/` 与对应绑定脚本不迁移，Makefile 里 P22D 的模型默认值改为 rtl。
 - 性能参考：本机（Ryzen 9 7950X3D，32 逻辑核）旧流程 8 次中位数 14.49 kcycles/s，见旧 worktree 的 `pdocs/xs_grhsim32_opt/TNO0027_p22d_local_benchmark_20261208.md`。该数字基于旧版香山 RTL；迁移使用主检出的新版香山（决策 D1），正式基线在 M0 用旧流程在新版香山上重测。
 
 这不是一次 `git merge`。两侧都重写了同名文件（`activity_schedule.cpp`、`repcut.cpp`、`verilator_repcut_package.cpp`），核心头文件已换名换命名空间，文本合并没有意义。做法是按文件把旧侧实现移植到新 IR API 上。
@@ -94,11 +95,11 @@ P22D 路径上按行数排序的主要文件（旧侧行数）：
 - 把旧 wolvrix `e3f7586` 取进主 wolvrix 对象库并打本地引用（现在只能靠 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 访问）。
 - 给新侧删除前的状态打标签（wolvrix `adb91bb4`，外层 `973eaf5`），作为被删流程的唯一存档点。
 - 保留旧 worktree 及其 `build/xs/grhsim32-p22d` 作为对照，不清理。
-- 重建基线（决策 D1 的后果）：在旧 worktree 的副本里把香山、DiffTest、ready-to-run 切到主检出的版本（`d2018eb9a` / `6063fcf8` / `912f9212`），用旧流程重跑 `make xs_grhsim_p22d`。三个 CModel 绑定脚本（`xs_bpu.py`、`xs_rob_wb_meta.py`、`xs_diff_rat_buffer.py`）按新版 SV 的端口签名修正，旧 `difftest/grhsim.mk` 的改动（`-pthread`、模型静态库链接方式）移到新版 DiffTest 上。这些修正 M5 原样复用。产出新版香山上的旧流程检查点与 8 次测速，作为 M2 对账和 M6 性能对比的同输入基线。
+- 重建基线（决策 D1 的后果）：在旧 worktree 的副本里把香山、DiffTest、ready-to-run 切到主检出的版本（`d2018eb9a` / `6063fcf8` / `912f9212`），用旧流程重跑 `make xs_grhsim_p22d`。全部模型用 RTL（决策 D9，CModel 在新版 RTL 上绑不上），旧 `difftest/grhsim.mk` 的改动（`-pthread`、模型静态库链接方式）移到新版 DiffTest 上。这些修正 M5 原样复用。产出新版香山上的旧流程检查点与 8 次测速，作为 M2 对账和 M6 性能对比的同输入基线。
 - 核对报告中影响方案的事实：新 SV 前端对香山是否产生 `combArrayUpdate` 和多维状态；`validateRtlInputWithoutSemanticPartitions` 是否会拒绝 SV 路径的图；旧侧 `e3f7586` 是否已推送到远端。
 - 确认第 7 节决策项。
 
-门：旧流程在新版香山上跑通并有测速数据。若新版 RTL 使 CModel 无法绑定（被替换模块结构变化），停下来报告，由用户决定是修 CModel 还是该模型退回 RTL。
+门：旧流程（全 RTL 模型）在新版香山上跑通并有测速数据。
 
 ### M1 删除新侧 grhsim 流程
 
@@ -154,17 +155,17 @@ wolvrix 内删除：
 
 ### M5 外层工具链与香山跑通
 
-- 从旧分支按路径取入：`scripts/grhsim32.py`、`grhsim32_pgo_probe.py`、`grhsim_compiler.py`、`repcut_grhsim_*`、`config/grhsim32.json`、`tools/grhsim32/`（只取在用的）、`tools/{bpu,rob_wb_meta,diff_rat_buffer}/`、`scripts/xs_{bpu,rob_wb_meta,diff_rat_buffer}.py`、旧 Makefile 的 P22D 目标段。
+- 从旧分支按路径取入：`scripts/grhsim32.py`、`grhsim32_pgo_probe.py`、`grhsim_compiler.py`、`repcut_grhsim_*`、`config/grhsim32.json`、`tools/grhsim32/`（只取在用的）、旧 Makefile 的 P22D 目标段（模型默认值改为 rtl）。CModel 目录与绑定脚本不取（D9）。
 - `tools/grhsim32` 中 `fine_state_probe.cpp`、`initial_graph.hpp`、`postcut_export.hpp`、`repcut_grhsim_assignment_extract.hpp` 直接操作 IR，按新 API 移植；postcut 模型二进制格式保持不变，使 `postcut_refine`、`pgo_calibrate`、`score` 不必改。
 - PGO 探针脚本解析发射出的 C++ 与注解，发射格式保持不变即可沿用。
-- 香山、DiffTest、ready-to-run 用主检出的版本，CModel 绑定脚本与 `grhsim.mk` 改动取 M0 修正后的版本。主检出 `grhsim.mk` 里属于被删流程的模型编译选项与 perf/supernode 计时 ABI 宏随之清理。
+- 香山、DiffTest、ready-to-run 用主检出的版本，DiffTest 的 harness 改动取 M0-A2a 的移植（分支 `grhsim-mt/m0-a2a-difftest`，`c53962d`）；选中存储器路径用 `socMisc`。主检出 `grhsim.mk` 里属于被删流程的模型编译选项与 perf/supernode 计时 ABI 宏随之清理。
 
 门：`make xs_grhsim_p22d` 先关 PGO 跑通第一阶段并通过 100 周期冒烟，再开两阶段 PGO 全流程跑通。
 
 ### M6 等价与性能验收
 
 - CoreMark 100,000 周期、NEMU DiffTest、32 线程，连续 8 次全部通过。
-- 性能与 M0 重建的基线（旧流程、新版香山）同机同条件对比，目标不低于其 97%。低于此线时按阶段对账：分区统计（单元数、single-eval 单元数、跨分区 negedge 边）、每分区 TSC 计时、生成代码规模（翻译单元数）。
+- 性能与 M0 重建的基线（旧流程、新版香山、全 RTL 模型，7.70 kcycles/s，见 [M0-baseline.md](M0-baseline.md)）同机同条件对比，目标不低于其 97%，即 7.47 kcycles/s。低于此线时按阶段对账：分区统计（单元数、single-eval 单元数、跨分区 negedge 边）、每分区 TSC 计时、生成代码规模（翻译单元数）。
 - 清理：pybind 的 `emit_grhsim_cpp`、`emit_grhsim_repcut_package` 及旧 `tests/pybind`；`wolvrix/docs` 中流程文档；`AGENTS.md` 更新为新的文件布局与命令；在本目录记录验收数据。
 
 ### M7 接入 FIRRTL 输入
@@ -187,11 +188,12 @@ D1、D2 由用户指定，D3–D8 按建议采纳（2026-12-08）。
 | D5 | decode-table、behavior group 与内建函数 | 不迁移，P22D 检查点中实例数为 0 |
 | D6 | `AGENTS.md` 中宽值 `_BitInt` 例外 | 随被删流程撤销，迁移后的后端回到指针式 helper 路线。之后要不要在新后端上重做该优化另议 |
 | D7 | 外层仓库如何带入旧分支内容？两侧相对合并基分别 +239 与 +460 提交 | 按路径从旧分支取文件，不做分支合并。提交信息注明来源提交 |
+| D9 | 新版香山上三个 CModel（BPU、ROB 写回元数据、DiffRat）都无法绑定：BPU 删了 `VictimBtb` 且端口大改，ROB 结构改为 352 行单记录，`DiffRatStateBuffer` 模块已不存在 | **已定：暂不加入 CModel。** 基线与迁移后的流程都用全 RTL 模型。CModel 的重做不在本次迁移范围内 |
 | D8 | 旧 `pdocs/xs_grhsim32_opt/`（34 篇）与 `docs/grhsim32.md` | 一并取入主检出，作为流程与优化的设计记录 |
 
 ## 8. 风险
 
-- **新版香山上 CModel 可能绑不上。** 三个 CModel 替换的是具体的 SV 模块（`Bpu.sv`、`Rob.sv`、`RenameTableWrapper.sv`），绑定脚本校验端口签名，BPU 还要清零 2,040 个 XMR 探针。RTL 版本一变这些都可能失效，M0 最先暴露。
+- **基线性能不再是 14.49 kcycles/s。** 新版香山配置不同（`DefaultConfig` 现为 16 MB TileLink L3、1 MB L2），且不含 CModel（D9）。M6 只和 M0 重建的全 RTL 基线比。
 
 - **数组语义改变触及发射器的假设。** 旧发射器处处假定值是扁平位向量。SV 前端在新 IR 下会产生带形状的值与多索引读，发射、调度代价、位需求分析都受影响。M0 先摸清香山图里新 op 的实际分布，再定 M3 的工作面。
 - **`reg-to-mem` 是重新设计而非移植。** 它决定大量寄存器阵列能否走存储器路径，直接影响性能。新 SV 前端可能已经把一部分阵列直接保留为带形状的状态，M2 的 op 对账会给出还剩多少要恢复。

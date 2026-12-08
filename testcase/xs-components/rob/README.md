@@ -1,5 +1,12 @@
 # XiangShan ROB 独立提取与真实 trace 基准
 
+当前 `rob-firrtl-input` 从 `ROB_SOURCE_RTL` 的聚合 RTL 和
+`ROB_FIRRTL_MANIFEST` 指定的整机摄入清单准备独立 ROB FIRRTL，在
+`ROB_WORK` 下写出 `Rob.fir`、`Rob_gsim.fir` 和 `firrtl-sources.json`。
+`rob-trace-plain-plan` 使用 `ROB_TRACE_LAYOUT` 与 `ROB_PORT_PAIRING`
+指定的已有布局和端口映射。下文的仿真对比、测速与旧命令记录对应
+`grhsim-mt/pre-delete`。
+
 目标实例：`cpu$l_soc$core_with_l2$core$backend$inner_ctrlBlock$rob`。独立顶层为 `Rob`，包含全部子模块。
 
 ## 提取与导出

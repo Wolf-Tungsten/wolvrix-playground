@@ -16,22 +16,15 @@ the target high bits are a synthetic value because the logic only reads `[21:0]`
 From the repository root:
 
 ```sh
-make -C testcase/xs-bugcase/CASE_026 run
+make -C testcase/xs-bugcase/CASE_026 build
 ```
 
-This builds Verilator and the GrhSIM IR CPU model from the same SV and executes
-both in one harness. It succeeds only if all vectors match and the
-reference/oracle and hit-selection controls agree. `reproduce` retains the
-historical mode that succeeds only when the cycle-10286 bug appears; it should
-fail with the fixed implementation.
+This builds the Verilator reference under `ptmp/xs-bugcase/CASE_026/`.
 
-All generated code, binaries, IR files, and `results.csv` go under
-`ptmp/xs-bugcase/CASE_026/`. The case uses the installed repository Python
-binding; it does not install packages or rebuild Wolvrix. Build concurrency is
-limited to two jobs per generated Makefile. The GrhSIM model is regenerated
-on each invocation so a previous model cannot hide a binding change. After
-editing Wolvrix, rebuild the binding through the repository's `make py_install`
-before running this case.
+At `grhsim-mt/pre-delete`, the `run` recipe built the Verilator and GrhSIM IR
+CPU models from the same SV and checked all vectors against the reference
+and the hit-selection controls. The archived `reproduce` recipe checked for
+the cycle-10286 bug.
 
 Before the 2026-10-18 fix: 72 vectors, 51 mismatches, zero reference/oracle or
 hit-selection control errors. The first vector produced
@@ -56,4 +49,4 @@ If the original generated RTL is present, `make -C
 testcase/xs-bugcase/CASE_026 verify-extraction` checks that the position checks
 through target-comparison expression match the original source verbatim.
 This check passed in the final verification.
-Normal build and replay do not require that RTL or the full XiangShan tree.
+The reference build uses the local fixture.

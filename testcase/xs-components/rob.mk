@@ -15,14 +15,21 @@ ROB_SOURCE_RTL ?= $(ROB_REPO)/ptmp/xs/rtl/rtl
 GSIM_BIN ?= ../../reference/gsim/build/gsim/gsim
 ROB_FIXTURE := $(abspath rob)
 ROB_WORK ?= $(ROB_REPO)/ptmp/xs-components-rob
+ROB_FIRRTL_MANIFEST ?=
 ROB_GSIM := $(abspath $(GSIM_BIN))
 
-.PHONY: rob-extract rob-ir rob-gsim-ir rob-gsim-model
+.PHONY: rob-extract rob-firrtl-input rob-ir rob-gsim-ir rob-gsim-model
 rob-extract:
 	@mkdir -p "$(ROB_WORK)"
 	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) scripts/extract_rob.py \
 		--source "$(ROB_SOURCE_RTL)" --output "$(ROB_FIXTURE)" --work "$(ROB_WORK)" \
 		> "$(ROB_WORK)/extract.log" 2>&1
+
+rob-firrtl-input:
+	@test -f "$(ROB_FIRRTL_MANIFEST)" || { echo "Set ROB_FIRRTL_MANIFEST to the SimTop FIRRTL inputs manifest"; exit 1; }
+	$(MAKE) --no-print-directory rob-extract ROB_FIXTURE="$(abspath $(ROB_WORK))/fixture"
+	PYTHONDONTWRITEBYTECODE=1 $(ROB_PYTHON) "$(ROB_REPO)/scripts/prepare_xs_rob_firrtl.py" \
+		"$(ROB_WORK)" "$(ROB_WORK)/fixture/Rob.fir" "$(ROB_SOURCE_RTL)/SimTop.fir" "$(ROB_FIRRTL_MANIFEST)"
 
 rob-gsim-ir:
 	@test -f "$(ROB_FIXTURE)/Rob.fir"

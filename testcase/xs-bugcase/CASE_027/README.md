@@ -19,12 +19,11 @@ and simultaneous writes to all slots, including a nested array field. Both
 whole-struct reads and explicit scalar-field reconstruction are checked for
 512 cycles and 10,240 lane/field comparisons.
 
-```sh
-make -C testcase/xs-bugcase/CASE_027 run
-```
+The ingest-only regression is registered as `ingest-struct-array-fieldwise`
+and runs through `make test_wolvrix`. The original GrhSIM replay recipe is
+available at `grhsim-mt/pre-delete` as `make -C testcase/xs-bugcase/CASE_027 run`.
 
-Artifacts are written to `ptmp/xs-bugcase/CASE_027/`. The GrhSIM model is regenerated
-on each invocation. Before the fix, the ingest-only regression reports a 49-bit
+Before the fix, the ingest-only regression reports a 49-bit
 partial-write concat where the largest leaf storage is 32 bits.
 With only the write fix applied, explicit member reads fail at cycle 1;
 consuming each array dimension must also narrow the scalar leaf width.

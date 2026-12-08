@@ -1,6 +1,6 @@
-# M1-B2 停用的仿真断言
+# M1 停用的仿真断言
 
-M7 接回新后端时，可按下表恢复测试。文件及行号以 Wolvrix 提交 `b2fdb5e8` 为准，例如 `git -C wolvrix show b2fdb5e8:tests/ingest/test_firrtl_comb.cpp`。每行标明断言的位置、原测试名、预期行为和输入。对由同一个断言模板执行的阶段、参数或端口，在对应行列出各变体。组合条件按原断言保留在同一行。内联 fixture 位于原测试函数中，FIRRTL 数据文件相对于 `tests/ingest/data/firrtl/`，变换数据文件相对于 `tests/transform/data/`。
+M7 接回新后端时，可按下表恢复测试。M1-B2 登记 364 条，M1-B3 另登记 7 处仿真观察。M1-B2 的文件及行号以 Wolvrix 提交 `b2fdb5e8` 为准，例如 `git -C wolvrix show b2fdb5e8:tests/ingest/test_firrtl_comb.cpp`。每行标明断言的位置、原测试名、预期行为和输入。对由同一个断言模板执行的阶段、参数或端口，在对应行列出各变体。组合条件按原断言保留在同一行。内联 fixture 位于原测试函数中，FIRRTL 数据文件相对于 `tests/ingest/data/firrtl/`，变换数据文件相对于 `tests/transform/data/`。
 
 执行检查包括普通 GRH 的测试解释器、共享 GrhSIM oracle，以及 C++ 发射后生成的驱动和退出检查。旧发射夹具 `tests/ingest/firrtl_emit_fixture.hpp` 先转换、分区、生成模型和驱动，由外层 Makefile 执行生成的 `run.mk`。下表同时记录随旧后端转换移除的验收检查。摄入、结构、语义树、源身份、JSON 和通用 pass 的独立断言仍在各测试中。
 
@@ -408,7 +408,21 @@ SplitNodes 的共享逐样本等价断言位于 `tests/transform/test_f32_split_
 | `tests/transform/f34_common_expr.cpp:2066` | `equivalentArrayCoordinates` | 不同位宽但同值的索引共享，另一个元素、动态坐标和越界输出保持区分 | 内联 `array=0xa715`，index 0–3 |
 | `tests/transform/f34_common_expr.cpp:2134` | `namedAssignmentsWithResolvedInputs` | 已解析/不同/未解析/数组输入变体的 concat 输出保持 `((data&1)<<1) ∣ extra` | 内联四种输入绑定情况 |
 
+## M1-B3 通用 GRH 变换观察
+
+以下行号对应 Wolvrix `e8a1d251` 中的 `tests/transform/test_grhsim_transforms.cpp`。其余通用检查保留在 `test_grh_passes.cpp`，由 CTest `transform-grh-passes` 执行。
+
+| 原行号 | 测试 | 停用的行为检查 |
+| --- | --- | --- |
+| 330、341 | `testF24UsedBitsIndexedReadKeepsFullIndex` | 遍历 16 个地址，UsedBits 及后续 DCE 前后均选择同一行。 |
+| 363、365 | `testF24UsedBitsPreservesFourStateArithmetic` | 四态加、减、乘的低 4 位仍全为 X，分别在 DCE 前和 DCE 后校验。 |
+| 391 | `testF24UsedBitsPreservesFourStateArithmetic` | 常量分析后，旧两态转换把低 4 位 X 投影为 `4'h0`，原图与重写图结果一致。 |
+| 415 | `testF24UsedBitsPreservesFourStateArithmetic` | 加、减、乘收窄为低 4 位时结果保持一致，输入为 `lhs=0..255` 和 `rhs=255-lhs`。 |
+| 480–484 | `testGrhToGrhsimSemanticTree` | 转换普通 SV 风格的图时，图仍无 SemanticTree，所有 op 和 value 的 SemanticId 列表为空。 |
+| 551 | `testF24SplitNodesShapedInputView` | 有符号和无符号形状为 `{3}` 的输入均保持相同切片位值，输入为 `bits * 0x010101`，其中 `bits=0..255`。 |
+| 594 | `testF24SplitNodesRecursiveOperandsAndAttributes` | 递归切片保持 mux 表达式的两个输出，在 512 组输入上比较。 |
+
 ## 后续衔接
 
 - `firrtl-widths` 和 `firrtl-aggregate` 的小型 GRH 解释器没有 GrhSIM 依赖，继续覆盖原有算术与聚合语义。
-- M1-B3 删除仍供纯仿真目标使用的 `grhsim_oracle.hpp` 与旧仿真库源文件。M1-B4 负责外层仍调用生成版 `run.mk` 的目标，其中包括 `test_firrtl_comb`、`test_firrtl_state`、`test_firrtl_memory`、`test_firrtl_effects`、`test_firrtl_target`、`test_ingest_mixed`，历史驱动逻辑可从上列原版本恢复。
+- M1-B3 删除了仍供纯仿真目标使用的 `grhsim_oracle.hpp` 与旧仿真库源文件。M1-B4 将 `test_firrtl_comb`、`test_firrtl_state`、`test_firrtl_memory`、`test_firrtl_effects`、`test_firrtl_target` 和 `test_ingest_mixed` 改为执行本地检查；原来的 `run.mk` 驱动可从上列原版本恢复。

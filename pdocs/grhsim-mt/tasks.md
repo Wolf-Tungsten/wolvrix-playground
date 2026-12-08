@@ -15,12 +15,13 @@
 
 | 任务 | 线 | 内容 | 门 | 依赖 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| M0-B1 | B | 把旧 wolvrix `e3f7586` 取进主 wolvrix 对象库并建本地引用；两仓库打删除前标签；核对旧提交是否在远端；提交 `pdocs/grhsim-mt/` | 引用与标签可解析，主 wolvrix 内可直接 `git diff` 两侧 | 无 | 待办 |
-| M0-A1 | A | 新建基线 worktree `ptmp/grhsim-mt/baseline-newxs`（旧分支代码 + 新版香山/DiffTest/ready-to-run），复用已有对象与已编译的原生工具，生成新版香山 SV | SV 生成成功；给出三个被 CModel 替换的模块在新旧 RTL 间的端口差异 | 无 | 待办 |
-| M0-A2 | A | 按新版 SV 修正三个 CModel 绑定脚本；把旧 `grhsim.mk` 改动移到新版 DiffTest | 三个绑定步骤通过；前端产出 `memory.grhb` | M0-A1 | 待办 |
-| M0-A3 | A | 旧流程在新版香山上跑通 `make xs_grhsim_p22d`（第一阶段、PGO、最终模型） | 冒烟通过，产出 `emu` | M0-A2 | 待办 |
-| M0-A4 | A | 若 M0-A3 超时：从断点续跑到最终 `emu` | 同上 | M0-A3 | 备用 |
-| M0-A5 | A | 8 次 100,000 周期 32 线程测速；检查点 op 统计；写基线记录 | 8 次 DiffTest 全过；`pdocs/grhsim-mt/M0-baseline.md` | M0-A3，机器空闲 | 待办 |
+| M0-B1 | B | 把旧 wolvrix `e3f7586` 取进主 wolvrix 对象库并建本地引用；两仓库打删除前标签；核对旧提交是否在远端；提交 `pdocs/grhsim-mt/` | 引用与标签可解析，主 wolvrix 内可直接 `git diff` 两侧 | 无 | 完成 |
+| M0-A1 | A | 新建基线 worktree `ptmp/grhsim-mt/baseline-newxs`（旧分支代码 + 新版香山/DiffTest/ready-to-run），复用已有对象与已编译的原生工具，生成新版香山 SV | SV 生成成功；给出三个被 CModel 替换的模块在新旧 RTL 间的端口差异 | 无 | 完成 |
+| M0-A2a | A | 把旧 GrhSIM harness 胶水移到新版 DiffTest；三个模型全部用 RTL，跑到前端检查点 | DiffTest 移植已提交；产出 `memory.grhb` 与 op 统计 | M0-A1 | 完成 |
+| M0-A2b | A | CModel 处理 | — | — | 取消（D9：暂不加入 CModel） |
+| M0-A3 | A | 旧流程在新版香山上跑通 `make xs_grhsim_p22d`（全部模型用 RTL；第一阶段、PGO、最终模型） | 冒烟通过，产出 `emu` | M0-A2a | 完成 |
+| M0-A4 | A | 若 M0-A3 超时：从断点续跑到最终 `emu` | 同上 | M0-A3 | 不需要 |
+| M0-A5 | A | 8 次 100,000 周期 32 线程测速；检查点 op 统计；写基线记录 | 8 次 DiffTest 全过；`pdocs/grhsim-mt/M0-baseline.md` | M0-A3，机器空闲 | 完成 |
 
 ## M1 删除新侧 grhsim 流程
 
@@ -28,11 +29,11 @@
 
 | 任务 | 内容 | 门 | 依赖 | 状态 |
 | --- | --- | --- | --- | --- |
-| M1-B1 | 切断通用代码对 grhsim 的依赖：`input_validation.hpp` 的两处检查、单时钟标记（`grh/ops.cpp`、`split_nodes.cpp`、`split_static_array.cpp`）、删除 `event-exemption` | 构建通过，ctest 无新增失败 | M0-B1 | 待办 |
-| M1-B2 | 测试解耦：FIRRTL 与通用测试中依赖 CPU 发射器的仿真断言停用并列清单，移除 `firrtl_emit_fixture.hpp`、`grhsim_oracle.hpp` 的依赖 | 保留的摄入/通用测试不再链接 grhsim 发射器且通过；停用清单写入 `pdocs/grhsim-mt/M1-disabled-assertions.md` | M1-B1 | 待办 |
-| M1-B3 | 删除 wolvrix 源码：grhsim dialect、`transform/grhsim*`、`emit/grhsim*`、运行时、sample replay、相关 app、工厂项、pybind 动作、CMake 登记、仅仿真的测试 | 构建通过，剩余 ctest 全绿 | M1-B2 | 待办 |
-| M1-B4 | 删除 wolvrix 的 grhsim 文档；外层删除 `scripts/grhsim/`、`grhsim_flow.py`、规则检查与对应 Makefile 目标；外层 FIRRTL 脚本解耦；更新 `AGENTS.md` | `make` 目标表无悬空引用；FIRRTL 输入与摄入目标仍可用 | M1-B3 | 待办 |
-| M1-B5 | 阶段验收：全量构建、全量 ctest、`test_ingest_*` 目标、`rg -i grhsim` 余项审计；写 `pdocs/grhsim-mt/M1-acceptance.md` | 规划 M1 的门 | M1-B4 | 待办 |
+| M1-B1 | 切断通用代码对 grhsim 的依赖：`input_validation.hpp` 的两处检查、单时钟标记（`grh/ops.cpp`、`split_nodes.cpp`、`split_static_array.cpp`）、删除 `event-exemption` | 构建通过，ctest 无新增失败 | M0-B1 | 完成 |
+| M1-B2 | 测试解耦：FIRRTL 与通用测试中依赖 CPU 发射器的仿真断言停用并列清单，移除 `firrtl_emit_fixture.hpp`、`grhsim_oracle.hpp` 的依赖 | 保留的摄入/通用测试不再链接 grhsim 发射器且通过；停用清单写入 `pdocs/grhsim-mt/M1-disabled-assertions.md` | M1-B1 | 完成 |
+| M1-B3 | 删除 wolvrix 源码：grhsim dialect、`transform/grhsim*`、`emit/grhsim*`、运行时、sample replay、相关 app、工厂项、pybind 动作、CMake 登记、仅仿真的测试 | 构建通过，剩余 ctest 全绿 | M1-B2 | 完成 |
+| M1-B4 | 删除 wolvrix 的 grhsim 文档；外层删除 `scripts/grhsim/`、`grhsim_flow.py`、规则检查与对应 Makefile 目标；外层 FIRRTL 脚本解耦；更新 `AGENTS.md` | `make` 目标表无悬空引用；FIRRTL 输入与摄入目标仍可用 | M1-B3 | 完成 |
+| M1-B5 | 阶段验收：全量构建、全量 ctest、`test_ingest_*` 目标、`rg -i grhsim` 余项审计；写 `pdocs/grhsim-mt/M1-acceptance.md` | 规划 M1 的门；删除清单分类审计 | M1-B4 | 进行中 |
 
 ## M2 及以后
 
@@ -50,3 +51,23 @@
 ## 进度记录
 
 （每个任务结束后追加一行：日期、任务、结果、提交。）
+
+- 2026-12-08 M0-B1 完成（4 分钟）。wolvrix 本地分支 `grhsim-mt/old-p22d` 指向 `e3f7586`；两仓库本地标签 `grhsim-mt/pre-delete`（wolvrix `adb91bb4`，外层 `973eaf5`）；四个提交都已在远端。外层提交 `446d0bd`。静态核对：新 SV 前端不产生语义树和 `combArrayUpdate`，校验器不会拒绝 SV 路径；但会产生带形状的值、`arrayCreate`、多索引 `sliceArray`、多维 `registerDecl`，M3 发射器必须支持这些。
+
+- 2026-12-08 M0-A1 完成（19 分钟）。基线 worktree `ptmp/grhsim-mt/baseline-newxs`（分支 `grhsim-mt/baseline-newxs`，提交 `46f8e4c`），新版香山 SV 已生成。**三个 CModel 在新版香山上都触发停止条件，不是改端口能解决的**：BPU 端口 2,586→1,913，`VictimBtb` 被删，预测器行为变了；ROB 行数 160×2 槽→352 行单记录，写回 29→24 路，`robIdx` 8→9 位；`DiffRatStateBuffer` 模块整个不存在了。另：新版 `DefaultConfig` 是 `TLConfig` 的别名（16 MB TileLink L3、1 MB L2），旧版同名配置是 32 MB OpenLLC、2 MB L2。M0-A2 拆为 A2a（与 CModel 无关的部分，先做）和 A2b（等用户决定）。
+
+- 2026-12-08 M1-B1 完成（25 分钟）。wolvrix 提交 `b2fdb5e8`。通用校验不再依赖 grhsim，`event-exemption` 与单时钟路径已删。全量 ctest 改动前后均为 117 通过 0 失败；随单时钟路径删掉了 5 个测试目标中的约 19 个测试函数（清单见 `ptmp/grhsim-mt/status/M1-B1.md`）。遗留：外层单时钟流程与 `test_grhsim_cpu_st_cpp_single_clock` 目标现已失效，M1-B4 清理。
+
+- 2026-12-08 M0-A2a 完成（13 分钟）。DiffTest 移植提交 `c53962d`（分支 `grhsim-mt/m0-a2a-difftest`），基线驱动提交 `40f2878`（新增 `--frontend-only`、`--frontend-tool`；两个选中存储器路径 `nocMisc`→`socMisc`）。全 RTL 模型的旧流程前端在新版香山上跑通（160 秒）。检查点对比（旧版香山+三个 CModel → 新版香山全 RTL）：寄存器声明 329,501→311,342，存储器声明 4,345→4,806，存储器读 1,683→886，存储器写 4,752→4,181，锁存器 88→410，数组切片 6,872→11,403，DPI 调用 10,091→6,527，总 op 5,945,971→5,795,756。这组新数字是 M2 对账的参照。
+
+- 2026-12-08 用户决定（D9）：暂不加入 CModel。基线与迁移后的流程都用全 RTL 模型（BPU、ROB 写回元数据、DiffRat、SSIT、Dispatch 均为 rtl）。M0-A2b 取消，M0-A3 的全 RTL 构建即正式基线。
+
+- 2026-12-08 M1-B2 完成（24 分钟）。wolvrix 提交 `e8a1d251`，外层提交 `266056b`。32 个保留的测试源文件与仿真预言解耦，ctest 仍为 117 通过 0 失败。停用的仿真断言共 364 条，登记在 [M1-disabled-assertions.md](M1-disabled-assertions.md)，M7 据此恢复。遗留：外层 Makefile 中 FIRRTL comb/state/memory/effects/target/mixed 的包装目标仍期望生成的仿真 `run.mk`，M1-B4 处理。
+
+- 2026-12-08 M0-A3 完成（25 分钟）。基线驱动提交 `9acaad1`（新增 `--resume`、`--prebuilt-tools`、`--stage-deadline`）。旧流程全 RTL 模型在新版香山上完整跑通：两阶段 PGO、最终 `emu`、100 周期冒烟通过；另跑 16,000 周期，DiffTest 开启，退休 6,896 条指令无失配。完整构建约 17.5 分钟；初始图 302,260 节点、598,792 边；第一阶段选种子 6，最终选种子 4；最终包 7,976 个翻译单元。M0-A5（测速）等 M1-B3 结束、机器空闲后再跑。
+
+- 2026-12-08 M1-B3 完成（16 分钟）。wolvrix 提交 `4a22294a`：141 个文件，删除 58,290 行。ctest 登记 117→102（删 16 个仿真专用目标，新增 `transform-grh-passes` 承接原 `grhsim-transform-tests` 里的通用回归），102 通过 0 失败；Python 模块构建与 9 个摄入测试通过。另停用 7 处仿真观察断言（清单在 `ptmp/grhsim-mt/status/M1-B3.md`，M7 恢复时并入停用清单）。FIRRTL inspector 原先无条件调用被删的 pass，已改为报告语义树统计。非文档的 `grhsim` 余项 8 个文件，均为保留的兼容名（provenance 键、环境变量、旧检查点拒绝、trace 标签）。
+
+- 2026-12-08 M0-A5 完成（9 分钟），**M0 全部完成**。外层提交 `4be3a66`，记录在 [M0-baseline.md](M0-baseline.md)。**正式基线：7.70 kcycles/s**（墙钟中位数 12.985 秒，范围 12.43–14.61 秒；8 次全部通过 DiffTest，各退休 238,535 条指令）。M6 的 97% 线为 7.47 kcycles/s。结构数据：32 分区、20 个 single-eval 单元、0 条跨单元 negedge 边、7,976 个翻译单元。
+
+- 2026-12-09 M1-B4 完成（33 分钟）。wolvrix 提交 `3403d5b1`，外层提交 `34ab477`（480 个文件，删除 98,658 行，范围比预期的 `scripts/grhsim/` 118 个文件大得多：还包括事件/CPU/单时钟的回归与性能配方、30 个 workload Makefile 中的退役规则等共 414 个路径）。`test_wolvrix` 102 通过；摄入目标全过；45 个保留的根目标与 28 个 workload 目标 `make -n` 通过。若干保留脚本被改写而非裁剪（FIRRTL inspector、compare/replacer、ROB trace 配方、pipeline manifest）。可选的 `test_firrtl_target`（1.6 GB 冻结输入）失败：`latch-transparent-read` 拒绝 ClockGate 夹具中的语义树成员关系，是否由 M1 引起待 M1-B5 查明。M1-B5 增加一项：对全部删除内容做分类审计，防止误删。
