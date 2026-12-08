@@ -4577,5 +4577,6 @@ include $(REPO_ROOT)/scripts/grhsim/difftest.mk
 include $(REPO_ROOT)/scripts/grhsim/xiangshan.mk
 include $(REPO_ROOT)/scripts/grhsim/xiangshan-build.mk
 include $(REPO_ROOT)/scripts/grhsim/rob.mk
+include $(REPO_ROOT)/scripts/grhsim/rtl-attribution.mk
 include $(REPO_ROOT)/scripts/grhsim/logperf.mk
 include $(REPO_ROOT)/scripts/grhsim/provenance.mk
