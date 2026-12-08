@@ -46,7 +46,8 @@ updates `Rob.debug_lqIdx`, `debug_sqIdx`, and `debug_exuData`. It defaults to
 RTL write priorities, and calls a C++20 update function at each rising edge.
 The existing ROB read logic receives the load index, store index and execution data
 for all 320 half-entries through aliases into the committed state. The C++ boundary
-passes the full 3,080-byte state in each direction. The build records the
+passes the 592-bit request vector and returns a 64-bit winner mask (`indexed-wb-v1`)
+driving 95 sparse array write ports. The build records the
 source hashes in `rob-wb-meta/binding.json`.
 [Update function](../tools/rob_wb_meta/writeback.cpp) · [RTL binding](../scripts/xs_rob_wb_meta.py)
 

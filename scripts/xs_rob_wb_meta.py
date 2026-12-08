@@ -9,7 +9,7 @@ import subprocess
 from grhsim_compiler import model_flags
 
 SOURCE = Path(__file__).resolve().parents[1] / 'tools/rob_wb_meta/writeback.cpp'
-IMPLEMENTATION = 'indexed-wb-packed-v1'
+IMPLEMENTATION = 'indexed-wb-v1'
 FIELDS = {'lqIdx': 7, 'sqIdx': 6, 'exuData': 64}
 # Payload sources in the fingerprinted write cones. An unrelated new RTL input
 # must not silently turn a constant-zero assignment into a write of that input.
@@ -82,15 +82,6 @@ def input_ports(header):
         r'^  input\s+(?:\[(\d+):0\]\s+)?(\w+),?$', header,re.M)}
 
 
-FIELD_BASE = {'exuData': 0, 'lqIdx': 320 * 64, 'sqIdx': 320 * (64 + 7)}
-STATE_BITS = sum(FIELDS.values()) * 320
-
-
-def location(field, slot):
-    width = FIELDS[field]
-    return f'meta_published[{FIELD_BASE[field]} + ({slot}) * {width} +: {width}]'
-
-
 def write_logic(ports):
     def pin(name, width):
         if ports.get(name) != width:
@@ -98,21 +89,16 @@ def write_logic(ports):
         return name
 
     text = [
-        '  import "DPI-C" function void xs_rob_wb_meta(input bit [591:0] ports,',
-        '    input bit [2319:0] payload, input bit [24639:0] previous,',
-        '    output bit [24639:0] updated, output longint unsigned winners);',
+        '  import "DPI-C" function void xs_rob_wb_meta(input bit [591:0] ports, output longint unsigned winners);',
         '  wire [591:0] meta_requests;',
-        '  wire [2319:0] meta_payload;',
-        f'  reg [{STATE_BITS - 1}:0] meta_published;',
-        f'  bit [{STATE_BITS - 1}:0] meta_next;',
         '  longint unsigned meta_winners;',
     ]
     for field, width in FIELDS.items():
-        text.extend([f'  wire [{width - 1}:0] meta_{field} [0:319];',
-                     f'  for (genvar i = 0; i < 320; i++) begin : meta_read_{field}',
-                     f'    assign meta_{field}[i] = {location(field, "i")};', '  end'])
+        text.append(f'  reg [{width - 1}:0] meta_{field} [0:319];')
+    writes = []
     for port in range(37):
-        if port < 8:
+        alloc = port < 8
+        if alloc:
             path = f'io_debugEnqLsq_req_{port}'
             valid = ' & '.join([pin('io_debugEnqLsq_canAccept', 1),
                                 pin(f'io_debugEnqLsq_needAlloc_{port}', 2) + '[0]',
@@ -123,21 +109,23 @@ def write_logic(ports):
             path = f'io_exuWriteback_{lane}'
             valid = pin(path + '_valid', 1)
             ptr = path + '_bits_robIdx'
-            for suffix, offset, width in [('data', lane * 64, 64),
-                                          ('lqIdx_value', 1856 + lane * 16, 7),
-                                          ('sqIdx_value', 1863 + lane * 16, 6)]:
-                name = path + '_bits_' + suffix
-                data = pin(name, width) if lane in PAYLOAD_PORTS[suffix] else "'0"
-                text.append(f'  assign meta_payload[{offset} +: {width}] = {data};')
-            text.append(f"  assign meta_payload[{1869 + lane * 16} +: 3] = 3'b0;")
         row = pin(ptr + '_value', 8)
         former = pin(ptr + '_isFormer', 1)
         slot = f'meta_slot_{port}'
         text += [f'  wire [8:0] {slot} = {{{row}, ~{former}}};',
                  f"  assign meta_requests[{16 * port} +: 16] = {{6'd0, ({valid}), {slot}}};"]
+        writes.append(f'    if (meta_winners[{port}]) begin')
+        for field, suffix in [('lqIdx', 'lqIdx_value'), ('sqIdx', 'sqIdx_value'), ('exuData', 'data')]:
+            if alloc and field != 'lqIdx':
+                continue
+            name = path + '_bits_' + suffix
+            data = pin(name, FIELDS[field]) if (not alloc and (port - 8) in PAYLOAD_PORTS[suffix]) else "'0"
+            writes.append(f'      meta_{field}[{slot}] <= {data};')
+        writes.append('    end')
     text += ['  always @(posedge clock) begin',
-             '    xs_rob_wb_meta(meta_requests, meta_payload, meta_published, meta_next, meta_winners);',
-             '    meta_published <= meta_next;', '  end']
+             '    xs_rob_wb_meta(meta_requests, meta_winners);',
+             *writes,
+             '  end']
     return '\n'.join(text) + '\n'
 
 
@@ -159,7 +147,7 @@ def replace(source):
                 bool(suffix) != (field!='exuData') or not clock_start < blocks[name][0] < clock_end):
             raise ValueError(f'unexpected metadata declaration {name}')
         read_alias = f'meta_{field}[{slot}]'
-        aliases[name] = location(field, slot)
+        aliases[name] = read_alias
         edits.append((d.start(),d.end(),f'  wire [{high}:0] {name} = {read_alias};'))
     if len(aliases)!=960 or set(aliases)!=set(blocks):
         raise ValueError('incomplete ROB field binding')
