@@ -21,7 +21,7 @@ MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "merge", "duplicate", "order", "verify", "stats")
-DEFAULT_CAPACITY = 3072
+DEFAULT_CAPACITY = 12288
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack")
 

@@ -126,6 +126,12 @@ def run_reference(args):
                 case_args.capacity = 8 if name == "shared-write-guards-split" else 64
             if name == "decoder-families":
                 case_args.capacity = 1
+            if name == "array-write-batch":
+                # The fixture exists to cover both the table-driven and the irregular
+                # array-write emit path, so it needs the private computes kept out of
+                # the write node; pin the capacity it was authored against instead of
+                # tracking the whole-machine default.
+                case_args.capacity = 3072
             if name == "activity-outputs":
                 case_args.activity_driven_outputs = 1
             if name == "segmented-nodes":
