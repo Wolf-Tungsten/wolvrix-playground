@@ -4583,3 +4583,4 @@ include $(REPO_ROOT)/scripts/grhsim/provenance.mk
 include $(REPO_ROOT)/scripts/f56/gsim-structure.mk
 include $(REPO_ROOT)/scripts/f56/compare-structure.mk
 include $(REPO_ROOT)/scripts/f56/grhsim-structure.mk
+include $(REPO_ROOT)/scripts/f56/micro.mk

@@ -1,0 +1,12 @@
+{
+  "rob": "cpu.l_soc.core_with_l2.core.backend.inner.ctrlBlock.rob",
+  "storeQueue": "cpu.l_soc.core_with_l2.core.memBlock.inner.lsq.storeQueue",
+  "issueQueueALU0": "cpu.l_soc.core_with_l2.core.backend.inner.intRegion.issueQueueALU0BJU0_AluCsrFenceBrhJmp",
+  "rat": "cpu.l_soc.core_with_l2.core.backend.inner.ctrlBlock.rat",
+  "intExuBlock": "cpu.l_soc.core_with_l2.core.backend.inner.intRegion.intExuBlock",
+  "dcache": "cpu.l_soc.core_with_l2.core.memBlock.inner.dcache.dcache",
+  "tage": "cpu.l_soc.core_with_l2.core.frontend.inner.bpu.tage",
+  "fpDataPath": "cpu.l_soc.core_with_l2.core.backend.inner.fpRegion.fpDataPath",
+  "loadUnit0": "cpu.l_soc.core_with_l2.core.memBlock.inner.LoadUnit_0",
+  "logEndpoint": "logEndpoint"
+}

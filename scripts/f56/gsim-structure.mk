@@ -20,6 +20,7 @@ F56_REQUIRED_INSTANCE ?= $(if $(F56_FROZEN_INPUT_MATCH),cpu.l_soc.core_with_l2.c
 F56_GSIM_SOURCE := $(REPO_ROOT)/reference/gsim
 F56_GSIM_BUILD ?= $(F56_ROUND)/gsim-build
 F56_GSIM := $(F56_GSIM_BUILD)/gsim/gsim
+F56_GSIM_REUSE_BUILD ?= 0
 F56_GSIM_ORIGINAL ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F49/gsim/tool/gsim/gsim
 F56_GSIM_PRELOAD ?=
 F56_GSIM_MALLOC_CONF ?=
@@ -38,9 +39,10 @@ f56_gsim_build:
 		BUILD_DIR="$(abspath $(F56_GSIM_BUILD))" > "$(F56_GSIM_BUILD)/build.log" 2>&1 \
 		|| { tail -n 60 "$(F56_GSIM_BUILD)/build.log"; exit 1; }
 
-f56_gsim_capture: f56_gsim_build
+f56_gsim_capture: $(if $(filter 1,$(F56_GSIM_REUSE_BUILD)),,f56_gsim_build)
 	@set -eu; \
 		input="$(abspath $(F56_INPUT))"; run="$(abspath $(F56_RUN_DIR))"; \
+		test -x "$(abspath $(F56_GSIM))" || { printf 'Missing GSIM binary: %s\n' "$(abspath $(F56_GSIM))" >&2; exit 1; }; \
 		mkdir -p "$$run/model" "$$run/raw" "$$run/tmp"; \
 		exec 9>"$$run/capture.lock"; flock -n 9; \
 		$(f56_verify_input); \
