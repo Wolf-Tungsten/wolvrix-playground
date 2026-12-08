@@ -9,6 +9,7 @@ from pathlib import Path
 HEADER = struct.Struct("<QQQ")
 OFFSET = struct.Struct("<Q")
 ZERO_OFFSET = (1 << 64) - 1
+ABSENT_OFFSET = ZERO_OFFSET - 1
 
 
 def read_signature(prefix, key):
@@ -19,12 +20,14 @@ def read_signature(prefix, key):
     value_count, phase_count, active_count = HEADER.unpack_from(data, 8)
     if phase_count != 12 or active_count > value_count:
         raise ValueError(f"{path}: unexpected signature dimensions")
-    value_id = int(key.removeprefix("v:"))
+    value_id = int(key.split(":", 1)[1])
     if not 1 <= value_id <= value_count:
         raise ValueError(f"{path}: unknown value key {key}")
     offset = OFFSET.unpack_from(data, 32 + (value_id - 1) * OFFSET.size)[0]
     if offset == ZERO_OFFSET:
         return bytes((phase_count + 7) // 8), True
+    if offset == ABSENT_OFFSET:
+        return None, True
     row_size = (phase_count + 7) // 8
     if offset < 32 + value_count * OFFSET.size or offset + row_size > len(data):
         raise ValueError(f"{path}: invalid row offset for {key}")
@@ -47,7 +50,10 @@ def compare_outputs(serial, parallel):
         ".signatures.zero.tsv",
         ".signatures.windows.tsv",
     )
-    for suffix in suffixes:
+    activity_suffixes = tuple(
+        f".{name}{suffix}" for name in ("need", "tru") for suffix in suffixes[3:]
+    )
+    for suffix in suffixes + activity_suffixes:
         left = Path(f"{serial_prefix}{suffix}").read_bytes()
         right = Path(f"{parallel_prefix}{suffix}").read_bytes()
         if left != right:
@@ -58,6 +64,18 @@ def compare_outputs(serial, parallel):
         row, omitted = read_signature(serial_prefix, key)
         if signature_bits(row, 12) != bits or omitted != (key == "v:9"):
             raise ValueError(f"{key}: expected {bits}, got {signature_bits(row, 12)}")
+
+    activity_expected = {
+        "need": {"o:6": "001010001010", "o:9": "000000000000", "o:10": "001010001010",
+                 "o:12": "011111011111"},
+        "tru": {"v:3": None, "v:4": "110011110011", "v:11": "010101010101"},
+    }
+    for name, expected in activity_expected.items():
+        for key, bits in expected.items():
+            row, omitted = read_signature(f"{serial_prefix}.{name}", key)
+            actual = None if row is None else signature_bits(row, 12)
+            if actual != bits or omitted != (bits is None or "1" not in bits):
+                raise ValueError(f"{name}({key}): expected {bits}, got {actual}")
 
 
 def main():

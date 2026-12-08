@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -65,7 +66,11 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
-            simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, [f"-top={top}"])
+            guide_args = [f"-top={top}"]
+            sample_prefix = os.environ.get("GRHSIM_GUIDE_SAMPLE_PREFIX")
+            if sample_prefix:
+                guide_args.append(f"-sample-signatures={Path(sample_prefix).resolve()}")
+            simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args)
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
                 for name in STEPS:

@@ -1,5 +1,6 @@
 GRHSIM_SAMPLE_REPLAY_WORK ?= $(GRHSIM_EMIT_WORK)/sample-replay
 GRHSIM_SAMPLE_REPLAY_EXE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-sample-replay
+GRHSIM_SAMPLE_SIZE_EXE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-guide-size
 GRHSIM_SAMPLE_REPLAY_GRAPH ?=
 GRHSIM_SAMPLE_REPLAY_OUTPUT ?= $(GRHSIM_SAMPLE_REPLAY_WORK)/output
 GRHSIM_SAMPLE_REPLAY_TOP ?=
@@ -7,6 +8,7 @@ GRHSIM_SAMPLE_REPLAY_FIXTURES := $(WOLVRIX_DIR)/tests/emit/data/grhsim-event
 GRHSIM_SAMPLE_SIGNATURES ?=
 GRHSIM_SAMPLE_SIGNATURE_GROUPS ?=
 GRHSIM_SAMPLE_SIGNATURE_QUERY_WORK ?= $(GRHSIM_SAMPLE_REPLAY_WORK)/query-test
+GRHSIM_SAMPLE_SIZE_OUTPUT ?= $(GRHSIM_SAMPLE_REPLAY_WORK)/output.size.tsv
 
 .PHONY: build_grhsim_sample_replay run_grhsim_sample_replay test_grhsim_sample_replay \
 	test_grhsim_sample_replay_parallel query_grhsim_sample_signatures test_grhsim_sample_signature_query
@@ -16,7 +18,7 @@ build_grhsim_sample_replay:
 	+@TMPDIR="$(abspath $(GRHSIM_SAMPLE_REPLAY_WORK))/tmp" CCACHE_DIR="$(abspath $(GRHSIM_SAMPLE_REPLAY_WORK))/ccache" \
 		CMAKE_BUILD_PARALLEL_LEVEL="$(GRHSIM_BUILD_JOBS)" $(MAKE) --no-print-directory build \
 		WOLVRIX_CMAKE_ARGS='$(WOLVRIX_CMAKE_ARGS) -DSKBUILD_PLATLIB_DIR=.' \
-		WOLVRIX_BUILD_TARGETS='grhsim-sample-replay'
+		WOLVRIX_BUILD_TARGETS='grhsim-sample-replay grhsim-guide-size'
 
 run_grhsim_sample_replay:
 	@test -n "$(GRHSIM_SAMPLE_REPLAY_GRAPH)" && test -n "$(GRHSIM_SAMPLE_OBJECTS)" && test -n "$(GRHSIM_SAMPLE_TRACE)" || \
@@ -30,6 +32,14 @@ query_grhsim_sample_signatures:
 		{ echo 'Set GRHSIM_SAMPLE_SIGNATURES and GRHSIM_SAMPLE_SIGNATURE_GROUPS.' >&2; exit 2; }
 	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -S "$(REPO_ROOT)/scripts/grhsim/query_sample_signatures.py" \
 		"$(GRHSIM_SAMPLE_SIGNATURES)" "$(GRHSIM_SAMPLE_SIGNATURE_GROUPS)"
+
+.PHONY: write_grhsim_sample_size
+write_grhsim_sample_size:
+	@test -n "$(GRHSIM_SAMPLE_REPLAY_GRAPH)" || \
+		{ echo 'Set GRHSIM_SAMPLE_REPLAY_GRAPH.' >&2; exit 2; }
+	@mkdir -p "$(dir $(GRHSIM_SAMPLE_SIZE_OUTPUT))"
+	@"$(GRHSIM_SAMPLE_SIZE_EXE)" "$(GRHSIM_SAMPLE_REPLAY_GRAPH)" \
+		"$(GRHSIM_SAMPLE_SIZE_OUTPUT)" $(if $(strip $(GRHSIM_SAMPLE_REPLAY_TOP)),"$(GRHSIM_SAMPLE_REPLAY_TOP)")
 
 test_grhsim_sample_signature_query:
 	@mkdir -p "$(GRHSIM_SAMPLE_SIGNATURE_QUERY_WORK)/tmp"
