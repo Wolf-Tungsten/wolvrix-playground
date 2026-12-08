@@ -66,16 +66,6 @@ void addPass(core::PassManager &manager, std::string_view name,
     addPass(manager, name, std::span(args.begin(), args.size()));
 }
 
-bool migrationPassAvailable(std::string_view name)
-{
-    static const auto passes = transform::availableTransformPasses();
-    if (std::find(passes.begin(), passes.end(), name) != passes.end()) {
-        return true;
-    }
-    std::cerr << "[frontend] skipping " << name << ": pass not yet registered\n";
-    return false;
-}
-
 void runPasses(core::PassManager &manager, core::Design &design)
 {
     core::PassDiagnostics diagnostics;
@@ -123,17 +113,16 @@ void lowerDesign(core::PassManager &manager, core::Design &design)
     addPass(manager, "blackbox-guard");
     addPass(manager, "latch-transparent-read");
     addPass(manager, "hier-flatten");
-    if (migrationPassAvailable("comb-lane-pack")) {
-        const char *env = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
-        const bool skipAccumulateSinks = env == nullptr ||
-            (std::string_view(env) != "0" && std::string_view(env) != "false" &&
-             std::string_view(env) != "no" && std::string_view(env) != "off");
-        addPass(manager, "comb-lane-pack",
-                {"-enable-declared-roots", "false",
-                 "-skip-accumulate-sinks", skipAccumulateSinks ? "true" : "false"});
-    }
+    constexpr std::string_view semantics = "2state";
+    const char *env = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
+    const bool skipAccumulateSinks = env == nullptr ||
+        (std::string_view(env) != "0" && std::string_view(env) != "false" &&
+         std::string_view(env) != "no" && std::string_view(env) != "off");
+    addPass(manager, "comb-lane-pack",
+            {"-enable-declared-roots", "false", "-semantics", semantics,
+             "-skip-accumulate-sinks", skipAccumulateSinks ? "true" : "false"});
     addPass(manager, "comb-loop-elim");
-    addPass(manager, "simplify", {"-semantics", "2state", "-max-iter", "8"});
+    addPass(manager, "simplify", {"-semantics", semantics, "-max-iter", "8"});
     addPass(manager, "memory-init-check");
     runPasses(manager, design);
     logFrontendTiming("passes_total", start);
