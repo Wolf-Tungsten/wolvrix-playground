@@ -41,12 +41,12 @@
 
 | 任务 | 内容 | 门 | 依赖 | 状态 |
 | --- | --- | --- | --- | --- |
-| M2-1 | 普查：新 SV 前端 + 现有 pass 链跑新版香山 SV，逐阶段统计 op/形状/状态，对照旧流程检查点，列出失败项 | `pdocs/grhsim-mt/M2-census.md` | M1 | 进行中 |
-| M2-2 | 取入 `tools/grhsim32/` 的构建骨架与 `frontend.cpp`、`scripts/grhsim32.py`、`config/grhsim32.json`、P22D Makefile 目标（模型默认 rtl），前端移植到新 API，支持 `--frontend-only`（暂输出 JSON） | `make xs_grhsim_p22d` 的前端阶段在主检出跑通 | M2-1 | 待办 |
+| M2-1 | 普查：新 SV 前端 + 现有 pass 链跑新版香山 SV，逐阶段统计 op/形状/状态，对照旧流程检查点，列出失败项 | `pdocs/grhsim-mt/M2-census.md` | M1 | 完成 |
+| M2-2 | 取入 `tools/grhsim32/` 的构建骨架与 `frontend.cpp`、`scripts/grhsim32.py`、`config/grhsim32.json`、P22D Makefile 目标（模型默认 rtl），前端移植到新 API，支持 `--frontend-only`（暂输出 JSON） | `make xs_grhsim_p22d` 的前端阶段在主检出跑通 | M2-1 | 进行中 |
 | M2-3 | `mem-to-reg`：在带形状的 `registerDecl` 上按名选择拆行，含测试 | 测试通过；3 个选中存储器在香山图上转换成功 | M2-1 | 待办 |
 | M2-4 | `comb-lane-pack`：按普查结论决定范围后移植，含测试（可能拆成两个任务） | 测试通过；香山图上 `grh.verify` 通过 | M2-1 | 待办 |
 | M2-5 | SV 摄入修正：把旧侧新增的摄入测试移植为探针，逐条确认并补缺口 | 探针全绿 | M2-1 | 待办 |
-| M2-6 | 通用 pass 的功能缺口（相邻同源切片合并等）与普查发现的失败项 | 对应测试通过 | M2-1 | 待办 |
+| M2-6 | `xmr-resolve` 性能（新 48–176 秒，旧 1.6 秒）；相邻同源切片合并等通用 pass 功能缺口 | 对应测试通过 | M2-1 | 待办 |
 | M2-7 | 针对新 IR 的二进制检查点编解码，含往返与截断测试，前端改为输出二进制 | 与 JSON 往返一致；香山检查点读写时间有记录 | M2-2 | 待办 |
 | M2-8 | 阶段验收：完整前端链跑香山，op 统计与 M0 基线检查点对账，写 `M2-acceptance.md` | 规划 M2 的门 | M2-2…M2-7 | 待办 |
 
@@ -87,3 +87,11 @@
 - 2026-12-09 M1-B4 完成（33 分钟）。wolvrix 提交 `3403d5b1`，外层提交 `34ab477`（480 个文件，删除 98,658 行，范围比预期的 `scripts/grhsim/` 118 个文件大得多：还包括事件/CPU/单时钟的回归与性能配方、30 个 workload Makefile 中的退役规则等共 414 个路径）。`test_wolvrix` 102 通过；摄入目标全过；45 个保留的根目标与 28 个 workload 目标 `make -n` 通过。若干保留脚本被改写而非裁剪（FIRRTL inspector、compare/replacer、ROB trace 配方、pipeline manifest）。可选的 `test_firrtl_target`（1.6 GB 冻结输入）失败：`latch-transparent-read` 拒绝 ClockGate 夹具中的语义树成员关系，是否由 M1 引起待 M1-B5 查明。M1-B5 增加一项：对全部删除内容做分类审计，防止误删。
 
 - 2026-12-09 M1-B5 完成（21 分钟），**M1 全部完成**。外层提交 `2a006d3`，验收记录在 [M1-acceptance.md](M1-acceptance.md)。删除内容分 21 组全部有结论：外层实际删除 407 个文件 92,882 行，wolvrix 删除 176 个文件 68,816 行。审计恢复了两项误删的通用能力：独立的 ROB FIRRTL 输入准备脚本（`scripts/prepare_xs_rob_firrtl.py`）和两个产物身份回归测试。香山整芯片 FIRRTL 摄入：删除后 139.85 秒，删除前（标签处隔离构建）140.14 秒，无退化。`test_firrtl_target` 的 ClockGate 失败在标签处同样出现，属既有问题，与 M1 无关。停用断言清单现为 364 + 7 条。
+
+- 2026-12-09 M2-1 完成（31 分钟）。外层提交 `c555650`，结果在 [M2-census.md](M2-census.md)。新 SV 前端 + 现有 9 个 pass 在新版香山上全部通过，`grh.verify` 11/11，无阻断问题。要点：
+  - 最终图 5,763,566 个 op（旧流程同 RTL 为 5,795,756），标量寄存器 311,336，rank 1 寄存器 4,809。旧的 4,806 个存储器与新的带形状声明按符号、深度、总宽一一对应。**没有**发现旧标量寄存器族在新前端下已合并为带形状状态，所以 `reg-to-mem` 的工作量不会因新 IR 而减少。
+  - 香山图上全部形状都是 rank 1、单索引；语义树与 `combArrayUpdate` 为 0。M3 发射器可先按 rank 1 验收，多维等另带小夹具。
+  - M3 发射器要支持的量：889 个索引读、4,184 个索引写（3,448 个带掩码）、11,407 个 `sliceArray`、5,008 个 `arrayCreate`（最多 1,024 个元素）、140 个多写口状态（最多 514 个写口）。
+  - `xmr-resolve` 明显变慢：两次运行 47.9 秒与 176.0 秒，旧流程 1.6 秒。并入 M2-6。
+  - JSON 检查点 1.65 GB，写 3.2 秒，读 36.3 秒，峰值内存约 20 GiB（旧二进制 690 MB）。支持 D3 保留二进制检查点。
+  - `comb-lane-pack` 旧基线实测 2,254 组、815,123 个打包 bit，建议移植。
