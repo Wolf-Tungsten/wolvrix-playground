@@ -266,7 +266,7 @@ def main():
     parser.add_argument("--decoder-families-only", action="store_true")
     parser.add_argument("--activity-outputs-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=64)
+    parser.add_argument("--capacity", type=int, default=192)
     emit.add_partition_options(parser)
     parser.add_argument("--compile-jobs", type=int, default=1)
     parser.add_argument("--cxx", default="clang++")

@@ -43,6 +43,8 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
         args.append(f"{prefix}unbounded-writes")
     if same_activity:
         args.append(f"{prefix}same-activity")
+    elif prefix == "--":
+        args.append("--no-same-activity")
     if split_activity:
         args.append(f"{prefix}split-activity")
     if split_activity_min_members is not None:
@@ -50,14 +52,15 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
     return args
 
 
-def run_partition(source, top, output, threads, capacity=64, *, session=None, checkpoint=True, in_memory=True,
+def run_partition(source, top, output, threads, capacity=192, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
-               duplicate_decisions=False, activity_driven_outputs=None, same_activity=False,
+               duplicate_decisions=False, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None):
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
-    same_activity = same_activity or os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY") == "1"
+    if same_activity is None:
+        same_activity = os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY", "1") == "1"
     split_activity = split_activity or os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY") == "1"
     if split_activity_min_members is None:
         split_activity_min_members = os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS") or None
@@ -230,14 +233,15 @@ def check_determinism(sources, args):
 def main():
     parser = argparse.ArgumentParser(description="Run and verify the GRHSIM partition passes")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=64)
+    parser.add_argument("--capacity", type=int, default=192)
     parser.add_argument("--fixed-cost", type=int, default=0)
     parser.add_argument("--boundary-cost", type=int)
     parser.add_argument("--partition-mode", choices=PARTITION_MODES)
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
-    parser.add_argument("--same-activity", action="store_true",
+    parser.add_argument("--same-activity", action=argparse.BooleanOptionalAction,
+                        default=os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY", "1") == "1",
                         help="merge adjacent operations with identical sampled need signatures")
     parser.add_argument("--split-activity", action="store_true",
                         help="split nodes by sampled need signatures when the score is positive")

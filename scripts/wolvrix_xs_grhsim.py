@@ -191,7 +191,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="remove the capacity limit on same-source combinational merges")
     parser.add_argument("--event-staged-unbounded-writes", action="store_true",
                         help="keep write groups intact regardless of capacity")
-    parser.add_argument("--event-staged-same-activity", action="store_true",
+    parser.add_argument("--event-staged-same-activity", action=argparse.BooleanOptionalAction,
                         help="merge adjacent operations with identical sampled need signatures")
     parser.add_argument("--event-staged-split-activity", action="store_true",
                         help="split nodes by sampled need signatures when the score is positive")
@@ -271,7 +271,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--event-staged-partition-* switches require --simulation-model=event-staged")
     elif args.event_staged_unbounded_same_source or args.event_staged_unbounded_writes:
         parser.error("--event-staged-unbounded-* switches require --simulation-model=event-staged")
-    elif args.event_staged_same_activity:
+    elif args.event_staged_same_activity is not None:
         parser.error("--event-staged-same-activity requires --simulation-model=event-staged")
     elif args.event_staged_split_activity or args.event_staged_split_activity_min_members is not None:
         parser.error("--event-staged-split-activity switches require --simulation-model=event-staged")
@@ -409,7 +409,7 @@ def run_event_staged(args) -> int:
 
     options = argparse.Namespace(
         threads=args.flatten_threads or 4,
-        capacity=args.max_supernode_nodes or 64,
+        capacity=args.max_supernode_nodes or 192,
         fixed_cost=getattr(args, "event_staged_fixed_cost", 0),
         boundary_cost=args.event_staged_boundary_cost,
         partition_mode=args.event_staged_partition_mode,
