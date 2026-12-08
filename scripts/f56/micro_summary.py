@@ -205,11 +205,13 @@ def relative(left, right):
     return (right - left) / left
 
 
-def collect_rows(micro, modules, whole, replay, replay_root):
+def collect_rows(micro, modules, whole, replay, replay_root, grhsim_config):
     rows = []
     for short, instance in modules.items():
         row = {"module": short}
         for side, label in SIDES:
+            if side == "grhsim":
+                label = grhsim_config
             capture = load_capture(micro / short, side, label, replay=replay, replay_root=replay_root)
             row[f"whole_{side}_sn"], row[f"whole_{side}_xv"] = whole[side].get(instance, (None, None))
             if not capture:
@@ -255,7 +257,7 @@ def cell(value, field):
     return str(value)
 
 
-def write_summary(output, rows, replay, grhsim_supplement, capacity):
+def write_summary(output, rows, replay, grhsim_supplement, capacity, grhsim_config):
     columns = {
         "module": "模块",
         **{f"{side}_{field}": f"{side.upper()} {title}" for side, _ in SIDES for field, title in FIELDS.items()},
@@ -271,7 +273,7 @@ def write_summary(output, rows, replay, grhsim_supplement, capacity):
     table = [[cell(row.get(field), field) for field in columns] for row in [*rows, totals]]
     tsv = "\n".join("\t".join(row) for row in [list(columns), *table]) + "\n"
     notes = ["# F56 微观模型组结构读数", "",
-             f"GSIM 容量 15，GRHSIM noguide 容量 {capacity}（{'化简检查点重放' if replay else '首次采集'}）。"
+             f"GSIM 容量 15，GRHSIM {grhsim_config} 容量 {capacity}（{'化简检查点重放' if replay else '首次采集'}）。"
              "XV 按跨超节点读取的值去重，含普通数据值和状态读。相对差为 (GRHSIM − GSIM) ÷ GSIM。", "",
              "整机 SN 先按最多成员的完整来源实例归属，平票取字典序首项，再汇总到所选实例及其子树。"
              "整机 XV 按生产者来源实例归属，GSIM 使用原始跨节点读记录，"
@@ -297,6 +299,7 @@ def main():
     parser.add_argument("--modules", type=Path, required=True)
     parser.add_argument("--replay", action="store_true")
     parser.add_argument("--replay-root", type=Path)
+    parser.add_argument("--replay-config", default="noguide")
     parser.add_argument("--capacity", type=int, default=192)
     parser.add_argument("--whole-grhsim-capture", type=Path)
     args = parser.parse_args()
@@ -309,8 +312,9 @@ def main():
     whole = baseline_totals(args.root, output, tuple(modules.values()))
     if args.whole_grhsim_capture:
         supplement_grhsim_values(args.root, args.whole_grhsim_capture, tuple(modules.values()), whole["grhsim"])
-    rows = collect_rows(micro, modules, whole, args.replay, args.replay_root)
-    write_summary(output, rows, args.replay, args.whole_grhsim_capture, args.capacity)
+    grhsim_config = args.replay_config if args.replay else "noguide"
+    rows = collect_rows(micro, modules, whole, args.replay, args.replay_root, grhsim_config)
+    write_summary(output, rows, args.replay, args.whole_grhsim_capture, args.capacity, grhsim_config)
 
 
 if __name__ == "__main__":

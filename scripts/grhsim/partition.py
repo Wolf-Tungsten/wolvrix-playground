@@ -96,6 +96,9 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
             timing["top"] = top
             if partition_mode != "pack":
                 guide_args = [f"-top={top}"]
+                guide_source = os.environ.get("GRHSIM_GUIDE_SOURCE")
+                if guide_source:
+                    guide_args.append(f"-source={guide_source}")
                 sample_prefix = os.environ.get("GRHSIM_GUIDE_SAMPLE_PREFIX")
                 if sample_prefix:
                     guide_args.append(f"-sample-signatures={Path(sample_prefix).resolve()}")

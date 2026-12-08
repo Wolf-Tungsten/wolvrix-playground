@@ -11,6 +11,7 @@ F56_MICRO_GSIM_BUILD ?= $(F56_ROOT)/rounds/R00/gsim-build
 F56_MICRO_WOLVRIX_BUILD ?= $(if $(filter file,$(origin WOLVRIX_BUILD_DIR)),$(F56_ROOT)/rounds/R01/build,$(WOLVRIX_BUILD_DIR))
 # Keep replay outputs separate from the frozen inputs during a scan.
 F56_MICRO_REPLAY_ROOT ?=
+F56_MICRO_REPLAY_CONFIG ?= noguide
 F56_MICRO_REPLAY_DIR = $(if $(strip $(F56_MICRO_REPLAY_ROOT)),$(abspath $(F56_MICRO_REPLAY_ROOT))/$(F56_MICRO),$(F56_MICRO_DIR))/grhsim/replay
 F56_MICRO_REPLAY_WORK = $(or $(strip $(F56_MICRO_REPLAY_ROOT)),$(F56_MICRO_WORK))
 F56_MICRO_REPLAY_MEMORY_MAX ?= 32G
@@ -64,7 +65,9 @@ _f56_micro_gsim:
 		$(f56_micro_capture_status)
 
 _f56_micro_replay_one: private micro_grhsim_dir = $(F56_MICRO_REPLAY_DIR)
+_f56_micro_replay_one: private micro_grhsim_config = $(F56_MICRO_REPLAY_CONFIG)
 _f56_micro_grhsim: private micro_grhsim_dir = $(F56_MICRO_DIR)/grhsim
+_f56_micro_grhsim: private micro_grhsim_config = noguide
 _f56_micro_replay_one _f56_micro_grhsim:
 	@set -eu; dir="$(F56_MICRO_DIR)"; out="$(micro_grhsim_dir)"; manifest="$$dir/manifest.json"; \
 		mkdir -p "$$out"; marker="$$out/structure.status"; log="$$out/structure.log"; \
@@ -89,7 +92,7 @@ _f56_micro_replay_one _f56_micro_grhsim:
 		set -- env GRHSIM_TRACK_PROVENANCE=1 $(MAKE) --no-print-directory f56_grhsim_structure \
 			WOLVRIX_BUILD_DIR="$(abspath $(F56_MICRO_WOLVRIX_BUILD))" F56_GRHSIM_CGROUP=0 \
 			F56_TOP="$$top" F56_INPUT="$$input" F56_EXPECTED_SHA256="$$sha" F56_REQUIRED_INSTANCE= \
-			F56_GRHSIM_CONFIG=noguide F56_GRHSIM_CAPACITY="$(F56_MICRO_CAPACITY)" F56_GRHSIM_THREADS=16 F56_GRHSIM_STRUCTURE=1 \
+			F56_GRHSIM_CONFIG="$(micro_grhsim_config)" F56_GRHSIM_CAPACITY="$(F56_MICRO_CAPACITY)" F56_GRHSIM_THREADS=16 F56_GRHSIM_STRUCTURE=1 \
 			F56_GRHSIM_RUN_DIR="$$out/capture" F56_GRHSIM_OUTPUT_DIR="$$out" F56_GRHSIM_MANIFEST="$$event_manifest" \
 			F56_GRHSIM_SIMPLIFY_CHECKPOINT="$$checkpoint" F56_GRHSIM_SAVE_SIMPLIFY="$$save" F56_GRHSIM_SAVE_PARTITION=0; \
 		$(f56_micro_capture_status)
@@ -111,7 +114,7 @@ f56_micro_summary:
 	@mkdir -p "$(micro_summary_work)/tmp"
 	@TMPDIR="$(abspath $(micro_summary_work))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) "$(REPO_ROOT)/scripts/f56/micro_summary.py" \
 		--root "$(abspath $(F56_ROOT))" --modules "$(F56_MICRO_MODULES)" --capacity "$(F56_MICRO_CAPACITY)" \
-		$(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),--replay $(if $(strip $(F56_MICRO_REPLAY_ROOT)),--replay-root "$(abspath $(F56_MICRO_REPLAY_ROOT))")) \
+		$(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),--replay --replay-config "$(F56_MICRO_REPLAY_CONFIG)" $(if $(strip $(F56_MICRO_REPLAY_ROOT)),--replay-root "$(abspath $(F56_MICRO_REPLAY_ROOT))")) \
 		$(if $(strip $(F56_MICRO_WHOLE_GRHSIM_CAPTURE)),--whole-grhsim-capture "$(abspath $(F56_MICRO_WHOLE_GRHSIM_CAPTURE))")
 
 f56_micro_replay:

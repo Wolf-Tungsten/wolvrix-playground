@@ -14,6 +14,14 @@ from grhsim import partition, simplify
 from wolvrix_xs_grhsim import read_source_manifest
 
 
+CONFIGS = {
+    "noguide": (None, False),
+    "profile": (None, True),
+    "predefined-p26off": ("predefined", False),
+    "predefined-p26on": ("predefined", True),
+}
+
+
 def input_digest(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -74,7 +82,7 @@ def main():
     parser.add_argument("--top", required=True)
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--capacity", type=int, default=192)
-    parser.add_argument("--config", choices=("noguide", "profile"), required=True)
+    parser.add_argument("--config", choices=CONFIGS, required=True)
     parser.add_argument("--signature-prefix", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -102,8 +110,12 @@ def main():
         raise ValueError(f"Unexpected SHA-256 for {args.input}: {input_sha}")
     (args.work_dir / "input.sha256").write_text(input_sha + "\n", encoding="ascii")
 
+    guide_source, same_activity = CONFIGS[args.config]
     os.environ.pop("GRHSIM_GUIDE_SAMPLE_PREFIX", None)
-    os.environ["GRHSIM_PARTITION_SAME_ACTIVITY"] = "1" if args.config == "profile" else "0"
+    os.environ.pop("GRHSIM_GUIDE_SOURCE", None)
+    if guide_source:
+        os.environ["GRHSIM_GUIDE_SOURCE"] = guide_source
+    os.environ["GRHSIM_PARTITION_SAME_ACTIVITY"] = "1" if same_activity else "0"
     os.environ["GRHSIM_PARTITION_SPLIT_ACTIVITY"] = "0"
     os.environ["GRHSIM_EVENT_SAMPLE"] = "0"
     if args.config == "profile":
@@ -129,7 +141,7 @@ def main():
         def frontend(session, top):
             session.read_sources(**request, out_design=simplify.DESIGN)
 
-    options = dict(capacity=args.capacity, partition_mode="legacy", same_activity=args.config == "profile",
+    options = dict(capacity=args.capacity, partition_mode="legacy", same_activity=same_activity,
                    exact_wake_sources=args.exact_wake_sources, split_activity=False,
                    checkpoint=args.save_partition_checkpoint)
     stats_args = []
