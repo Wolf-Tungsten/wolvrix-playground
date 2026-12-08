@@ -65,6 +65,9 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
             if getattr(args, "dynamic_counts", False):
                 for name in ("shape", "skeleton", "emit"):
                     options[name].append("-dynamic-counts=1")
+            if os.environ.get("GRHSIM_EVENT_SAMPLE") == "1":
+                options["shape"].append("-sample-state=1")
+                options["emit"].append("-sample-state=1")
             for switch, steps in GENERATION_SWITCHES.items():
                 setting = getattr(args, switch.replace("-", "_"), None)
                 if setting is not None:

@@ -269,6 +269,8 @@ def variable_names(root, sources, xs_options):
         source = without_cpp_comments(path.read_text(encoding="utf-8"))
         variables.update(re.findall(rf"\b(?:ifdef|ifndef|defined\()\s*({VARIABLE})", source))
         required.update(re.findall(VARIABLE_SITE, source))
+        if path.name == "window_runtime_text.hpp":
+            required.update(re.findall(rf'\bnumber\("({VARIABLE})"', source))
         # Read public controls from the Makefile rendered by the emitter. The
         # Makefile's unconditional assignments are internal products or paths.
         if path.name == "writer.cpp":
