@@ -68,6 +68,8 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
             if os.environ.get("GRHSIM_EVENT_SAMPLE") == "1":
                 options["shape"].append("-sample-state=1")
                 options["emit"].append("-sample-state=1")
+            if os.environ.get("GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH") == "1":
+                options["skeleton"].append("-activity-word-direct-dispatch=1")
             for switch, steps in GENERATION_SWITCHES.items():
                 setting = getattr(args, switch.replace("-", "_"), None)
                 if setting is not None:

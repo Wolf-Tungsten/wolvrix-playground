@@ -149,10 +149,15 @@ def run_reference(args):
                 if name == "shared-write-guards" and rewrites["guarded_values"] < 2:
                     raise ValueError(f"Missing guarded private computations in {output}")
             markers = {
-                "activity-words": ("compute_word_0(", "switch ("),
                 "local-rewrites": ("const auto grh_load_", "const bool grh_condition_"),
                 "segmented-nodes": ("_segment_0(", "frame.grh_l_", "frame.grh_write_enabled_"),
             }.get(name)
+            if name == "activity-words":
+                if os.environ.get("GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH") == "1":
+                    markers = ("compute_word_0(", "if (active_[0] & remaining & 0x1ULL) {",
+                               "if (active_[0] & remaining & 0x2ULL) {")
+                else:
+                    markers = ("compute_word_0(", "switch (")
             if name == "word-dispatch" and case_args.dispatch == "straight":
                 markers = ("compute_word_0_part_0(", "compute_word_0_part_1(", "if (active_[0] & 0xffULL) {")
             if markers:
