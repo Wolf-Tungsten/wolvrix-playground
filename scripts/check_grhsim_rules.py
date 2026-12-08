@@ -66,6 +66,7 @@ SCHEDULE = (
     ScheduleBlock("annotateDecodeFamilies", "Decode", "grhsim-partition/decode.cpp"),
     ScheduleBlock("classifyCones", "Cones", "grhsim-partition/cones.cpp"),
     ScheduleBlock("coarsenGraph", "Coarsen", "grhsim-partition/partition.cpp"),
+    ScheduleBlock("splitSharedValues", "Partition", "grhsim-partition/duplicate.cpp"),
     ScheduleBlock("partitionAgenda", "Partition"),
     ScheduleBlock("duplicateAgenda", "Duplicate"),
     ScheduleBlock("orderAgenda", "Order"),
