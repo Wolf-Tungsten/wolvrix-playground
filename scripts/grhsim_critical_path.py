@@ -258,7 +258,8 @@ def attribute(args,ctx,mapping):
                 if '\t' in row['op_symbol'] or '\n' in row['op_symbol']:raise ValueError('unsupported operation symbol')
                 stream.write(f"{part}\t{row['op_symbol']}\n")
     native_tools(pipeline,out)
-    request=dict(raw=identity(base/'memory.json'),assignment=identity(stage/'assignment.txt'),
+    memory_file=base/'memory.grhb' if (base/'memory.grhb').exists() else base/'memory.json'
+    request=dict(raw=identity(memory_file),assignment=identity(stage/'assignment.txt'),
         query=identity(query),tool=identity(pipeline.bin/'grhsim32_source_asc'))
     csv=directory/'raw_asc.csv';manifest=directory/'inputs.json'
     if manifest.is_file():
@@ -266,7 +267,7 @@ def attribute(args,ctx,mapping):
         if previous['request']!=request or previous['result']!=identity(csv):
             raise ValueError('ASC attribution inputs changed; choose a new output directory')
     else:
-        pipeline.run_command([pipeline.bin/'grhsim32_source_asc',base/'memory.json',stage/'assignment.txt',query,csv],directory/'run.log')
+        pipeline.run_command([pipeline.bin/'grhsim32_source_asc',memory_file,stage/'assignment.txt',query,csv],directory/'run.log')
         save(manifest,dict(request=request,result=identity(csv)))
     add_asc_map(mapping,csv,out/'mapping',selected)
     if 'communication' not in mapping:add_communication(mapping,native,stage/'package')

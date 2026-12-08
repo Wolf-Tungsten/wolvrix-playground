@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 
 // Two conditional views of one unchanged execution plan. The clock slice is
 // NOT a complete may envelope; the complete envelope is retained independently.
@@ -25,10 +26,11 @@ inline std::optional<GrhSimEventActivity> alias(const Graph &g, ValueId v,
         }
         if (g.valueWidth(v) != 1 || g.valueIsInput(v)) break;
         const auto id = g.valueDef(v); if (!id.valid()) break;
-        const auto op = g.getOperation(id); using K = OperationKind;
-        if (op.operands().size() != 1 || g.valueWidth(op.operands()[0]) != 1 ||
-            (op.kind()!=K::kAssign && op.kind()!=K::kNot && op.kind()!=K::kLogicNot)) break;
-        inverted ^= op.kind()!=K::kAssign; v=op.operands()[0];
+        const auto kind = g.opKind(id);
+        const auto ops = g.opOperands(id); using K = OperationKind;
+        if (ops.size() != 1 || g.valueWidth(ops[0]) != 1 ||
+            (kind!=K::kAssign && kind!=K::kNot && kind!=K::kLogicNot)) break;
+        inverted ^= kind!=K::kAssign; v=ops[0];
     }
     return std::nullopt;
 }
@@ -36,21 +38,26 @@ inline std::optional<GrhSimEventActivity> alias(const Graph &g, ValueId v,
 // event causes, not direct combinational aliases of the caller's clock.
 class ClockCone {
     const Graph &graph; ValueId clock;
-    std::unordered_map<ValueId,bool,ValueIdHash> memo;
-    std::unordered_set<ValueId,ValueIdHash> active;
+    std::vector<int8_t> memo;
+    std::vector<uint8_t> active;
 public:
-    ClockCone(const Graph &g,ValueId c):graph(g),clock(c) {}
+    ClockCone(const Graph &g,ValueId c):graph(g),clock(c) {
+        std::size_t maxVal=1;
+        for(auto v:graph.values()) if(v.valid()&&std::size_t(v.index)+1>maxVal) maxVal=std::size_t(v.index)+1;
+        memo.assign(maxVal,-1); active.assign(maxVal,0);
+    }
     bool get(ValueId v,unsigned depth=0) {
         if (v==clock) return true;
-        if (auto it=memo.find(v);it!=memo.end()) return it->second;
-        if (depth>256 || active.contains(v) || graph.valueIsInput(v)) return false;
+        if (!v.valid() || v.index>=memo.size()) return false;
+        if (memo[v.index]>=0) return memo[v.index]!=0;
+        if (depth>256 || active[v.index] || graph.valueIsInput(v)) return false;
         const auto id=graph.valueDef(v); if (!id.valid()) return false;
-        const auto op=graph.getOperation(id); using K=OperationKind;
-        if (op.kind()==K::kRegisterReadPort || op.kind()==K::kLatchReadPort ||
-            op.kind()==K::kMemoryReadPort || op.kind()==K::kDpicCall || op.kind()==K::kSystemFunction) return false;
-        active.insert(v); bool result=false;
-        for(auto x:op.operands()) result |= get(x,depth+1);
-        active.erase(v); memo[v]=result; return result;
+        const auto kind=graph.opKind(id); using K=OperationKind;
+        if (kind==K::kRegisterReadPort || kind==K::kLatchReadPort ||
+            kind==K::kMemoryReadPort || kind==K::kDpicCall || kind==K::kSystemFunction) return false;
+        active[v.index]=1; bool result=false;
+        for(auto x:graph.opOperands(id)) result |= get(x,depth+1);
+        active[v.index]=0; memo[v.index]=result?1:0; return result;
     }
 };
 struct Cause {
@@ -80,7 +87,7 @@ inline Analysis analyze(const Graph &graph,const GrhSimExecutionPlan &plan,
        graph.valueWidth(clock)!=1) throw std::invalid_argument("explicit alternating-clock scenario required");
     Analysis a;
     const Known known{{clock,{2,1}}}; Prover proof(graph,known); ClockCone cone(graph,clock);
-    a.full=event_polarity::analyze(graph,plan,original,known);
+    a.full=event_polarity::analyze(graph,plan,original,known,&proof);
     auto normal=original,control=original;
     for(const auto &input:plan.inputs) {
         normal.inputs[input.value]=input.value==clock ? GrhSimActivityRanges{{0,1,3}} : GrhSimActivityRanges{};
@@ -88,21 +95,28 @@ inline Analysis analyze(const Graph &graph,const GrhSimExecutionPlan &plan,
             GrhSimActivityRanges{{0,static_cast<uint32_t>(graph.valueWidth(input.value)),risk}};
     }
     for(auto &[v,e]:control.events) e={};
-    std::unordered_map<ValueId,GrhSimEventActivity,ValueIdHash> fullEvents;
+    struct EventValInfo {
+        GrhSimEventActivity full{};
+        Level level{};
+        bool isDirect = false;
+        bool isCombClock = false;
+    };
+    std::unordered_map<ValueId,EventValInfo,ValueIdHash> fullEvents;
     for(const auto &event:plan.events) for(auto v:event.values) {
         if(fullEvents.contains(v)) continue;
         const auto resolved=alias(graph,v,original); const auto level=proof.get(v);
+        const bool combClock=cone.get(v);
         GrhSimEventActivity full{};
         if(resolved) full=*resolved;
         else {
             const auto mask=grhsimActivityInRange(a.full.values.at(v.index),0,graph.valueWidth(v));
             full={mask & ~level.zero,mask & ~level.one,mask};
         }
-        fullEvents[v]=full;
+        fullEvents[v]={full,level,bool(resolved),combClock};
         if(resolved) { normal.events[v]=full; control.events[v]={}; }
         else {
             GrhSimEventActivity n{};
-            if(cone.get(v)) {
+            if(combClock) {
                 // Hold non-clock controls fixed. An edge needs both a possible
                 // previous level and a possible current level, unlike the full
                 // asynchronous envelope which only excludes the current level.
@@ -116,15 +130,27 @@ inline Analysis analyze(const Graph &graph,const GrhSimExecutionPlan &plan,
     }
     auto options=GrhSimActivityOptions{};
     options.unseededEvents=GrhSimUnseededEvents::SeededRootsOnly;
+    // Populate cached spans on main thread before spawning parallel activity slice threads.
+    (void)graph.values(); (void)graph.operations();
+    std::exception_ptr controlErr;
+    std::thread controlThread([&]() {
+        try { a.control=analyzeGrhSimActivity(graph,plan,control,options); }
+        catch (...) { controlErr = std::current_exception(); }
+    });
     a.clock=analyzeGrhSimActivity(graph,plan,normal,options);
-    a.control=analyzeGrhSimActivity(graph,plan,control,options);
+    controlThread.join();
+    if (controlErr) std::rethrow_exception(controlErr);
+    std::size_t estCauses = plan.writes.size();
+    for(const auto &event:plan.events) estCauses += event.values.size();
+    a.causes.reserve(estCauses);
     for(const auto &event:plan.events) {
         uint64_t full=0,normalMask=0,controlMask=0;
         for(uint32_t i=0;i<event.values.size();++i) {
             const auto v=event.values[i]; const auto &edge=event.edges.at(i);
-            Cause c{event.operation.index,i,v.index,edge,edgeMask(fullEvents.at(v),edge),
+            const auto &info=fullEvents.at(v);
+            Cause c{event.operation.index,i,v.index,edge,edgeMask(info.full,edge),
                 edgeMask(normal.events.at(v),edge),edgeMask(control.events.at(v),edge),
-                proof.get(v),bool(alias(graph,v,original)),cone.get(v)};
+                info.level,info.isDirect,info.isCombClock};
             full|=c.full;normalMask|=c.clock;controlMask|=c.control;
             a.operationCauses[c.operation].push_back(a.causes.size());a.causes.push_back(c);
             ++a.fullEventReferences;
@@ -142,7 +168,11 @@ inline Analysis analyze(const Graph &graph,const GrhSimExecutionPlan &plan,
         auto &ids=a.stateCauses[write.state];const auto &source=a.operationCauses.at(write.operation.index);
         ids.insert(ids.end(),source.begin(),source.end());
     }
-    a.projected=a.full;
+    a.projected.operationMasks=a.full.operationMasks;
+    a.projected.eventMasks=a.full.eventMasks;
+    a.projected.writeMasks=a.full.writeMasks;
+    a.projected.computeGroupMasks=a.full.computeGroupMasks;
+    a.projected.stateMasks=a.full.stateMasks;
     auto merge=[&](auto &dest,const auto &normalMasks,const auto &riskMasks) {
         for(std::size_t i=0;i<dest.size();++i) dest[i]=project(dest[i],normalMasks.at(i),riskMasks.at(i));
     };
@@ -150,18 +180,18 @@ inline Analysis analyze(const Graph &graph,const GrhSimExecutionPlan &plan,
     merge(a.projected.eventMasks,a.clock.eventMasks,a.control.eventMasks);
     merge(a.projected.writeMasks,a.clock.writeMasks,a.control.writeMasks);
     merge(a.projected.computeGroupMasks,a.clock.computeGroupMasks,a.control.computeGroupMasks);
-    for(auto &[name,mask]:a.projected.stateMasks)
-        mask=project(mask,a.clock.stateMasks.at(name),a.control.stateMasks.at(name));
-    for(auto v:graph.values()) {
-        const auto &f=a.full.values[v.index],&n=a.clock.values[v.index],&c=a.control.values[v.index];
-        std::set<uint32_t> cuts{0,static_cast<uint32_t>(graph.valueWidth(v))};
-        for(const auto *ranges:{&f,&n,&c}) for(const auto &r:*ranges){cuts.insert(r.begin);cuts.insert(r.end);}
-        auto &dest=a.projected.values[v.index];dest.clear();
-        for(auto p=cuts.begin(),q=std::next(p);q!=cuts.end();++p,++q) {
-            const auto mask=project(grhsimActivityInRange(f,*p,*q),grhsimActivityInRange(n,*p,*q),grhsimActivityInRange(c,*p,*q));
-            if(mask)dest.push_back({*p,*q,mask});
+    {
+        auto itC = a.clock.stateMasks.begin();
+        auto itK = a.control.stateMasks.begin();
+        for(auto &[name,mask]:a.projected.stateMasks) {
+            const uint64_t cm = (itC != a.clock.stateMasks.end() && itC->first == name) ? (itC++)->second : a.clock.stateMasks.at(name);
+            const uint64_t km = (itK != a.control.stateMasks.end() && itK->first == name) ? (itK++)->second : a.control.stateMasks.at(name);
+            mask = project(mask, cm, km);
         }
     }
+    a.full.values.clear(); a.full.values.shrink_to_fit();
+    a.clock.values.clear(); a.clock.values.shrink_to_fit();
+    a.control.values.clear(); a.control.values.shrink_to_fit();
     return a;
 }
 inline void writeCauses(const Analysis &a,const GrhSimExecutionPlan &plan,const std::filesystem::path &out) {

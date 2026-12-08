@@ -1,6 +1,7 @@
 #pragma once
 #include "emit/grhsim_activity_model.hpp"
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
@@ -13,21 +14,29 @@ using Known=std::unordered_map<ValueId,Level,ValueIdHash>;
 // masks alone do not imply these levels; the caller must provide the contract.
 class Prover {
     const Graph &graph;const Known &known;
-    std::unordered_map<ValueId,Level,ValueIdHash> memo;
-    std::unordered_set<ValueId,ValueIdHash> active;
+    std::vector<Level> memo;
+    std::vector<uint8_t> memoValid;
+    std::vector<uint8_t> active;
 public:
     Prover(const Graph &g,const Known &k):graph(g),known(k) {
-        for(auto [v,l]:known)if(graph.valueWidth(v)!=1||(l.zero&l.one))
-            throw std::invalid_argument("invalid current-level scenario fact");
+        std::size_t maxVal=1;
+        for(auto v:graph.values()) if(v.valid()&&std::size_t(v.index)+1>maxVal) maxVal=std::size_t(v.index)+1;
+        memo.resize(maxVal); memoValid.assign(maxVal,0); active.assign(maxVal,0);
+        for(auto [v,l]:known) {
+            if(graph.valueWidth(v)!=1||(l.zero&l.one))
+                throw std::invalid_argument("invalid current-level scenario fact");
+            if(v.valid()&&v.index<maxVal) { memo[v.index]=l; memoValid[v.index]=1; }
+        }
     }
     Level get(ValueId v,unsigned depth=0) {
-        if(auto i=known.find(v);i!=known.end())return i->second;
-        if(auto i=memo.find(v);i!=memo.end())return i->second;
-        if(graph.valueWidth(v)!=1||depth>256||active.contains(v))return {};
+        if(!v.valid())return {};
+        if(v.index<memoValid.size()&&memoValid[v.index])return memo[v.index];
+        if(graph.valueWidth(v)!=1||depth>256||(v.index<active.size()&&active[v.index]))return {};
         if(graph.valueIsInput(v))return {};
         const auto id=graph.valueDef(v);if(!id.valid())return {};
-        const auto op=graph.getOperation(id);const auto &args=op.operands();
-        using K=OperationKind;const auto kind=op.kind();Level r{};active.insert(v);
+        const auto kind=graph.opKind(id);const auto args=graph.opOperands(id);
+        using K=OperationKind;Level r{};
+        if(v.index<active.size())active[v.index]=1;
         auto operand=[&](std::size_t i){return get(args[i],depth+1);};
         if(args.size()==1&&(kind==K::kAssign||kind==K::kNot||kind==K::kLogicNot)) {
             r=operand(0);if(kind!=K::kAssign)std::swap(r.zero,r.one);
@@ -41,16 +50,22 @@ public:
             r={(s.one&t.zero)|(s.zero&f.zero)|(t.zero&f.zero),
                (s.one&t.one)|(s.zero&f.one)|(t.one&f.one)};
         }
-        active.erase(v);memo.emplace(v,r);return r;
+        if(v.index<active.size())active[v.index]=0;
+        if(v.index<memoValid.size()) { memo[v.index]=r; memoValid[v.index]=1; }
+        return r;
     }
 };
 inline GrhSimActivityReport analyze(const Graph &graph,const GrhSimExecutionPlan &plan,
-        const GrhSimActivitySeeds &original,const Known &known) {
+        const GrhSimActivitySeeds &original,const Known &known,Prover *sharedProver=nullptr) {
     const auto options=GrhSimActivityOptions{};
     auto activity=analyzeGrhSimActivity(graph,plan,original,options);
     if(known.empty())return activity;
-    Prover prover(graph,known);std::unordered_map<ValueId,Level,ValueIdHash> derived;
+    std::optional<Prover> localProver;
+    if(!sharedProver) localProver.emplace(graph,known);
+    Prover &prover=sharedProver?*sharedProver:*localProver;
+    std::unordered_map<ValueId,Level,ValueIdHash> derived;
     for(const auto &event:plan.events)for(auto v:event.values)if(!original.events.contains(v)) {
+        if(derived.contains(v))continue;
         const auto proof=prover.get(v);if(proof.zero||proof.one)derived[v]=proof;
     }
     auto seeds=original;

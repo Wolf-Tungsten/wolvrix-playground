@@ -1,125 +1,102 @@
-#include "core/load.hpp"
-#include "core/store.hpp"
+#include "core/grh.hpp"
 #include "core/transform.hpp"
 #include "emit/grhsim_repcut_package.hpp"
-#include "transform/memory_write_coalesce.hpp"
-#include "transform/reg_to_mem.hpp"
-#include "transform/repcut.hpp"
+#include "transform/clock_gate_fold.hpp"
 
-#include <filesystem>
 #include <cstdlib>
-#include <fstream>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstddef>
+#include <filesystem>
 #include <iostream>
-#include <iterator>
 #include <stdexcept>
 #include <string>
-#include <vector>
+#include <string_view>
 
 using namespace wolvrix::lib;
-using namespace wolvrix::lib::transform;
 
 namespace
 {
-    std::string readFile(const std::filesystem::path &path)
+    grh::Design loadDesignMmap(const std::filesystem::path &path)
     {
-        std::ifstream stream(path, std::ios::binary);
-        if (!stream) throw std::runtime_error("cannot open input JSON: " + path.string());
-        return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-    }
-
-    std::vector<uint32_t> readAssignment(const std::filesystem::path &path)
-    {
-        std::ifstream stream(path);
-        if (!stream) throw std::runtime_error("cannot open assignment: " + path.string());
-        std::vector<uint32_t> labels;
-        uint64_t label = 0;
-        while (stream >> label)
+        const int fd = open(path.c_str(), O_RDONLY);
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0)
         {
-            if (label > UINT32_MAX) throw std::runtime_error("assignment label out of range");
-            labels.push_back(static_cast<uint32_t>(label));
+            if (fd >= 0) close(fd);
+            throw std::runtime_error("cannot open input JSON: " + path.string());
         }
-        if (!stream.eof()) throw std::runtime_error("invalid assignment file");
-        return labels;
+        void *data = mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        if (data == MAP_FAILED)
+        {
+            close(fd);
+            throw std::runtime_error("input mmap failed: " + path.string());
+        }
+        try
+        {
+            auto design = grh::Design::fromJsonString(
+                std::string_view(static_cast<const char *>(data), static_cast<std::size_t>(st.st_size)));
+            munmap(data, static_cast<std::size_t>(st.st_size));
+            close(fd);
+            return design;
+        }
+        catch (...)
+        {
+            munmap(data, static_cast<std::size_t>(st.st_size));
+            close(fd);
+            throw;
+        }
     }
 
     void check(bool ok, const std::string &message)
     {
         if (!ok) throw std::runtime_error(message);
     }
-}
+} // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc != 6)
+    if (argc != 3 && argc != 6)
     {
-        std::cerr << "usage: repcut-grhsim-replay input.json assignment work_dir output.json package_dir\n";
+        std::cerr << "usage: repcut-grhsim-replay partitioned.json package_dir\n"
+                  << "   or: repcut-grhsim-replay partitioned.json assignment work_dir unused.json package_dir\n";
         return 2;
     }
     try
     {
         const std::filesystem::path inputPath = argv[1];
-        const auto assignment = readAssignment(argv[2]);
-        const std::filesystem::path workDir = argv[3];
-        const std::filesystem::path outputJson = argv[4];
-        const std::filesystem::path packageDir = argv[5];
-        const bool emitOnly = std::getenv("WOLVRIX_REPLAY_EMIT_ONLY") != nullptr;
-        std::filesystem::create_directories(workDir);
-        std::filesystem::create_directories(outputJson.parent_path());
+        const std::filesystem::path packageDir = (argc == 3) ? argv[2] : argv[5];
         std::filesystem::create_directories(packageDir);
 
         std::cerr << "[replay] loading " << inputPath << "\n" << std::flush;
-        auto design = load::LoadJson().load(readFile(inputPath));
+        auto design = loadDesignMmap(inputPath);
         check(!design.topGraphs().empty(), "input JSON has no top graph");
         const std::string top = design.topGraphs().front();
-        std::cerr << "[replay] top=" << top << " assignment=" << assignment.size() << "\n" << std::flush;
+        std::cerr << "[replay] top=" << top << "\n" << std::flush;
 
-        if (!emitOnly)
+        if (const char *foldEnv = std::getenv("WOLVRIX_FOLD_CLOCK_GATE");
+            foldEnv != nullptr &&
+            (std::string_view(foldEnv) == "1" || std::string_view(foldEnv) == "true" ||
+             std::string_view(foldEnv) == "yes" || std::string_view(foldEnv) == "on"))
         {
-            SessionStore session;
-            session.emplace(top + ".repcut.replay_assignment",
-                            std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(
-                                RepcutReplayAssignment{assignment}));
-            PassManager manager;
-            manager.options().session = &session;
-            manager.options().verbosity = PassVerbosity::Info;
-            manager.options().logLevel = LogLevel::Info;
-            RepcutOptions partition;
-            partition.path = top;
-            partition.partitionCount = 32;
-            partition.imbalanceFactor = 0.015;
-            partition.workDir = workDir.string();
-            partition.partitioner = "assignment-replay";
-            partition.mtKaHyParPreset = "deterministic-quality";
-            partition.weightMode = RepcutWeightMode::kClosureAware;
-            partition.costModel = RepcutCostModel::kGrhsimV1;
-            partition.keepIntermediateFiles = true;
-            manager.addPass(std::make_unique<RepcutPass>(partition));
-            manager.addPass(std::make_unique<MemoryWriteCoalescePass>());
-            RegToMemOptions regOptions;
-            regOptions.enableIntent = false;
-            regOptions.profitabilityFilter = RegToMemProfitabilityPolicy::None;
-            manager.addPass(std::make_unique<RegToMemPass>(regOptions));
-            PassDiagnostics passDiagnostics;
-            const auto passResult = manager.run(design, passDiagnostics);
-            for (const auto &message : passDiagnostics.messages())
-                std::cerr << message.message << '\n';
-            check(passResult.success, "replay transform pipeline failed");
-
-            store::StoreJson store;
-            store::StoreOptions storeOptions;
-            storeOptions.outputFilename = outputJson.string();
-            storeOptions.topOverrides = {top};
-            const auto storeResult = store.store(design, storeOptions);
-            check(storeResult.success, "partitioned JSON store failed");
+            transform::PassManager foldManager;
+            foldManager.addPass(std::make_unique<transform::ClockGateFoldPass>());
+            transform::PassDiagnostics foldDiags;
+            const auto foldRes = foldManager.run(design, foldDiags);
+            for (const auto &msg : foldDiags.messages())
+                std::cerr << msg.message << '\n';
+            check(foldRes.success && !foldDiags.hasError(), "ClockGateFoldPass failed in replay");
         }
 
-        emit::EmitGrhSimRepCutPackage emitter;
         emit::EmitOptions emitOptions;
         emitOptions.outputDir = packageDir.string();
         emitOptions.topOverrides = {top};
         emit::EmitDiagnostics emitDiagnostics;
-        // The package emitter owns the planner/emission pipeline for the
-        // homogeneous GrhSIM worker package; no Verilator path is touched.
+        // Standalone package emitter from a saved partitioned.json checkpoint.
+        // Materialization transforms live solely in grhsim32_partition replay.
         emit::EmitGrhSimRepCutPackage packageEmitter(&emitDiagnostics);
         const auto emitResult = packageEmitter.emit(design, emitOptions);
         for (const auto &message : emitDiagnostics.messages())

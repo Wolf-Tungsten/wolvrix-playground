@@ -91,10 +91,11 @@ namespace
                 uint64_t recurring = 0, writes = 0;
                 for (const auto node : b.pieces[p])
                 {
-                    const auto op = g.getOperation(a.nodeToOp[node]);
-                    if (!noRecurringWork(op.kind()))
-                        recurring += estimateRepcutOperationCost(g, op, RepcutCostModel::kGrhsimV1).weight;
-                    writes += stateWrite(op.kind());
+                    const auto opId = a.nodeToOp[node];
+                    const auto kind = g.opKind(opId);
+                    if (!noRecurringWork(kind))
+                        recurring += nodeWeights[node];
+                    writes += stateWrite(kind);
                 }
                 model.pieces.push_back({b.pieces[p].empty() ? std::vector<uint32_t>{} : b.pieceToAscs[p],
                     {b.pieces[p].empty() ? 0 : pieceWeights[p], recurring, b.pieces[p].size(), writes}});
@@ -108,12 +109,11 @@ namespace
             extractStorage(memories, true);
             for (const auto id : g.operations())
             {
-                const auto op = g.getOperation(id);
-                if (!opProducesEffectResult(op)) continue;
-                const auto &owners = b.nodeToAscs[a.opToNode.at(id)];
+                if (!opProducesEffectResultFast(g, id)) continue;
+                const auto &owners = b.nodeToAscs[a.requireNode(id)];
                 if (owners.empty()) continue;
                 if (owners.size() != 1) throw std::runtime_error("effect has multiple owners");
-                for (const auto value : op.results())
+                for (const auto value : g.opResults(id))
                 {
                     model.values.push_back({value.index, owners[0],
                                             static_cast<uint64_t>(g.valueWidth(value)), readers(value)});
@@ -128,12 +128,11 @@ namespace
         std::vector<uint32_t> readers(grh::ValueId value) const
         {
             std::vector<uint32_t> result;
-            const auto v = g.getValue(value);
-            for (const auto &user : v.users())
+            for (const auto &user : g.valueUsers(value))
             {
-                const auto it = a.opToNode.find(user.operation);
-                if (it == a.opToNode.end()) throw std::runtime_error("unknown user operation");
-                const auto &atoms = b.nodeToAscs[it->second];
+                const NodeId node = a.findNode(user.operation);
+                if (node == kInvalidNode) throw std::runtime_error("unknown user operation");
+                const auto &atoms = b.nodeToAscs[node];
                 result.insert(result.end(), atoms.begin(), atoms.end());
             }
             // A direct top-level output reads from the value's owner; its
@@ -147,22 +146,26 @@ namespace
             for (const auto &[name, info] : storage)
             {
                 (void)name;
-                std::set<uint32_t> owners;
+                uint32_t ownerAtom = kRepcutNoAtom;
                 for (const auto wr : info.writePorts)
-                    for (const auto atom : b.nodeToAscs[a.opToNode.at(wr)]) owners.insert(atom);
-                if (owners.size() > 1) throw std::runtime_error("storage writers not in one ASC");
+                {
+                    for (const auto atom : b.nodeToAscs[a.requireNode(wr)])
+                    {
+                        if (ownerAtom == kRepcutNoAtom) ownerAtom = atom;
+                        else if (ownerAtom != atom) throw std::runtime_error("storage writers not in one ASC");
+                    }
+                }
+                const bool hasOwner = ownerAtom != kRepcutNoAtom;
                 uint32_t inferredOwner = kRepcutNoAtom;
-                if (owners.empty() && !memory)
+                if (!hasOwner && !memory)
                 {
                     RepcutInferredOwner group;
                     for (const auto rd : info.readPorts)
                     {
-                        const auto op = g.getOperation(rd);
-                        for (const auto value : op.results())
+                        for (const auto value : g.opResults(rd))
                         {
-                            const auto val = g.getValue(value);
-                            for (const auto &user : val.users())
-                                group.userAtoms.push_back(b.nodeToAscs[a.opToNode.at(user.operation)]);
+                            for (const auto &user : g.valueUsers(value))
+                                group.userAtoms.push_back(b.nodeToAscs[a.requireNode(user.operation)]);
                         }
                     }
                     inferredOwner = model.inferredOwners.size();
@@ -170,11 +173,10 @@ namespace
                 }
                 for (const auto rd : info.readPorts)
                 {
-                    const auto op = g.getOperation(rd);
-                    for (const auto value : op.results())
+                    for (const auto value : g.opResults(rd))
                     {
                         const auto consumers = readers(value);
-                        if (owners.empty())
+                        if (!hasOwner)
                         {
                             if (memory)
                             {
@@ -190,9 +192,9 @@ namespace
                         {
                             ++memoryValues;
                             for (const auto atom : consumers)
-                                if (atom != *owners.begin()) throw std::runtime_error("memory ownership constraint failed");
+                                if (atom != ownerAtom) throw std::runtime_error("memory ownership constraint failed");
                         }
-                        model.values.push_back({value.index, *owners.begin(),
+                        model.values.push_back({value.index, ownerAtom,
                                                 static_cast<uint64_t>(g.valueWidth(value)), consumers});
                     }
                 }

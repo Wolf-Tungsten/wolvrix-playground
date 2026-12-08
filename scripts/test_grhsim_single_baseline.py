@@ -187,6 +187,43 @@ class NoDiffLogTests(unittest.TestCase):
 
 
 class DifftestBuildModeTests(unittest.TestCase):
+    def test_shared_tools_can_supply_frozen_python_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Path(directory)
+            (tools/'CMakeFiles').mkdir()
+            (tools/'CMakeFiles/TargetDirectories.txt').write_text('CMakeFiles/grhsim32_frontend.dir\n')
+            binding = tools/'python/wolvrix/_wolvrix.so'
+            binding.parent.mkdir(parents=True)
+            binding.touch()
+            runner = Baseline.__new__(Baseline)
+            runner.args = argparse.Namespace(tools_dir=tools,jobs=2)
+            runner.tools = tools
+            runner.run = Mock()
+            runner.build_tools()
+            runner.run.assert_not_called()
+            binding.unlink()
+            runner.build_tools()
+            runner.run.assert_called_once()
+
+    def test_switching_frozen_rtl_layout_preserves_old_generated_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = root/'old/chisel-home/build/generated-src'
+            new = root/'new/rtl/generated-src'
+            for folder in (old, new):
+                folder.mkdir(parents=True)
+                (folder/'DifftestMacros.svh').write_text(folder.name)
+            (root/'new/rtl/rtl').mkdir()
+            out = root/'out'
+            out.mkdir()
+            (out/'chisel-home').symlink_to(root/'old/chisel-home')
+            work = Baseline(argparse.Namespace(output=out, tools_dir=None, sim_primitives='none',
+                                              compiler='/usr/bin/clang++', reuse_rtl_from=root/'new'))
+            work.rtl()
+            self.assertFalse(old.is_symlink())
+            self.assertTrue((old/'DifftestMacros.svh').is_file())
+            self.assertEqual(work.generated.resolve(), new)
+
     @staticmethod
     def model_manifest(work):
         (work.generated.parent/'simulation_models.json').write_text(json.dumps(

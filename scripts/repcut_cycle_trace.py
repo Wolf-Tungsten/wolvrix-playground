@@ -28,7 +28,7 @@ DEFAULT_SOURCES = {
 }
 DEFAULT_OUTPUT = HERE / "dirty_input_bridge_20261012/formal/cycle_trace_20261013"
 LLVM = Path("/nfs/home/tanghaojin/LLVM-23.1.2-Linux-X64/bin")
-from repcut_cycle_instrument import instrument, SUFFIXES
+from repcut_cycle_instrument import instrument_package_sources
 
 
 def archive_hashes(path):
@@ -115,10 +115,13 @@ def build_variant(name: str, source: Path, output: Path) -> dict:
     before = {key: common.identity(source / key)
               for key in ("harness/grhsim-compile/emu", "package/libgrhsim_SimTop.a")}
 
-    def compile_one(suffix):
+    instrumented_sources = instrument_package_sources(source_package)
+
+    def compile_one(item):
+        suffix, instrumented_text = item
         name = f"wolvi_repcut_grhsim_sim_{suffix}"
         cpp, obj = dest / f"{name}.cpp", dest / f"{name}.o"
-        cpp.write_text(instrument((source_package / f"{name}.cpp").read_text(), suffix))
+        cpp.write_text(instrumented_text)
         command = [str(LLVM / "clang++"), "-std=c++20", "-O3", "-march=native", *compiler_flags, "-pthread",
                    "-I", str(package), "-I", str(Path(__file__).resolve().parent),
                    "-c", str(cpp), "-o", str(obj)]
@@ -127,8 +130,8 @@ def build_variant(name: str, source: Path, output: Path) -> dict:
         align_object(obj)
         return obj
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        objects = list(pool.map(compile_one, SUFFIXES))
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(instrumented_sources)))) as pool:
+        objects = list(pool.map(compile_one, instrumented_sources))
     subprocess.run([str(LLVM / "llvm-ar"), "rcs", str(dest_archive), *map(str, objects)],
                    cwd=ROOT, check=True)
     binary = link_harness(dest, package, dest_archive, compiler_flags)

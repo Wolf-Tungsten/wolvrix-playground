@@ -7,6 +7,12 @@ build/
 .vscode/
 tmp/
 */**/__pycache__
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.swp
+*.swo
+*~
 .venv/
 .cache/
 ptmp/

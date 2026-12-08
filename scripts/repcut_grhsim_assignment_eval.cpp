@@ -1,4 +1,4 @@
-#include "transform/repcut_assignment_model.hpp"
+#include "repcut_grhsim_assignment_io.hpp"
 #include <filesystem>
 #include <algorithm>
 #include <fstream>
@@ -12,45 +12,7 @@ int main(int argc, char **argv)
     try
     {
         if (argc < 4 || argc % 2) throw std::runtime_error("usage: model.txtdata assignment prefix [...]");
-        std::ifstream input(argv[1]); std::string version;
-        std::getline(input, version);
-        if (version != "repcut-assignment-model-v2") throw std::runtime_error("cache version mismatch");
-        RepcutAssignmentModel model;
-        std::getline(input, model.adapter);
-        std::size_t features, pieces, values, owners;
-        input >> model.atomCount >> features >> pieces >> values >> owners;
-        if (!model.atomCount || !features || !pieces)
-            throw std::runtime_error("empty assignment model");
-        model.featureNames.resize(features);
-        for (auto &name : model.featureNames) input >> name;
-        model.pieces.resize(pieces);
-        for (auto &piece : model.pieces)
-        {
-            std::size_t n; input >> n; piece.atoms.resize(n); piece.features.resize(features);
-            for (auto &atom : piece.atoms) input >> atom;
-            for (auto &feature : piece.features) input >> feature;
-        }
-        model.values.resize(values);
-        for (auto &value : model.values)
-        {
-            std::size_t n;
-            input >> value.key >> value.writerAtom >> value.width >> value.inferredOwner >> n;
-            value.readerAtoms.resize(n);
-            for (auto &atom : value.readerAtoms) input >> atom;
-        }
-        model.inferredOwners.resize(owners);
-        for (auto &owner : model.inferredOwners)
-        {
-            std::size_t n; input >> n; owner.userAtoms.resize(n);
-            for (auto &users : owner.userAtoms)
-            {
-                input >> n; users.resize(n);
-                for (auto &atom : users) input >> atom;
-            }
-        }
-        if (!input) throw std::runtime_error("truncated model");
-        std::string trailing;
-        if (input >> trailing) throw std::runtime_error("extra model data");
+        auto model = grhsim32::readAssignmentModel(argv[1]);
         RepcutAssignmentEvaluator evaluator(std::move(model));
         std::cout << "MODEL LOADED" << std::endl;
         std::vector<uint32_t> baselineAssignment;

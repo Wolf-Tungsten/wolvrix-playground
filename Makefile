@@ -7,7 +7,23 @@ GRHSIM32_GOALS := xs_wolf_grhsim_repcut_emu xs_grhsim build_xs_repcut_grhsim \
 	xs_wolf_grhsim_repcut_plan grhsim32_plan xs_wolf_grhsim_repcut_critical_path xs_grhsim_critical_path \
 	xs_wolf_grhsim_repcut_perf_emu xs_grhsim_perf build_xs_repcut_grhsim_perf \
 	run_xs_wolf_grhsim_repcut_perf_emu run_xs_repcut_grhsim_perf \
-	xs_wolf_grhsim_repcut_perf_plan grhsim32_perf_plan
+	xs_wolf_grhsim_repcut_perf_plan grhsim32_perf_plan \
+	xs_wolf_grhsim_repcut_g2f_emu xs_grhsim_g2f build_xs_repcut_grhsim_g2f \
+	xs_wolf_grhsim_repcut_g2f_perf_emu xs_grhsim_g2f_perf build_xs_repcut_grhsim_g2f_perf \
+	xs_wolf_grhsim_repcut_g2f_build_only xs_grhsim_g2f_build \
+	run_xs_wolf_grhsim_repcut_g2f_emu run_xs_grhsim_g2f run_xs_repcut_grhsim_g2f \
+	run_xs_wolf_grhsim_repcut_g2f_perf_emu run_xs_grhsim_g2f_perf run_xs_repcut_grhsim_g2f_perf \
+	xs_wolf_grhsim_repcut_g2f_plan grhsim32_g2f_plan \
+	xs_wolf_grhsim_repcut_g2f_perf_plan grhsim32_g2f_perf_plan \
+	xs_grhsim_route_i xs_grhsim_route_i_perf xs_grhsim_route_i_build \
+	grhsim32_route_i_plan grhsim32_route_i_perf_plan \
+	xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d \
+	xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf \
+	xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build \
+	run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d \
+	run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf \
+	xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan \
+	xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan
 ifneq ($(filter $(FST_ROI_DISCOVERY_GOALS) $(GRHSIM32_GOALS),$(MAKECMDGOALS)),)
 SKIP_WOLF_ENV_CHECK := 1
 endif
@@ -244,12 +260,97 @@ XS_REPCUT_GRHSIM_EMU_BUILD_ABS := $(abspath $(XS_REPCUT_GRHSIM_EMU_BUILD))
 
 # Portable clean Verilog -> 32-thread GrhSIM pipeline. It owns all defaults;
 # no historical build product or manually supplied partition pair is an input.
-XS_GRHSIM32_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32
+XS_BPU_MODEL ?= rtl
+XS_ROB_WB_META_MODEL ?= rtl
+XS_SSIT_VALID_MODEL ?= rtl
+XS_DISPATCH_MODEL ?= rtl
+XS_DIFF_RAT_MODEL ?= rtl
+XS_SSIT_VALID_SUFFIX = $(if $(filter-out rtl,$(XS_SSIT_VALID_MODEL)),-ssit-valid-$(XS_SSIT_VALID_MODEL))
+XS_ROB_WB_META_SUFFIX = $(if $(filter-out rtl,$(XS_ROB_WB_META_MODEL)),-rob-wb-$(XS_ROB_WB_META_MODEL))
+XS_BPU_SUFFIX = $(if $(filter-out rtl,$(XS_BPU_MODEL)),-$(XS_BPU_MODEL))
+XS_DISPATCH_SUFFIX = $(if $(filter-out rtl,$(XS_DISPATCH_MODEL)),-dispatch-$(XS_DISPATCH_MODEL))
+XS_DIFF_RAT_SUFFIX = $(if $(filter-out rtl,$(XS_DIFF_RAT_MODEL)),-diff-rat-$(XS_DIFF_RAT_MODEL))
+XS_GRHSIM32_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32$(XS_BPU_SUFFIX)$(XS_ROB_WB_META_SUFFIX)$(XS_SSIT_VALID_SUFFIX)$(XS_DISPATCH_SUFFIX)$(XS_DIFF_RAT_SUFFIX)
+XS_TMP_SCRATCH ?= 1
+XS_TMP_SCRATCH_FLAG = $(if $(filter 0 false no off,$(XS_TMP_SCRATCH)),--no-tmp-scratch,)
 XS_GRHSIM32_ARGS ?=
 # Keep the performance protocol on the same Python pipeline, with a separate
 # output directory so a measurement build cannot replace the user build.
-XS_GRHSIM32_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-perf
+XS_GRHSIM32_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-perf$(XS_BPU_SUFFIX)$(XS_ROB_WB_META_SUFFIX)$(XS_SSIT_VALID_SUFFIX)$(XS_DISPATCH_SUFFIX)$(XS_DIFF_RAT_SUFFIX)
 XS_GRHSIM32_PERF_ARGS ?=
+
+# One-click G2f & subsequent experiment entrypoints: built by overriding parameters
+# on top of the formal GrhSIM32 targets while leaving formal target defaults unchanged.
+XS_G2F_BPU_MODEL ?= cpp
+XS_G2F_ROB_WB_META_MODEL ?= cpp
+XS_G2F_SSIT_VALID_MODEL ?= rtl
+XS_G2F_DISPATCH_MODEL ?= rtl
+XS_G2F_DIFF_RAT_MODEL ?= cpp
+XS_G2F_EMIT_JOBS ?= $(XS_VM_BUILD_JOBS)
+XS_G2F_OBJCACHE ?= $(BUILD_DIR)/xs/grhsim32-g2f-objcache
+XS_G2F_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused-barrier \
+	--repcut-fuse-load-epoch --repcut-skip-empty-update --sparse-batch-dispatch \
+	--repcut-input-summary --mux1h-table-read --repcut-defer-negedge \
+	--repcut-receiver-pull --compact-input-changes --repcut-replicate-clock-gate \
+	--repcut-tsc-timing --repcut-emit-jobs $(XS_G2F_EMIT_JOBS) \
+	$(if $(strip $(XS_G2F_OBJCACHE)),--objcache $(abspath $(XS_G2F_OBJCACHE)))
+XS_G2F_ARGS ?=
+XS_G2F_PERF_ARGS ?= $(XS_G2F_ARGS)
+XS_GRHSIM32_G2F_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-g2f
+XS_GRHSIM32_G2F_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-g2f-perf
+
+# Experimental Route-I (N-P0a + N-P0b + N-P1b; --sparse-commit-dirty remains separate opt-in)
+# opt-in flags & targets; leaves default xs_grhsim / xs_grhsim_perf / xs_grhsim_g2f completely unchanged.
+XS_ROUTE_I_OBJCACHE ?= $(BUILD_DIR)/xs/grhsim32-route-i-objcache
+XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS ?= xs_assert_v2
+XS_ROUTE_I_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused-barrier \
+	--repcut-fuse-load-epoch --repcut-skip-empty-update --sparse-batch-dispatch \
+	--repcut-input-summary --mux1h-table-read --repcut-defer-negedge \
+	--repcut-receiver-pull --compact-input-changes --repcut-replicate-clock-gate \
+	--decouple-cold-event-sinks \
+	$(if $(strip $(XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS)),--cold-assert-dpi-imports '$(XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS)') \
+	--fold-clock-gate --repcut-single-eval-fused \
+	--postcut-model-np1b \
+	--repcut-tsc-timing --repcut-emit-jobs $(XS_G2F_EMIT_JOBS) \
+	$(if $(strip $(XS_ROUTE_I_OBJCACHE)),--objcache $(abspath $(XS_ROUTE_I_OBJCACHE)))
+XS_ROUTE_I_ARGS ?=
+XS_ROUTE_I_PERF_ARGS ?= $(XS_ROUTE_I_ARGS)
+XS_GRHSIM32_ROUTE_I_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-route-i
+XS_GRHSIM32_ROUTE_I_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-route-i-perf
+
+# P22d PGO-calibrated global repartition target (Route-I/I5 chassis + two-stage PGO
+# emittedStmtQ4 + per-site RDTSC DPI timing + clean 84k delta + 6-axis reweight + parallel
+# 8-seed POSTCUT2 refine before select-seed). Built by overriding parameters on top of the
+# formal GrhSIM32 base targets while leaving xs_grhsim / xs_grhsim_g2f / xs_grhsim_route_i unchanged.
+XS_P22D_BPU_MODEL ?= $(XS_G2F_BPU_MODEL)
+XS_P22D_ROB_WB_META_MODEL ?= $(XS_G2F_ROB_WB_META_MODEL)
+XS_P22D_SSIT_VALID_MODEL ?= $(XS_G2F_SSIT_VALID_MODEL)
+XS_P22D_DISPATCH_MODEL ?= $(XS_G2F_DISPATCH_MODEL)
+XS_P22D_DIFF_RAT_MODEL ?= $(XS_G2F_DIFF_RAT_MODEL)
+XS_P22D_EMIT_JOBS ?= $(XS_G2F_EMIT_JOBS)
+XS_P22D_OBJCACHE ?= $(BUILD_DIR)/xs/grhsim32-p22d-objcache
+XS_P22D_COLD_ASSERT_DPI_IMPORTS ?= $(XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS)
+XS_P22D_WARMUP_CYCLES ?= 16000
+XS_P22D_SAMPLE_CYCLES ?= 84000
+XS_P22D_LAMBDA ?= 0.05
+XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused-barrier \
+	--repcut-fuse-load-epoch --repcut-skip-empty-update --sparse-batch-dispatch \
+	--repcut-input-summary --mux1h-table-read --repcut-defer-negedge \
+	--repcut-receiver-pull --compact-input-changes --repcut-replicate-clock-gate \
+	--decouple-cold-event-sinks \
+	$(if $(strip $(XS_P22D_COLD_ASSERT_DPI_IMPORTS)),--cold-assert-dpi-imports '$(XS_P22D_COLD_ASSERT_DPI_IMPORTS)') \
+	--fold-clock-gate --repcut-single-eval-fused \
+	--postcut-model-np1b \
+	--pgo-calibrate --pgo-global-repartition \
+	--pgo-warmup-cycles $(XS_P22D_WARMUP_CYCLES) \
+	--pgo-sample-cycles $(XS_P22D_SAMPLE_CYCLES) \
+	--pgo-lambda $(XS_P22D_LAMBDA) \
+	--repcut-tsc-timing --repcut-emit-jobs $(XS_P22D_EMIT_JOBS) \
+	$(if $(strip $(XS_P22D_OBJCACHE)),--objcache $(abspath $(XS_P22D_OBJCACHE)))
+XS_P22D_ARGS ?=
+XS_P22D_PERF_ARGS ?= $(XS_P22D_ARGS)
+XS_GRHSIM32_P22D_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-p22d
+XS_GRHSIM32_P22D_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-p22d-perf
 
 XS_DIFFTEST_GEN_DIR ?= $(XS_ROOT)/build/generated-src
 XS_DIFFTEST_GEN_DIR_ABS := $(abspath $(XS_DIFFTEST_GEN_DIR))
@@ -282,6 +383,22 @@ HDLBITS_GRHSIM_DUTS := $(sort $(patsubst grhtb_%,%,$(basename $(notdir $(HDLBITS
 	build_xs_repcut_grhsim build_xs_repcut_grhsim_legacy run_xs_repcut_grhsim run_xs_repcut_grhsim_legacy build_xs_repcut_sim run_xs_repcut_sim \
 	xs_wolf_grhsim_repcut_emu xs_grhsim xs_wolf_grhsim_repcut_plan grhsim32_plan xs_wolf_grhsim_repcut_critical_path xs_grhsim_critical_path \
 	xs_wolf_grhsim_repcut_perf_emu xs_grhsim_perf build_xs_repcut_grhsim_perf run_xs_wolf_grhsim_repcut_perf_emu run_xs_repcut_grhsim_perf xs_wolf_grhsim_repcut_perf_plan grhsim32_perf_plan \
+	xs_wolf_grhsim_repcut_g2f_emu xs_grhsim_g2f build_xs_repcut_grhsim_g2f \
+	xs_wolf_grhsim_repcut_g2f_perf_emu xs_grhsim_g2f_perf build_xs_repcut_grhsim_g2f_perf \
+	xs_wolf_grhsim_repcut_g2f_build_only xs_grhsim_g2f_build \
+	run_xs_wolf_grhsim_repcut_g2f_emu run_xs_grhsim_g2f run_xs_repcut_grhsim_g2f \
+	run_xs_wolf_grhsim_repcut_g2f_perf_emu run_xs_grhsim_g2f_perf run_xs_repcut_grhsim_g2f_perf \
+	xs_wolf_grhsim_repcut_g2f_plan grhsim32_g2f_plan \
+	xs_wolf_grhsim_repcut_g2f_perf_plan grhsim32_g2f_perf_plan \
+	xs_grhsim_route_i xs_grhsim_route_i_perf xs_grhsim_route_i_build \
+	grhsim32_route_i_plan grhsim32_route_i_perf_plan \
+	xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d \
+	xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf \
+	xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build \
+	run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d \
+	run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf \
+	xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan \
+	xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan \
 	xs_no0076_stats clean
 
 all: build
@@ -832,12 +949,12 @@ run_xs_repcut_verilator:
 			2>&1 | tee "$$REPCUT_RUN_LOG"
 
 xs_wolf_grhsim_repcut_emu xs_grhsim build_xs_repcut_grhsim:
-	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --clean \
-		--output "$(abspath $(XS_GRHSIM32_OUTPUT))" $(XS_GRHSIM32_ARGS)
+	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --bpu-model "$(XS_BPU_MODEL)" --rob-wb-meta-model "$(XS_ROB_WB_META_MODEL)" --ssit-valid-model "$(XS_SSIT_VALID_MODEL)" --dispatch-model "$(XS_DISPATCH_MODEL)" --diff-rat-model "$(XS_DIFF_RAT_MODEL)" --clean \
+		--output "$(abspath $(XS_GRHSIM32_OUTPUT))" $(XS_TMP_SCRATCH_FLAG) $(XS_GRHSIM32_ARGS)
 
 xs_wolf_grhsim_repcut_perf_emu xs_grhsim_perf build_xs_repcut_grhsim_perf:
-	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --clean --performance \
-		--output "$(abspath $(XS_GRHSIM32_PERF_OUTPUT))" $(XS_GRHSIM32_PERF_ARGS)
+	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --bpu-model "$(XS_BPU_MODEL)" --rob-wb-meta-model "$(XS_ROB_WB_META_MODEL)" --ssit-valid-model "$(XS_SSIT_VALID_MODEL)" --dispatch-model "$(XS_DISPATCH_MODEL)" --diff-rat-model "$(XS_DIFF_RAT_MODEL)" --clean --performance \
+		--output "$(abspath $(XS_GRHSIM32_PERF_OUTPUT))" $(XS_TMP_SCRATCH_FLAG) $(XS_GRHSIM32_PERF_ARGS)
 
 XS_GRHSIM_CRITICAL_ARGS ?=
 xs_wolf_grhsim_repcut_critical_path xs_grhsim_critical_path:
@@ -845,20 +962,210 @@ xs_wolf_grhsim_repcut_critical_path xs_grhsim_critical_path:
 		--build "$(abspath $(XS_GRHSIM32_OUTPUT))" $(XS_GRHSIM_CRITICAL_ARGS)
 
 xs_wolf_grhsim_repcut_plan grhsim32_plan:
-	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --dry-run \
-		--output "$(abspath $(XS_GRHSIM32_OUTPUT))" $(XS_GRHSIM32_ARGS)
+	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --bpu-model "$(XS_BPU_MODEL)" --rob-wb-meta-model "$(XS_ROB_WB_META_MODEL)" --ssit-valid-model "$(XS_SSIT_VALID_MODEL)" --dispatch-model "$(XS_DISPATCH_MODEL)" --diff-rat-model "$(XS_DIFF_RAT_MODEL)" --dry-run \
+		--output "$(abspath $(XS_GRHSIM32_OUTPUT))" $(XS_TMP_SCRATCH_FLAG) $(XS_GRHSIM32_ARGS)
 
 xs_wolf_grhsim_repcut_perf_plan grhsim32_perf_plan:
-	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --dry-run --performance \
-		--output "$(abspath $(XS_GRHSIM32_PERF_OUTPUT))" $(XS_GRHSIM32_PERF_ARGS)
+	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --bpu-model "$(XS_BPU_MODEL)" --rob-wb-meta-model "$(XS_ROB_WB_META_MODEL)" --ssit-valid-model "$(XS_SSIT_VALID_MODEL)" --dispatch-model "$(XS_DISPATCH_MODEL)" --diff-rat-model "$(XS_DIFF_RAT_MODEL)" --dry-run --performance \
+		--output "$(abspath $(XS_GRHSIM32_PERF_OUTPUT))" $(XS_TMP_SCRATCH_FLAG) $(XS_GRHSIM32_PERF_ARGS)
 
 run_xs_wolf_grhsim_repcut_emu run_xs_repcut_grhsim:
-	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --run-only \
+	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --bpu-model "$(XS_BPU_MODEL)" --rob-wb-meta-model "$(XS_ROB_WB_META_MODEL)" --ssit-valid-model "$(XS_SSIT_VALID_MODEL)" --dispatch-model "$(XS_DISPATCH_MODEL)" --diff-rat-model "$(XS_DIFF_RAT_MODEL)" --run-only \
 		--output "$(abspath $(XS_GRHSIM32_OUTPUT))" $(XS_GRHSIM32_ARGS)
 
 run_xs_wolf_grhsim_repcut_perf_emu run_xs_repcut_grhsim_perf:
-	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --run-only --performance \
+	@$(PYTHON) "$(REPO_ROOT)/scripts/grhsim32.py" --bpu-model "$(XS_BPU_MODEL)" --rob-wb-meta-model "$(XS_ROB_WB_META_MODEL)" --ssit-valid-model "$(XS_SSIT_VALID_MODEL)" --dispatch-model "$(XS_DISPATCH_MODEL)" --diff-rat-model "$(XS_DIFF_RAT_MODEL)" --run-only --performance \
 		--output "$(abspath $(XS_GRHSIM32_PERF_OUTPUT))" $(XS_GRHSIM32_PERF_ARGS)
+
+xs_wolf_grhsim_repcut_g2f_emu xs_grhsim_g2f build_xs_repcut_grhsim_g2f:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_G2F_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_G2F_PIPELINE_FLAGS) $(XS_G2F_ARGS)"
+
+xs_wolf_grhsim_repcut_g2f_perf_emu xs_grhsim_g2f_perf build_xs_repcut_grhsim_g2f_perf:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_G2F_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_G2F_PIPELINE_FLAGS) $(XS_G2F_PERF_ARGS)"
+
+xs_wolf_grhsim_repcut_g2f_build_only xs_grhsim_g2f_build:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_G2F_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_G2F_PIPELINE_FLAGS) --build-only $(XS_G2F_PERF_ARGS)"
+
+xs_wolf_grhsim_repcut_g2f_plan grhsim32_g2f_plan:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_plan \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_G2F_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_G2F_PIPELINE_FLAGS) $(XS_G2F_ARGS)"
+
+xs_wolf_grhsim_repcut_g2f_perf_plan grhsim32_g2f_perf_plan:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_plan \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_G2F_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_G2F_PIPELINE_FLAGS) $(XS_G2F_PERF_ARGS)"
+
+run_xs_wolf_grhsim_repcut_g2f_emu run_xs_grhsim_g2f run_xs_repcut_grhsim_g2f:
+	@$(MAKE) --no-print-directory run_xs_wolf_grhsim_repcut_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_G2F_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_G2F_PIPELINE_FLAGS) $(XS_G2F_ARGS)"
+
+run_xs_wolf_grhsim_repcut_g2f_perf_emu run_xs_grhsim_g2f_perf run_xs_repcut_grhsim_g2f_perf:
+	@$(MAKE) --no-print-directory run_xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_G2F_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_G2F_PIPELINE_FLAGS) $(XS_G2F_PERF_ARGS)"
+
+xs_grhsim_route_i:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_ROUTE_I_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_ROUTE_I_PIPELINE_FLAGS) $(XS_ROUTE_I_ARGS)"
+
+xs_grhsim_route_i_perf:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_ROUTE_I_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_ROUTE_I_PIPELINE_FLAGS) $(XS_ROUTE_I_PERF_ARGS)"
+
+xs_grhsim_route_i_build:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_ROUTE_I_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_ROUTE_I_PIPELINE_FLAGS) --build-only $(XS_ROUTE_I_PERF_ARGS)"
+
+grhsim32_route_i_plan:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_plan \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_ROUTE_I_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_ROUTE_I_PIPELINE_FLAGS) $(XS_ROUTE_I_ARGS)"
+
+grhsim32_route_i_perf_plan:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_plan \
+		XS_BPU_MODEL="$(XS_G2F_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_G2F_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_G2F_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_G2F_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_G2F_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_ROUTE_I_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_ROUTE_I_PIPELINE_FLAGS) $(XS_ROUTE_I_PERF_ARGS)"
+
+xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_emu \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_P22D_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_ARGS)"
+
+xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
+
+xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) --build-only $(XS_P22D_PERF_ARGS)"
+
+xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_plan \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_P22D_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_ARGS)"
+
+xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan:
+	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_plan \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
+
+run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d:
+	@$(MAKE) --no-print-directory run_xs_wolf_grhsim_repcut_emu \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_P22D_OUTPUT)" \
+		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_ARGS)"
+
+run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf:
+	@$(MAKE) --no-print-directory run_xs_wolf_grhsim_repcut_perf_emu \
+		XS_BPU_MODEL="$(XS_P22D_BPU_MODEL)" \
+		XS_ROB_WB_META_MODEL="$(XS_P22D_ROB_WB_META_MODEL)" \
+		XS_SSIT_VALID_MODEL="$(XS_P22D_SSIT_VALID_MODEL)" \
+		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
+		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
+		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
 
 build_xs_repcut_grhsim_legacy:
 	@if [ "$(XS_WAVEFORM)" != "0" ] || [ "$(XS_WAVEFORM_FULL)" != "0" ] || [ "$(WOLVRIX_GRHSIM_WAVEFORM)" != "0" ]; then \

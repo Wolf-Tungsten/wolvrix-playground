@@ -1,10 +1,14 @@
 #include "core/grh.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
-#include "transform/mem_to_reg.hpp"
+#include "emit/grhsim_repcut_package.hpp"
+#include "selected_mem_to_reg.hpp"
+#include "transform/clock_gate_fold.hpp"
 #include "transform/memory_write_coalesce.hpp"
 #include "transform/reg_to_mem.hpp"
 #include "transform/repcut.hpp"
+#include <charconv>
+#include <chrono>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -12,113 +16,250 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <set>
+#include <string_view>
 
 using namespace wolvrix::lib;
 using namespace wolvrix::lib::transform;
+
+namespace
+{
+    [[noreturn]] void usageError()
+    {
+        throw std::runtime_error(
+            "usage: partition raw.json out_dir K threads [--fold-clock-gate] | "
+            "replay raw.json out_dir K assignment [max_bundle_bits] [--emit-package package_dir] [--no-store-json] [--postcut-reg-to-mem-report groups.jsonl] [--fold-clock-gate] | "
+            "replay-stats raw.json out_dir K assignment [max_bundle_bits] | "
+            "memory raw.json out.json selected.txt row_limit");
+    }
+
+    bool envFlagEnabled(const char *name)
+    {
+        const char *val = std::getenv(name);
+        return val != nullptr &&
+               (std::string_view(val) == "1" || std::string_view(val) == "true" ||
+                std::string_view(val) == "yes" || std::string_view(val) == "on");
+    }
+} // namespace
 
 int main(int argc, char **argv)
 {
     try
     {
-        if (argc != 6) throw std::runtime_error("usage: partition raw.json out_dir K threads | replay raw.json out_dir K assignment | memory raw.json out.json selected.txt row_limit");
+        if (argc < 6) usageError();
+        const std::string_view mode(argv[1]);
+        const bool isMemory = (mode == "memory");
+        const bool isPartition = (mode == "partition");
+        const bool isReplay = (mode == "replay");
+        const bool statsOnly = (mode == "replay-stats");
+        if (!isMemory && !isPartition && !isReplay && !statsOnly) usageError();
+        if (isMemory && argc != 6) usageError();
+        if (isPartition && argc != 6 && argc != 7) usageError();
+        if (statsOnly && argc != 6 && argc != 7) usageError();
+
+        const auto totalStart = std::chrono::steady_clock::now();
+        const auto logTiming = [](std::string_view stage, std::chrono::steady_clock::time_point start) {
+            const auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            std::cerr << "[timing] partition " << stage << '=' << static_cast<long long>(ms + 0.5)
+                      << "ms\n" << std::flush;
+        };
+        const auto loadStart = std::chrono::steady_clock::now();
         const int fd = open(argv[2], O_RDONLY);
         struct stat st{};
         if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) throw std::runtime_error("input open failed");
         void *data = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (data == MAP_FAILED) throw std::runtime_error("input mmap failed");
+        if (data == MAP_FAILED)
+        {
+            close(fd);
+            throw std::runtime_error("input mmap failed");
+        }
         auto design = grh::Design::fromJsonString({static_cast<const char *>(data), std::size_t(st.st_size)});
-        munmap(data, st.st_size); close(fd);
+        munmap(data, st.st_size);
+        close(fd);
+        logTiming("load_json", loadStart);
         if (design.topGraphs().size() != 1) throw std::runtime_error("one raw top required");
         const auto top = design.topGraphs()[0];
+        std::filesystem::path output(argv[3]);
+
+        if (isMemory)
+        {
+            const auto memStart = std::chrono::steady_clock::now();
+            grhsim32::applySelectedMemToReg(design, argv[4], std::stoll(argv[5]));
+            logTiming("selected_mem_to_reg", memStart);
+            if (!output.parent_path().empty())
+            {
+                std::filesystem::create_directories(output.parent_path());
+            }
+            const auto storeStart = std::chrono::steady_clock::now();
+            store::StoreOptions storeOptions;
+            storeOptions.outputFilename = output.string();
+            storeOptions.topOverrides = {top};
+            if (!store::StoreJson().store(design, storeOptions).success)
+            {
+                throw std::runtime_error("JSON store failed");
+            }
+            logTiming("store_json", storeStart);
+            logTiming("total", totalStart);
+            std::cout << "PASS " << output << std::endl;
+            return 0;
+        }
+
         PassManager manager;
         SessionStore session;
         manager.options().session = &session;
+        manager.options().emitTiming = true;
         manager.options().verbosity = PassVerbosity::Info;
         manager.options().logLevel = LogLevel::Info;
-        std::filesystem::path output(argv[3]);
-        std::set<std::string> selected;
-        if (std::string_view(argv[1]) == "memory")
-        {
-            MemToRegOptions options;
-            options.rowLimit = std::stoll(argv[5]);
-            options.strictInit = false;
-            std::ifstream list(argv[4]);
-            std::string symbol;
-            while (std::getline(list, symbol))
+        manager.options().logSink = [](LogLevel, std::string_view tag, std::string_view message) {
+            if (tag == "timing")
             {
-                if (symbol.empty() || symbol.find_first_of("\r\t") != std::string::npos || !selected.insert(symbol).second)
-                    throw std::runtime_error("invalid or duplicate selected memory");
-                options.memorySymbols.push_back(symbol);
+                std::cerr << "[timing] partition " << message << '\n' << std::flush;
             }
-            if (!list.eof()) throw std::runtime_error("selected memory file read failed");
-            std::set<std::string> found;
-            for (const auto &[name, graph] : design.graphs())
-                for (auto id : graph->operations())
-                {
-                    const auto op = graph->getOperation(id);
-                    if (op.kind() == grh::OperationKind::kMemory && selected.contains(std::string(op.symbolText())))
-                        found.insert(std::string(op.symbolText()));
-                }
-            if (found != selected) throw std::runtime_error("selected memory does not exist in input");
-            // Empty selection means no change, not the pass's select-all mode.
-            if (!selected.empty()) manager.addPass(std::make_unique<MemToRegPass>(options));
-        }
-        else if (std::string_view(argv[1]) == "partition" || std::string_view(argv[1]) == "replay")
+        };
+
+        std::filesystem::create_directories(output);
+        RepcutOptions options;
+        std::filesystem::path emitPackageDir;
+        std::filesystem::path postcutRegToMemReport;
+        bool storePartitionedJson = true;
+        bool foldClockGate = (!statsOnly && !isMemory) && envFlagEnabled("WOLVRIX_FOLD_CLOCK_GATE");
+
+        int argIndex = 6;
+        if ((isReplay || statsOnly) && argIndex < argc && !std::string_view(argv[argIndex]).starts_with("--"))
         {
-            std::filesystem::create_directories(output);
-            RepcutOptions options;
-            options.path = top;
-            options.partitionCount = std::stoul(argv[4]);
-            if (std::string_view(argv[1]) == "partition")
-                options.mtKaHyParThreads = std::stoul(argv[5]);
+            const std::string_view text(argv[argIndex++]);
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, options.maxBoundaryBundleBits);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || options.maxBoundaryBundleBits > INT32_MAX)
+                throw std::runtime_error("invalid max_bundle_bits");
+        }
+        while (argIndex < argc)
+        {
+            const std::string_view flag(argv[argIndex++]);
+            if (flag == "--fold-clock-gate" && (isReplay || isPartition))
+            {
+                foldClockGate = true;
+                continue;
+            }
+            if (!isReplay) usageError();
+            if (flag == "--emit-package")
+            {
+                if (argIndex >= argc) usageError();
+                emitPackageDir = argv[argIndex++];
+            }
+            else if (flag == "--postcut-reg-to-mem-report")
+            {
+                if (argIndex >= argc) usageError();
+                postcutRegToMemReport = argv[argIndex++];
+            }
+            else if (flag == "--no-store-json")
+            {
+                storePartitionedJson = false;
+            }
             else
             {
-                std::ifstream input(argv[5]);
-                RepcutReplayAssignment assignment;
-                uint64_t label;
-                while (input >> label)
-                {
-                    if (label >= options.partitionCount) throw std::runtime_error("assignment label outside partition range");
-                    assignment.atomPartitions.push_back(static_cast<uint32_t>(label));
-                }
-                if (!input.eof() || assignment.atomPartitions.empty()) throw std::runtime_error("invalid replay assignment");
-                session.emplace(top + ".repcut.replay_assignment",
-                                std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(assignment)));
-                options.partitioner = "assignment-replay";
+                usageError();
             }
-            options.weightMode = RepcutWeightMode::kClosureAware;
-            options.costModel = RepcutCostModel::kGrhsimV1;
-            options.workDir = (output / "work").string();
-            options.keepIntermediateFiles = true;
-            manager.addPass(std::make_unique<RepcutPass>(options));
+        }
+        if (!storePartitionedJson && emitPackageDir.empty() && postcutRegToMemReport.empty())
+        {
+            throw std::runtime_error("--no-store-json requires --emit-package or --postcut-reg-to-mem-report");
+        }
+
+        options.path = top;
+        options.partitionCount = std::stoul(argv[4]);
+        if (isPartition)
+        {
+            options.mtKaHyParThreads = std::stoul(argv[5]);
+        }
+        else
+        {
+            std::ifstream input(argv[5]);
+            RepcutReplayAssignment assignment;
+            uint64_t label;
+            while (input >> label)
+            {
+                if (label >= options.partitionCount) throw std::runtime_error("assignment label outside partition range");
+                assignment.atomPartitions.push_back(static_cast<uint32_t>(label));
+            }
+            if (!input.eof() || assignment.atomPartitions.empty()) throw std::runtime_error("invalid replay assignment");
+            session.emplace(top + ".repcut.replay_assignment",
+                            std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(assignment)));
+            options.partitioner = "assignment-replay";
+            options.fastReplayMaterializeOnly = isReplay;
+        }
+        options.weightMode = RepcutWeightMode::kClosureAware;
+        options.costModel = RepcutCostModel::kGrhsimV1;
+        options.workDir = (output / "work").string();
+        options.keepIntermediateFiles = !statsOnly;
+        if (foldClockGate)
+        {
+            options.replicateClockGateLatches = true;
+        }
+        manager.addPass(std::make_unique<RepcutPass>(options));
+        if (!statsOnly)
+        {
+            if (foldClockGate)
+            {
+                manager.addPass(std::make_unique<ClockGateFoldPass>());
+            }
             manager.addPass(std::make_unique<MemoryWriteCoalescePass>());
             RegToMemOptions merge;
             merge.enableIntent = false;
+            if (!postcutRegToMemReport.empty())
+            {
+                merge.groupReportPath = postcutRegToMemReport.string();
+                merge.includeGroupSymbols = true;
+            }
             merge.profitabilityFilter = RegToMemProfitabilityPolicy::VerilatorV1;
             manager.addPass(std::make_unique<RegToMemPass>(merge));
-            output /= "partitioned.json";
         }
-        else throw std::runtime_error("unknown mode");
+        output /= "partitioned.json";
+
+        const auto passesStart = std::chrono::steady_clock::now();
         PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
+        logTiming("passes_total", passesStart);
         for (const auto &message : diagnostics.messages()) std::cerr << message.message << '\n';
         if (!result.success || diagnostics.hasError()) throw std::runtime_error("transform pipeline failed");
-        if (!selected.empty())
+        if (statsOnly)
         {
-            for (const auto &[name, graph] : design.graphs())
-                for (auto id : graph->operations())
-                {
-                    const auto op = graph->getOperation(id);
-                    if (op.kind() == grh::OperationKind::kMemory && selected.contains(std::string(op.symbolText())))
-                        throw std::runtime_error("selected memory was not converted");
-                }
+            logTiming("total", totalStart);
+            return 0;
         }
-        store::StoreOptions options;
-        options.outputFilename = output.string();
-        options.topOverrides = {top};
-        if (!store::StoreJson().store(design, options).success) throw std::runtime_error("JSON store failed");
-        std::cout << "PASS " << output << std::endl;
+
+        if (storePartitionedJson)
+        {
+            const auto storeStart = std::chrono::steady_clock::now();
+            store::StoreOptions storeOptions;
+            storeOptions.outputFilename = output.string();
+            storeOptions.topOverrides = {top};
+            if (!store::StoreJson().store(design, storeOptions).success) throw std::runtime_error("JSON store failed");
+            logTiming("store_json", storeStart);
+            std::cout << "PASS " << output << std::endl;
+        }
+        if (!emitPackageDir.empty())
+        {
+            const auto emitStart = std::chrono::steady_clock::now();
+            std::filesystem::create_directories(emitPackageDir);
+            emit::EmitOptions emitOptions;
+            emitOptions.outputDir = emitPackageDir.string();
+            emitOptions.topOverrides = {top};
+            emit::EmitDiagnostics emitDiagnostics;
+            emit::EmitGrhSimRepCutPackage packageEmitter(&emitDiagnostics);
+            const auto emitResult = packageEmitter.emit(design, emitOptions);
+            logTiming("emit_package", emitStart);
+            for (const auto &message : emitDiagnostics.messages())
+            {
+                std::cerr << message.message << '\n';
+            }
+            if (!emitResult.success)
+            {
+                throw std::runtime_error("GrhSIM package emission failed");
+            }
+            std::cout << "PASS " << emitPackageDir << std::endl;
+        }
+        logTiming("total", totalStart);
     }
     catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }
 }

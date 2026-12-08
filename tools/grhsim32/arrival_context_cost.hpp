@@ -12,7 +12,7 @@ constexpr uint64_t unknown = activity_context::unknown;
 constexpr std::size_t units = 6, axes = 36;
 using Cost = std::array<uint64_t, axes>;
 struct Root { uint32_t owner = noOwner; uint64_t mask = 0; uint32_t kind = 0; }; // 0 entry, 1 deferred state, 2 early effect
-struct Item { uint32_t context = 0, demand = 0, sources = 0; uint64_t mask = 0; Units work{}; };
+struct Item { uint32_t context = 0, demand = 0, sources = 0; uint64_t mask = 0; Units work{}; double prior = 1.0; uint64_t commitUnguarded = 0; uint64_t opCount = 0; double snPrior = 1.0; };
 struct Model {
     uint32_t atoms = 0;
     std::vector<bool> compute;

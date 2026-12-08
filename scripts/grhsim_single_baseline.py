@@ -24,7 +24,10 @@ import threading
 import time
 
 from grhsim_numa import inspect_locality, locality_errors, runtime_plan
+from grhsim_compiler import model_flags
 from simulation_model_modes import model_mode, selected_models
+from xs_bpu import CXX_IMPLEMENTATION, experiment_inputs
+from xs_dispatch_cmodel import IMPLEMENTATION as DISPATCH_IMPLEMENTATION
 
 ROOT = Path(__file__).resolve().parents[1]
 XS = ROOT / 'testcase/xiangshan'
@@ -178,6 +181,16 @@ class Baseline:
         self.xs = Path(getattr(args, 'xs_source', None) or XS).resolve()
         self.xs_config = getattr(args, 'xs_config', 'DefaultConfig')
         self.sim_models = getattr(args, 'sim_models', 'hardware')
+        self.bpu_model = getattr(args, 'bpu_model', 'rtl')
+        self.rob_wb_meta_model = getattr(args, 'rob_wb_meta_model', 'rtl')
+        self.ssit_valid_model = getattr(args, 'ssit_valid_model', 'rtl')
+        self.dispatch_model = getattr(args, 'dispatch_model', 'rtl')
+        if self.ssit_valid_model not in ('rtl', 'cpp'):
+            raise ValueError('SSIT valid-array model must be rtl or cpp')
+        if self.rob_wb_meta_model not in ('rtl', 'cpp'):
+            raise ValueError('ROB metadata model must be rtl or cpp')
+        if self.dispatch_model not in ('rtl', 'cpp'):
+            raise ValueError('Dispatch model must be rtl or cpp')
         self.behavior_state_lowering = getattr(args, 'behavior_state_lowering', 'ordinary')
         self.behavior_compute_lowering = getattr(args, 'behavior_compute_lowering', 'ordinary')
         self.emit_runtime_profile = bool(getattr(args, 'emit_runtime_profile', False))
@@ -191,6 +204,14 @@ class Baseline:
                                           if getattr(args, 'reuse_pre_reg_to_mem_from', None) else None)
         if self.reuse_post_stats_from and self.reuse_pre_reg_to_mem_from:
             raise ValueError('choose one frozen GRH resume point')
+        if self.bpu_model != 'rtl' and (self.reuse_post_stats_from or self.reuse_pre_reg_to_mem_from):
+            raise ValueError('BPU replacement requires reading the frozen RTL')
+        if self.rob_wb_meta_model == 'cpp' and (self.reuse_post_stats_from or self.reuse_pre_reg_to_mem_from):
+            raise ValueError('ROB metadata binding requires RTL inputs')
+        if self.ssit_valid_model == 'cpp' and (self.reuse_post_stats_from or self.reuse_pre_reg_to_mem_from):
+            raise ValueError('SSIT valid-array binding requires RTL inputs')
+        if self.dispatch_model == 'cpp' and (self.reuse_post_stats_from or self.reuse_pre_reg_to_mem_from):
+            raise ValueError('Dispatch CModel binding requires RTL inputs')
         self.runtime_difftest = getattr(args, 'runtime_difftest', 'on')
         self.simulator = getattr(args, 'simulator', 'grhsim')
         if self.simulator not in ('grhsim', 'gsim'):
@@ -308,7 +329,10 @@ class Baseline:
         configuration=dict(flow='native-single-model',host=platform.node(),runtime_cpu=self.args.cpu,
             compile_cpus=sorted(os.sched_getaffinity(0)),jobs=self.args.jobs,cycles=self.args.cycles,
             repeats=self.args.repeats,config=self.xs_config,xiangshan_source=str(self.xs),guest_cores=1,sim_primitives=self.args.sim_primitives,compiler=identity(self.cxx),
-            sim_models=self.sim_models,
+            sim_models=self.sim_models,bpu_model=self.bpu_model,rob_wb_meta_model=self.rob_wb_meta_model, ssit_valid_model=self.ssit_valid_model,
+            dispatch_model=self.dispatch_model,
+            bpu_implementation=CXX_IMPLEMENTATION if self.bpu_model == 'cpp' else None,
+            dispatch_implementation=DISPATCH_IMPLEMENTATION if self.dispatch_model == 'cpp' else None,
             behavior_state_lowering=self.behavior_state_lowering,
             behavior_compute_lowering=self.behavior_compute_lowering,
             emit_runtime_profile=self.emit_runtime_profile,
@@ -330,30 +354,47 @@ class Baseline:
             keep_x86_memory_cmov_override=self.keep_x86_memory_cmov,
             optimization_group_overrides=self.optimization_groups,
             scalar_concat_reduction=self.scalar_concat_reduction,
-            model_flags='-std=c++20 -O3 -march=native',harness_flags='-O3',pgo=False,bolt=False,
+            model_flags=' '.join(model_flags(self.cxx)),harness_flags='-O3',pgo=False,bolt=False,
             diagnostic_instrumentation=False,source_driver=identity(__file__),python=sys.executable,
             image=identity(self.args.image),
             nemu=identity(self.args.nemu) if self.runtime_difftest=='on' else None)
         save(self.out/'configuration.json',configuration)
 
     def build_tools(self):
+        targets = ['wolvrix_python']
+        source = ROOT/'wolvrix'
         if self.args.tools_dir:
-            self.run(['cmake','--build',self.tools,'--target','wolvrix_python','-j',self.args.jobs], 'tools-build')
+            targets_file = self.tools/'CMakeFiles/TargetDirectories.txt'
+            if (targets_file.is_file() and 'wolvrix_python.dir' not in targets_file.read_text()
+                    and any((self.tools/'python/wolvrix').glob('_wolvrix*.so'))):
+                # A shared RepCut tools build can also contain the frozen native
+                # Python binding used for the matched single-thread baseline.
+                # emit() records the interpreter's selected binding path.
+                return
+            self.run(['cmake','--build',self.tools,'--target',*targets,'-j',self.args.jobs], 'tools-build')
             return
-        self.run(['cmake','-S',ROOT/'wolvrix','-B',self.tools,'-G','Unix Makefiles','-DCMAKE_BUILD_TYPE=Release',
+        self.run(['cmake','-S',source,'-B',self.tools,'-G','Unix Makefiles','-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_C_COMPILER=/usr/bin/gcc','-DCMAKE_CXX_COMPILER=/usr/bin/g++',
             '-DWOLVRIX_ENABLE_MT_KAHYPAR=OFF','-DSKBUILD_PLATLIB_DIR=.', '-DSKBUILD_PURELIB_DIR=.',
             f'-DPython_EXECUTABLE={sys.executable}'], 'tools-configure')
-        self.run(['cmake','--build',self.tools,'--target','wolvrix_python','-j',self.args.jobs], 'tools-build')
+        self.run(['cmake','--build',self.tools,'--target',*targets,'-j',self.args.jobs], 'tools-build')
 
     def rtl(self):
         env=dict(self.env,NOOP_HOME=str(self.out/'chisel-home'))
         if self.reuse_rtl_from is not None:
             source_rtl = self.reuse_rtl_from / 'rtl'
             source_chisel = self.reuse_rtl_from / 'chisel-home'
-            if not (source_rtl.is_dir() and source_chisel.is_dir()):
+            if source_chisel.is_dir():
+                links = [('rtl', source_rtl), ('chisel-home', source_chisel)]
+            elif (source_rtl/'generated-src/DifftestMacros.svh').is_file():
+                for parent in (self.out/'chisel-home', self.generated.parent):
+                    if parent.is_symlink():
+                        parent.unlink()
+                self.generated.parent.mkdir(parents=True, exist_ok=True)
+                links = [('rtl', source_rtl), ('chisel-home/build/generated-src', source_rtl/'generated-src')]
+            else:
                 raise RuntimeError(f'reuse RTL source is incomplete: {self.reuse_rtl_from}')
-            for name, source in (('rtl', source_rtl), ('chisel-home', source_chisel)):
+            for name, source in links:
                 target = self.out / name
                 if target.exists() or target.is_symlink():
                     if target.is_symlink() or target.is_file():
@@ -415,6 +456,17 @@ class Baseline:
         self.stage('native full-model frontend, transforms, activity schedule and C++ emission')
         rtl=self.out/'rtl/rtl';common=self.xs/'difftest/src/test/vsrc/common'
         files=sorted({p.resolve() for base in (rtl,common) for p in base.rglob('*') if p.suffix in ('.sv','.v')})
+        if self.bpu_model != 'rtl':
+            files = experiment_inputs(files, self.out/'bpu', self.bpu_model, self.cxx)
+        if self.rob_wb_meta_model == 'cpp':
+            from xs_rob_wb_meta import experiment_inputs as rob_inputs
+            files = rob_inputs(files,self.out/'rob-wb-meta',self.cxx)
+        if self.ssit_valid_model == 'cpp':
+            from xs_ssit_valid import experiment_inputs as ssit_inputs
+            files = ssit_inputs(files, self.out/'ssit-valid', self.cxx)
+        if self.dispatch_model == 'cpp':
+            from xs_dispatch_cmodel import experiment_inputs as dispatch_inputs
+            files = dispatch_inputs(files, self.out/'dispatch', self.cxx)
         (self.out/'input.f').write_text(''.join(str(p)+'\n' for p in files))
         save(self.out/'input_manifest.json',[identity(p) for p in files])
         defines='-D DIFFTEST\n' if self.model_difftest=='on' else ''
@@ -479,13 +531,37 @@ class Baseline:
 
     def compile(self):
         self.stage('compile native GrhSIM model and Difftest emu')
+        archives = []
+        filelist = self.out/'input.f'
+        if filelist.exists():
+            inputs = filelist.read_text().splitlines()
+            if (str(self.out/'ssit-valid/SSIT.sv') in inputs) != (self.ssit_valid_model == 'cpp'):
+                raise ValueError('SSIT valid-array mode differs from the emitted model')
+            bound = str(self.out/'rob-wb-meta/Rob.sv') in inputs
+            if bound != (self.rob_wb_meta_model == 'cpp'):
+                raise ValueError('ROB metadata mode differs from the emitted model')
+            bound = str(self.out/'dispatch/Dispatch.sv') in inputs
+            if bound != (self.dispatch_model == 'cpp'):
+                raise ValueError('Dispatch mode differs from the emitted model')
+        if self.bpu_model == 'cpp':
+            archives.append(self.out/'bpu/libxs_bpu.a')
+        if self.rob_wb_meta_model == 'cpp':
+            archives.append(self.out/'rob-wb-meta/libxs_rob_wb_meta.a')
+        if self.ssit_valid_model == 'cpp':
+            archives.append(self.out/'ssit-valid/libxs_ssit_valid.a')
+        if self.dispatch_model == 'cpp':
+            archives.append(self.out/'dispatch/libxs_dispatch.a')
+        libs = ' '.join(map(str,archives))
+        model_link = [f'SIM_EXTRA_OBJS={libs}',
+                      f'GRHSIM_LDFLAGS=$(SIM_LDFLAGS) -ldl $(PGO_LDFLAGS) -pthread {libs}'] if libs else []
         self.run(['make','-C',self.xs/'difftest','emu','-j',self.args.jobs,f'BUILD_DIR={self.out/"emu"}',
-            f'GEN_CSRC_DIR={self.generated}',f'GEN_VSRC_DIR={self.generated}',f'GRHSIM_MODEL_DIR={self.model}',
+            f'GEN_CSRC_DIR={self.generated.resolve()}',f'GEN_VSRC_DIR={self.generated.resolve()}',f'GRHSIM_MODEL_DIR={self.model}',
             'GRHSIM=1','NUM_CORES=1','EMU_THREADS=0','EMU_RANDOMIZE=0','WITH_CHISELDB=0','WITH_CONSTANTIN=0',
             'NO_DIFF='+str(int(self.compile_difftest=='off')),
             'WOLVRIX_GRHSIM_WAVEFORM=0','WOLVRIX_GRHSIM_PERF='+str(int(self.profile_perf)),'EMU_OPTIMIZE=-O3','PGO_BOLT=0',
             f'GRHSIM_MODEL_BUILD_JOBS={self.args.jobs}',f'VM_BUILD_JOBS={self.args.jobs}',
-            f'CXX={self.cxx}',f'CC={self.cc}',f'AR={self.ar}','GRHSIM_MODEL_CXXFLAGS=-std=c++20 -O3 -march=native'], 'compile')
+            f'CXX={self.cxx}',f'CC={self.cc}',f'AR={self.ar}','GRHSIM_MODEL_CXXFLAGS='+' '.join(model_flags(self.cxx)),
+            *model_link], 'compile')
         binary=self.out/'emu/grhsim-compile/emu'
         self.run(['nm','-S','--size-sort','--demangle',binary],'symbols')
         self.run(['ldd',binary],'ldd')
@@ -515,6 +591,15 @@ class Baseline:
             frozen=json.loads((self.out/'binary.json').read_text())
             if identity(binary)!=frozen:raise ValueError('baseline binary changed')
             settings=json.loads((self.out/'configuration.json').read_text())
+            if settings.get('ssit_valid_model', 'rtl') != self.ssit_valid_model:
+                raise ValueError('SSIT valid-array mode differs from the frozen build')
+            if settings.get('rob_wb_meta_model', 'rtl') != self.rob_wb_meta_model:
+                raise ValueError('ROB metadata mode differs from the frozen build')
+            if settings.get('dispatch_model', 'rtl') != self.dispatch_model:
+                raise ValueError('Dispatch model differs from the frozen build')
+            expected_dispatch = DISPATCH_IMPLEMENTATION if self.dispatch_model == 'cpp' else None
+            if settings.get('dispatch_implementation') != expected_dispatch:
+                raise ValueError('Dispatch implementation differs from the frozen build')
             if settings.get('runtime_difftest','on')!=self.runtime_difftest:
                 raise ValueError('runtime DiffTest mode differs from frozen build')
         original_binary=frozen
@@ -642,6 +727,9 @@ class Baseline:
                             next_numa=sample['time']+5
                         records.append(sample)
                 except (FileNotFoundError,ProcessLookupError):pass
+                except PermissionError:
+                    if not exited.wait(.1):
+                        raise
                 exited.wait(.5 if placement_seen else .05)
             watcher.join();code=completion['returncode']
             if process_observer is not None:
@@ -713,6 +801,11 @@ def main():
     parser.add_argument('--compiler',default='/nfs/home/tanghaojin/LLVM-23.1.2-Linux-X64/bin/clang++')
     parser.add_argument('--jobs',type=int,default=64)
     parser.add_argument('--xs-config',default='DefaultConfig')
+    parser.add_argument('--rob-wb-meta-model', choices=('rtl','cpp'), default=os.environ.get('XS_ROB_WB_META_MODEL','rtl'))
+    parser.add_argument('--ssit-valid-model', choices=('rtl', 'cpp'), default=os.environ.get('XS_SSIT_VALID_MODEL', 'rtl'))
+    parser.add_argument('--dispatch-model', choices=('rtl', 'cpp'), default=os.environ.get('XS_DISPATCH_MODEL', 'rtl'))
+    parser.add_argument('--bpu-model', choices=('rtl','rtl-no-probes','cpp'), default='rtl')
+    parser.add_argument('--bpu-frontend', type=Path, help=argparse.SUPPRESS)  # historical build command compatibility
     parser.add_argument('--xs-source',type=Path,
         help='use an isolated XiangShan checkout, recording its source identities')
     parser.add_argument('--sim-primitives',choices=['none','priority-encode','popcount','popcount-ge4','gray-decode','decode-table'],default='none')
@@ -766,10 +859,16 @@ def main():
     args=parser.parse_args()
     if args.binary and args.command!='measure':parser.error('--binary is only supported by measure')
     if args.cycles<=0 or args.repeats<=0:parser.error('cycles and repeats must be positive')
-    if not platform.node().startswith('node030'):
+    if args.command in ('measure','all') and not platform.node().startswith('node030'):
         raise RuntimeError('this baseline must run on node030')
     os.sched_setaffinity(0,cpus(Path('/sys/devices/system/cpu/online').read_text()))
-    resource.setrlimit(resource.RLIMIT_STACK,(resource.RLIM_INFINITY,resource.RLIM_INFINITY))
+    # glibc gives new pthreads a small default stack when the process starts
+    # with RLIM_INFINITY. Slang workers recurse deeply on the full SimTop.
+    _, hard_stack = resource.getrlimit(resource.RLIMIT_STACK)
+    worker_stack = 256 * 1024 * 1024
+    if hard_stack != resource.RLIM_INFINITY:
+        worker_stack = min(worker_stack, hard_stack)
+    resource.setrlimit(resource.RLIMIT_STACK, (worker_stack, hard_stack))
     work=Baseline(args)
     try:
         if args.command in ('build','build-only','all'):work.build()

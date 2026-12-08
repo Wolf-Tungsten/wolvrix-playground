@@ -24,7 +24,7 @@ namespace
         std::unordered_set<NodeId> nodes(asc.combOps.begin(), asc.combOps.end());
         for (auto i : asc.sinks)
             if (b.sinks[i].kind == SinkRef::Kind::Operation)
-                nodes.insert(a.opToNode.at(b.sinks[i].op));
+                nodes.insert(a.requireNode(b.sinks[i].op));
         uint64_t result = 0;
         for (auto node : nodes)
             result += calculateNodeWeight(graph, a, node, weights, RepcutCostModel::kLegacy);

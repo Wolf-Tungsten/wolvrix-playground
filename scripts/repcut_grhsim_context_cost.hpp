@@ -120,38 +120,60 @@ public:
 // Backend vocabulary is matched here; hardware/module/signal names are not.
 // Coverage/shape metadata are retained by the extractor separately. These are
 // named primitive units, not fitted CPU instructions or nanoseconds.
+inline void addUnprefixedComputeFeature(Units &result, std::string_view name, uint64_t n) {
+    if (name == "scalar.native_expr" || name == "scalar.byte_bool" ||
+        name == "scalar.helper_call_sites" ||
+        name == "scalar.expression_ternary_terms" || name == "scalar.concat_reduction" ||
+        name == "state_read.scalar_untracked" || name == "state_read.scalar_change_new" ||
+        name == "memory_read.scalar" || name == "memory_read.bounds_check" ||
+        name == "priority_condition_terms_upper" || name == "priority_bitmap_groups_upper" ||
+        name == "priority_bitmap_roots" || name == "priority_branch_roots" ||
+        name == "bool_reduce_and_ops" || name == "bool_reduce_scalar_comparisons" ||
+        name == "bool_reduce_root_terms" || name == "bool_reduce_or_ops" ||
+        name == "wide.demanded_bit" || name == "wide.demanded_bit_slice" ||
+        name == "wide.packed_lane_slice" || name == "side_effect.dpic_call" ||
+        name == "side_effect.system_task" || name == "side_effect.system_function") result[0] += n;
+    else if (name == "wide.helper_word_iterations" || name == "wide.concat_destination_words" ||
+             name == "bool_reduce_iterations" || name == "wide.helper.cross_word_merges" ||
+             name == "wide.helper_cross_word_merges" ||
+             name == "wide.helper.replication_lanes" ||
+             name == "wide.helper.index_normalizations") result[1] += n;
+    else if (name == "bool_reduce_unconditional_stores" ||
+             name.ends_with(".result.change_detect") || name.ends_with(".result.untracked_store")) result[2] += n;
+}
+
+inline Units projectComputeUnprefixed(const std::map<std::string, uint64_t> &features) {
+    Units result{};
+    for (const auto &[name, n] : features) addUnprefixedComputeFeature(result, name, n);
+    return result;
+}
+
+inline void addUnprefixedCommitFeature(Units &result, std::string_view prefix, std::string_view name, uint64_t n) {
+    if (prefix == "event.") {
+        if (name == "inner_check_sites") result[3] += n;
+    } else if (prefix == "enable.") {
+        if (name == "dynamic_predicates") result[3] += n;
+    } else if (prefix == "enabled.") {
+        if (name == "scalar_comparisons" || name == "scalar_next_values" || name == "change_or_terms") result[4] += n;
+        else if (name == "word_comparisons_upper" || name == "word_next_values" ||
+                 name == "mask_merge_words" || name == "unconditional_word_stores" ||
+                 name == "fill_row_iterations" || name == "memory_row_addresses" ||
+                 name == "row_bounds_checks") result[5] += n;
+    } else if (prefix == "changed.") {
+        if (name == "reader_activation_calls_upper" || name == "row_selective_activation_calls_upper" ||
+            name == "producer_dirty_bank_or_sites") result[3] += n;
+        else if (name == "scalar_store_slots_upper") result[4] += n;
+    }
+}
+
 inline Units project(const std::map<std::string, uint64_t> &features) {
     Units result{};
     for (const auto &[name, n] : features) {
-        if (name == "compute.scalar.native_expr" || name == "compute.scalar.byte_bool" ||
-            name == "compute.scalar.helper_call_sites" ||
-            name == "compute.scalar.expression_ternary_terms" || name == "compute.scalar.concat_reduction" ||
-            name == "compute.state_read.scalar_untracked" || name == "compute.state_read.scalar_change_new" ||
-            name == "compute.memory_read.scalar" || name == "compute.memory_read.bounds_check" ||
-            name == "compute.priority_condition_terms_upper" || name == "compute.priority_bitmap_groups_upper" ||
-            name == "compute.priority_bitmap_roots" || name == "compute.priority_branch_roots" ||
-            name == "compute.bool_reduce_and_ops" || name == "compute.bool_reduce_scalar_comparisons" ||
-            name == "compute.bool_reduce_root_terms" || name == "compute.bool_reduce_or_ops" ||
-            name == "compute.wide.demanded_bit" || name == "compute.wide.demanded_bit_slice" ||
-            name == "compute.wide.packed_lane_slice" || name == "compute.side_effect.dpic_call" ||
-            name == "compute.side_effect.system_task" || name == "compute.side_effect.system_function") result[0] += n;
-        else if (name == "compute.wide.helper_word_iterations" || name == "compute.wide.concat_destination_words" ||
-                 name == "compute.bool_reduce_iterations" || name == "compute.wide.helper.cross_word_merges" ||
-                 name == "compute.wide.helper_cross_word_merges" ||
-                 name == "compute.wide.helper.replication_lanes" ||
-                 name == "compute.wide.helper.index_normalizations") result[1] += n;
-        else if (name == "compute.bool_reduce_unconditional_stores") result[2] += n;
-        else if (name.starts_with("compute.") &&
-                 (name.ends_with(".result.change_detect") || name.ends_with(".result.untracked_store"))) result[2] += n;
-        else if (name == "event.inner_check_sites" || name == "enable.dynamic_predicates" ||
-                 name == "changed.reader_activation_calls_upper" || name == "changed.row_selective_activation_calls_upper" ||
-                 name == "changed.producer_dirty_bank_or_sites") result[3] += n;
-        else if (name == "enabled.scalar_comparisons" || name == "enabled.scalar_next_values" ||
-                 name == "enabled.change_or_terms" || name == "changed.scalar_store_slots_upper") result[4] += n;
-        else if (name == "enabled.word_comparisons_upper" || name == "enabled.word_next_values" ||
-                 name == "enabled.mask_merge_words" || name == "enabled.unconditional_word_stores" ||
-                 name == "enabled.fill_row_iterations" || name == "enabled.memory_row_addresses" ||
-                 name == "enabled.row_bounds_checks") result[5] += n;
+        if (name.starts_with("compute.")) addUnprefixedComputeFeature(result, std::string_view(name).substr(8), n);
+        else if (name.starts_with("event.")) addUnprefixedCommitFeature(result, "event.", std::string_view(name).substr(6), n);
+        else if (name.starts_with("enable.")) addUnprefixedCommitFeature(result, "enable.", std::string_view(name).substr(7), n);
+        else if (name.starts_with("enabled.")) addUnprefixedCommitFeature(result, "enabled.", std::string_view(name).substr(8), n);
+        else if (name.starts_with("changed.")) addUnprefixedCommitFeature(result, "changed.", std::string_view(name).substr(8), n);
     }
     return result;
 }

@@ -30,9 +30,10 @@ inline std::vector<std::string> split(const std::string &line) {
     while(std::getline(in,field,','))row.push_back(field);
     return row;
 }
-inline std::vector<RootClass> read(const arrival_context::Model &model,const std::filesystem::path &folder) {
+inline std::vector<RootClass> read(const arrival_context::Model &model,const std::filesystem::path &folder,
+                                   const std::string &holdsFilename = "writer_holds.csv") {
     std::map<uint32_t,int> holds;
-    {std::ifstream f(folder/"writer_holds.csv");std::string line;std::getline(f,line);
+    {std::ifstream f(folder/holdsFilename);std::string line;std::getline(f,line);
      while(std::getline(f,line)){auto r=split(line);if(r.size()!=5)throw std::runtime_error("bad hold row");holds[std::stoul(r[0])]=std::stoi(r[2]);}
      if(!f.eof())throw std::runtime_error("missing writer holds");}
     std::vector<Cause> causes;std::ifstream input(folder/"trigger_causes.csv");std::string line;

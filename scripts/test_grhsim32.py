@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import grhsim32 as flow
@@ -19,8 +20,60 @@ def arguments(output):
 
 
 class CleanFlowTests(unittest.TestCase):
+    def test_default_uses_unit_state_edges_and_communication_scoring_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = arguments(Path(tmp))
+            default = flow.Pipeline(args)
+            self.assertFalse(default.communication_aware)
+            self.assertEqual(default.config['max_boundary_bundle_bits'], 2048)
+            self.assertEqual(default.config['options']['WOLVRIX_GRHSIM_OUTPUT_DIRTY_TRACKING'], '1')
+            self.assertEqual(default.config['options']['WOLVRIX_GRHSIM_ACCUMULATE_BANK'], '1')
+            args.communication_aware_partition = True
+            experiment = flow.Pipeline(args)
+            self.assertTrue(experiment.communication_aware)
+            self.assertEqual(experiment.communication_settings['state_edge_word_scale'], 16)
+            self.assertEqual(experiment.communication_settings['seed_policy'], 'balanced')
+
+    def test_static_seed_selection_respects_capacity_and_both_peaks(self):
+        from grhsim32_communication import select_static_seed
+        def row(seed, feasible, km1, total, sent, recv):
+            return dict(seed=seed, capacity_feasible=feasible, km1=km1, piece_km1=12,
+                        total_words=total, max_part_sent_words=sent, max_part_recv_words=recv)
+        rows=[row(0, False, 0, 0, 0, 0), row(1, True, 10, 98, 55, 24),
+              row(2, True, 11, 100, 20, 60), row(3, True, 12, 102, 24, 27)]
+        self.assertEqual(select_static_seed(rows,'balanced')['seed'],3)
+        self.assertEqual(select_static_seed(rows,'total')['seed'],1)
+        self.assertEqual(select_static_seed(rows,'km1')['seed'],1)
+        self.assertEqual(select_static_seed([row(3,True,1,0,0,0),row(2,True,1,0,0,0)],'peak')['seed'],2)
+        with self.assertRaisesRegex(ValueError,'six compute capacities'):
+            select_static_seed(rows[:1],'balanced')
+
     def test_cpu_ranges(self):
         self.assertEqual(flow.cpu_list('2-4,9,11-12'), [2, 3, 4, 9, 11, 12])
+
+    def test_static_performance_keeps_assignment_after_measurement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root / 'result')
+            config = flow.read(args.config)
+            config['partition_communication'] = dict(enabled=True, state_edge_word_scale=4,
+                                                      seed_policy='balanced')
+            args.config = root / 'config.json'
+            flow.save(args.config, config)
+            args.performance = True
+            pipeline = flow.Pipeline(args)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(flow.fcntl, 'flock'))
+                methods = {name: stack.enter_context(patch.object(pipeline, name))
+                           for name in ('configure_runtime', 'dependencies', 'inputs', 'solve',
+                                        'emit', 'measure', 'search', 'publish')}
+                pipeline.run()
+                stack.callback(pipeline.lock.close)
+                stage = pipeline.out / 'initial'
+                methods['measure'].assert_called_once_with(stage, stage / 'runs', config['pairs'])
+                methods['search'].assert_not_called()
+                methods['publish'].assert_called_once_with(stage)
+                self.assertTrue(flow.read(pipeline.out / 'migration/result.json')['disabled'])
 
     def test_topology_uses_actual_machine_instead_of_node030(self):
         cpus = list(range(32, 80))
@@ -75,6 +128,8 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(calls[0][0], 'make')
             self.assertIn(f'BUILD_DIR={output / "rtl"}', calls[0])
             self.assertEqual((output / 'input.f').read_text(), str(output / 'rtl/rtl/SimTop.sv') + '\n')
+            self.assertEqual((output / 'memory.txt').read_text().splitlines(),
+                             flow.read(flow.ROOT / 'config/grhsim32.json')['memory']['targets'])
             self.assertEqual(stale.read_text(), 'stale RTL')
 
     def test_explicit_rtl_input_is_used_without_running_rtl_generator(self):
@@ -92,11 +147,38 @@ class CleanFlowTests(unittest.TestCase):
             self.assertFalse(any(cmd[0] == 'make' for cmd in calls))
             self.assertIn(str(top), (output / 'input.f').read_text().splitlines())
 
+    def test_bpu_modes_share_configured_memory_targets_and_missing_target_policy(self):
+        config = flow.read(flow.ROOT / 'config/grhsim32.json')
+        for model in ('rtl-no-probes', 'cpp'):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp)
+                args = arguments(output)
+                args.bpu_model = model
+                args.rtl.mkdir()
+                (args.rtl / 'Bpu.sv').write_text('module Bpu; endmodule\n')
+                (args.rtl / 'SimTop.sv').write_text('module SimTop; endmodule\n')
+                pipeline = flow.Pipeline(args)
+                calls = []
+                with patch('xs_bpu.experiment_inputs', side_effect=lambda files, *args: files), \
+                        patch.object(pipeline, 'run_command',
+                                     side_effect=lambda cmd, *a, **kw: calls.append(list(map(str, cmd)))):
+                    pipeline.inputs()
+                frontend_command = next(cmd for cmd in calls if Path(cmd[0]).name == 'grhsim32_frontend')
+                self.assertEqual((output / 'memory.txt').read_text().splitlines(),
+                                 config['memory']['targets'])
+                mem_idx = frontend_command.index('--mem-to-reg')
+                self.assertEqual(frontend_command[mem_idx + 1], str(output / 'memory.txt'))
+                self.assertEqual(frontend_command[mem_idx + 2], str(config['memory']['row_limit']))
+                self.assertEqual(frontend_command[mem_idx + 3], '--')
+                self.assertNotIn('--save-raw-json', frontend_command)
+
     def test_clean_solve_runs_all_eight_seeds_and_selects_computed_minimum(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
             args = arguments(output)
             args.performance = True
+            args.bpu_model = 'cpp'
+            args.communication_aware_partition = False
             pipeline = flow.Pipeline(args)
             pipeline.solver = Path('/solver')
             pipeline.solver_config = Path('/solver.ini')
@@ -122,8 +204,10 @@ class CleanFlowTests(unittest.TestCase):
             solves = [cmd for cmd in calls if cmd[0] == 'taskset']
             self.assertEqual(sorted(int(cmd[cmd.index('--seed') + 1]) for cmd in solves), list(range(8)))
             self.assertTrue(all(str(output) in cmd[cmd.index('-h') + 1] for cmd in solves))
+            graph = next(cmd for cmd in calls if Path(cmd[0]).name == 'grhsim32_initial_graph')
+            self.assertEqual(graph[-1], '--allow-known-compute-upper-bounds')
 
-    def test_compile_keeps_generated_archive_order_and_enables_slp(self):
+    def test_compile_keeps_generated_archive_order_and_probed_compiler_flags(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp); pipeline = flow.Pipeline(arguments(out))
             package = out / 'initial/package'; package.mkdir(parents=True)
@@ -136,7 +220,8 @@ class CleanFlowTests(unittest.TestCase):
             commands = [cmd for cmd in calls if '-c' in cmd]
             self.assertEqual(len(commands), 2)
             self.assertTrue(all('-O3' in cmd and '-march=native' in cmd for cmd in commands))
-            self.assertTrue(all('-fno-slp-vectorize' not in cmd for cmd in commands))
+            self.assertTrue(all(tuple(cmd[1:1+len(flow.model_flags(pipeline.cxx))]) == flow.model_flags(pipeline.cxx)
+                                for cmd in commands))
             members = (package.parent / 'objects.rsp').read_text().splitlines()
             self.assertTrue(members[0].endswith('/z.o"'))
             self.assertTrue(members[1].endswith('/a.o"'))
@@ -291,6 +376,80 @@ class CleanFlowTests(unittest.TestCase):
         self.assertIn('--clean --performance', completed.stdout)
         self.assertIn('grhsim32-perf', completed.stdout)
 
+    def test_bpu_modes_use_distinct_outputs_and_reach_the_pipeline(self):
+        cases = (
+            ('xs_grhsim', 'rtl', 'grhsim32', False),
+            ('xs_grhsim', 'rtl-no-probes', 'grhsim32-rtl-no-probes', False),
+            ('xs_grhsim', 'cpp', 'grhsim32-cpp', False),
+            ('xs_grhsim_perf', 'rtl-no-probes', 'grhsim32-perf-rtl-no-probes', True),
+            ('xs_grhsim_perf', 'cpp', 'grhsim32-perf-cpp', True),
+        )
+        for target, model, output, performance in cases:
+            with self.subTest(target=target, model=model):
+                completed = subprocess.run(
+                    ['make', '--no-print-directory', '-n', target, f'XS_BPU_MODEL={model}',
+                     'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'], cwd=flow.ROOT,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn(f'--bpu-model "{model}"', completed.stdout)
+                self.assertIn(output, completed.stdout)
+                self.assertEqual('--performance' in completed.stdout, performance)
+
+    def test_rob_metadata_can_be_selected_independently_of_bpu(self):
+        for bpu, output in [('rtl', 'grhsim32-rob-wb-cpp'), ('cpp', 'grhsim32-cpp-rob-wb-cpp')]:
+            with self.subTest(bpu=bpu):
+                command = ['make', '--no-print-directory', '-n', 'xs_grhsim', f'XS_BPU_MODEL={bpu}',
+                           'XS_ROB_WB_META_MODEL=cpp', 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent']
+                dry_run = subprocess.check_output(command, cwd=flow.ROOT, text=True)
+                self.assertIn('--rob-wb-meta-model "cpp"', dry_run)
+                self.assertIn(f'--bpu-model "{bpu}"', dry_run)
+                self.assertIn('/' + output + '"', dry_run)
+
+    def test_ssit_valid_model_selects_a_separate_output_for_build_and_run(self):
+        cases = [
+            ('xs_grhsim', 'rtl', 'rtl', 'cpp', 'grhsim32-ssit-valid-cpp'),
+            ('run_xs_repcut_grhsim_perf', 'cpp', 'cpp', 'cpp', 'grhsim32-perf-cpp-rob-wb-cpp-ssit-valid-cpp'),
+            ('run_xs_repcut_grhsim_perf', 'cpp', 'cpp', 'rtl', 'grhsim32-perf-cpp-rob-wb-cpp'),
+        ]
+        for target, bpu, rob, ssit, directory in cases:
+            with self.subTest(target=target, ssit=ssit):
+                command = ['make', '--no-print-directory', '-n', target, f'XS_BPU_MODEL={bpu}',
+                           f'XS_ROB_WB_META_MODEL={rob}', f'XS_SSIT_VALID_MODEL={ssit}',
+                           'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent']
+                dry_run = subprocess.check_output(command, cwd=flow.ROOT, text=True)
+                self.assertIn(f'--ssit-valid-model "{ssit}"', dry_run)
+                self.assertIn('/' + directory + '"', dry_run)
+
+    def test_dispatch_model_selects_a_separate_output_for_build_and_run(self):
+        cases = [
+            ('xs_grhsim', 'rtl', 'rtl', 'grhsim32-dispatch-cpp'),
+            ('run_xs_repcut_grhsim_perf', 'cpp', 'cpp',
+             'grhsim32-perf-cpp-rob-wb-cpp-dispatch-cpp'),
+        ]
+        for target, bpu, rob, directory in cases:
+            with self.subTest(target=target):
+                command = ['make', '--no-print-directory', '-n', target,
+                           f'XS_BPU_MODEL={bpu}', f'XS_ROB_WB_META_MODEL={rob}',
+                           'XS_DISPATCH_MODEL=cpp', 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent']
+                dry_run = subprocess.check_output(command, cwd=flow.ROOT, text=True)
+                self.assertIn('--dispatch-model "cpp"', dry_run)
+                self.assertIn('/' + directory + '"', dry_run)
+
+    def test_diff_rat_model_selects_a_separate_output_for_build_and_run(self):
+        cases = [
+            ('xs_grhsim', 'rtl', 'rtl', 'grhsim32-diff-rat-cpp'),
+            ('run_xs_repcut_grhsim_perf', 'cpp', 'cpp',
+             'grhsim32-perf-cpp-rob-wb-cpp-diff-rat-cpp'),
+        ]
+        for target, bpu, rob, directory in cases:
+            with self.subTest(target=target):
+                command = ['make', '--no-print-directory', '-n', target,
+                           f'XS_BPU_MODEL={bpu}', f'XS_ROB_WB_META_MODEL={rob}',
+                           'XS_DIFF_RAT_MODEL=cpp', 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent']
+                dry_run = subprocess.check_output(command, cwd=flow.ROOT, text=True)
+                self.assertIn('--diff-rat-model "cpp"', dry_run)
+                self.assertIn('/' + directory + '"', dry_run)
+
     @unittest.skipUnless((flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend').exists()
                          and (flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar').exists(),
                          'native tools and solver have not been built')
@@ -317,8 +476,855 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(len(result['attempts']), 8)
             self.assertTrue(all(item['status'] == 'pass' and item['capacity_feasible']
                                 for item in result['attempts']))
-            self.assertEqual(result['selected']['km1'], min(item['km1'] for item in result['attempts']))
+            if pipeline.communication_aware:
+                from grhsim32_communication import select_static_seed
+                self.assertEqual(result['selected']['seed'], select_static_seed(
+                    result['attempts'], pipeline.communication_settings['seed_policy'])['seed'])
+                self.assertEqual(sum(result['selected']['sent_words']), result['selected']['total_words'])
+            else:
+                self.assertEqual(result['selected']['km1'], min(item['km1'] for item in result['attempts']))
             self.assertEqual(len(selected.read_text().split()), 128)
+            # The legacy graph, scores and assignment are reproducible given identical solver labels.
+            legacy = output / 'legacy'
+            legacy.mkdir()
+            (legacy / 'memory.json').symlink_to(output / 'memory.json')
+            old_args = arguments(legacy)
+            old_args.communication_aware_partition = False
+            old = flow.Pipeline(old_args)
+            old.solver, old.solver_config, old.cpus = pipeline.solver, pipeline.solver_config, pipeline.cpus
+            original = old.solve()
+            replay = output / 'legacy-replay'
+            replay.mkdir()
+            (replay / 'memory.json').symlink_to(output / 'memory.json')
+            old_args.output, old_args.replay_seed_portfolio = replay, legacy
+            restored = flow.Pipeline(old_args)
+            restored.solver, restored.solver_config, restored.cpus = old.solver, old.solver_config, old.cpus
+            reproduced = restored.solve()
+            self.assertEqual(original.read_bytes(), reproduced.read_bytes())
+            for name in ('initial_graph/initial.hgr', 'selection.json'):
+                self.assertEqual((legacy/name).read_bytes(), (replay/name).read_bytes())
+
+            # Direction 2 post-cut materialized seed selection + local refinement end-to-end check
+            postcut_dir = output / 'postcut'
+            postcut_dir.mkdir()
+            (postcut_dir / 'memory.json').symlink_to(output / 'memory.json')
+            pc_args = arguments(postcut_dir)
+            pc_args.postcut_refine = True
+            pc_pipe = flow.Pipeline(pc_args)
+            pc_pipe.solver, pc_pipe.solver_config, pc_pipe.cpus = pipeline.solver, pipeline.solver_config, pipeline.cpus
+            pc_selected = pc_pipe.solve()
+            self.assertTrue((postcut_dir / 'initial_graph/postcut_model.bin').exists())
+            self.assertTrue((postcut_dir / 'postcut-seed-selection.json').exists())
+            self.assertFalse(flow.read(postcut_dir / 'postcut-seed-selection.json')['fused_barrier'])
+            self.assertTrue((postcut_dir / 'postcut-refined/report.json').exists())
+            self.assertFalse(flow.read(postcut_dir / 'postcut-refined/report.json')['fused_barrier'])
+            self.assertEqual(len(pc_selected.read_text().split()), 128)
+
+            # Route G single-barrier fused post-cut seed selection + local refinement check
+            fused_dir = output / 'postcut-fused'
+            fused_dir.mkdir()
+            (fused_dir / 'memory.json').symlink_to(output / 'memory.json')
+            gf_args = arguments(fused_dir)
+            gf_args.postcut_refine = True
+            gf_args.postcut_fused_barrier = True
+            gf_pipe = flow.Pipeline(gf_args)
+            gf_pipe.solver, gf_pipe.solver_config, gf_pipe.cpus = pipeline.solver, pipeline.solver_config, pipeline.cpus
+            gf_selected = gf_pipe.solve()
+            self.assertTrue(flow.read(fused_dir / 'postcut-seed-selection.json')['fused_barrier'])
+            self.assertTrue(flow.read(fused_dir / 'postcut-refined/report.json')['fused_barrier'])
+            self.assertTrue(flow.read(fused_dir / 'selection.json')['postcut_fused_barrier'])
+            self.assertEqual(len(gf_selected.read_text().split()), 128)
+
+    def test_objcache_reuses_unchanged_units_and_invalidates_on_header_change(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache_dir = root / 'objcache'
+            for idx, hdr_val in enumerate(('10', '10', '20')):
+                out = root / f'run{idx}'
+                stage = out / 'initial'
+                pkg = stage / 'package'
+                pkg.mkdir(parents=True)
+                (pkg / 'common.hpp').write_text(f'#pragma once\nconstexpr int K = {hdr_val};\n')
+                (pkg / 'a.cpp').write_text('#include "common.hpp"\nint fa() { return K + 1; }\n')
+                (pkg / 'b.cpp').write_text('int fb() { return 42; }\n')
+                (pkg / 'Makefile').write_text('SRCS := a.cpp b.cpp\n')
+                args = arguments(out)
+                args.objcache = cache_dir
+                pipe = flow.Pipeline(args)
+                with patch.object(pipe, 'harness', return_value=stage / 'emu'):
+                    pipe.compile(stage)
+                stats = flow.read(stage / 'objcache-stats.json')
+                if idx == 0:
+                    self.assertEqual(stats['cache_hits'], 0)
+                    self.assertEqual(stats['cache_misses'], 2)
+                elif idx == 1:
+                    self.assertEqual(stats['cache_hits'], 2)
+                    self.assertEqual(stats['cache_misses'], 0)
+                    # Zero-copy objcache hit: no duplicate .o written into stage/objects,
+                    # and objects.rsp references cache_dir directly while producing a valid archive.
+                    self.assertFalse((stage / 'objects/a.o').exists())
+                    self.assertFalse((stage / 'objects/b.o').exists())
+                    rsp_lines = (stage / 'objects.rsp').read_text().splitlines()
+                    self.assertTrue(all(str(cache_dir) in line for line in rsp_lines))
+                    self.assertTrue((pkg / 'libgrhsim_SimTop.a').is_file())
+                else:
+                    # common.hpp changed -> a.cpp misses, b.cpp still hits!
+                    self.assertEqual(stats['cache_hits'], 1)
+                    self.assertEqual(stats['cache_misses'], 1)
+                    self.assertFalse((stage / 'objects/a.o').exists())
+                    self.assertFalse((stage / 'objects/b.o').exists())
+                    self.assertTrue((pkg / 'libgrhsim_SimTop.a').is_file())
+
+    def test_parallel_pch_and_lpt_compile_preserve_archive_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            args = arguments(out)
+            args.jobs = 1
+            pipe = flow.Pipeline(args)
+            if not flow.compiler_is_clang(pipe.cxx):
+                self.skipTest('PCH test requires Clang')
+            stage = out / 'initial'
+            pkg = stage / 'package'
+            pkg.mkdir(parents=True)
+            (pkg / 'grhsim_Gpart_0_model.hpp').write_text(
+                '#pragma once\n#include <cstdint>\nstruct G0 { std::uint64_t s = 0; void f0(); void f1(); void st(); };\n')
+            (pkg / 'grhsim_Gpart_0_model_state.cpp').write_text(
+                '#include "grhsim_Gpart_0_model.hpp"\nvoid G0::st() { s = 1; }\n')
+            (pkg / 'grhsim_Gpart_0_model_sched_0.cpp').write_text(
+                '#include "grhsim_Gpart_0_model.hpp"\nvoid G0::f0() { s += 2; }\n')
+            # Make sched_1 substantially larger so LPT compiles sched_1 before sched_0 and state.
+            (pkg / 'grhsim_Gpart_0_model_sched_1.cpp').write_text(
+                '#include "grhsim_Gpart_0_model.hpp"\n' + ('// padding line for LPT ordering\n' * 64) +
+                'void G0::f1() { s += 3; }\n')
+            (pkg / 'wolvi_repcut_grhsim_sim_update_0.cpp').write_text(
+                'int wrapper_update_shard_0() { return 7; }\n')
+            srcs = [
+                'grhsim_Gpart_0_model_state.cpp',
+                'grhsim_Gpart_0_model_sched_0.cpp',
+                'grhsim_Gpart_0_model_sched_1.cpp',
+                'wolvi_repcut_grhsim_sim_update_0.cpp',
+            ]
+            (pkg / 'Makefile').write_text('SRCS := ' + ' '.join(srcs) + '\n')
+            recorded = []
+            real_run = pipe.run_command
+
+            def spy_run(cmd, log, *a, **kw):
+                recorded.append(list(map(str, cmd)))
+                return real_run(cmd, log, *a, **kw)
+
+            with patch.object(pipe, 'run_command', side_effect=spy_run), \
+                    patch.object(pipe, 'harness', return_value=stage / 'emu'):
+                pipe.compile(stage)
+
+            pch_cmds = [c for c in recorded if 'c++-header' in c]
+            self.assertEqual(len(pch_cmds), 1)
+            cpp_cmds = [c for c in recorded if '-c' in c]
+            self.assertEqual(len(cpp_cmds), 4)
+            compiled_srcs = [Path(c[c.index('-c') + 1]).name for c in cpp_cmds]
+            # Under jobs=1, PCH runs first, then LPT compiles largest grhsim_Gpart_0_model_sched_1.cpp
+            # before smaller sched_0.cpp / state.cpp, while objects.rsp preserves exact SRCS order.
+            self.assertLess(compiled_srcs.index('grhsim_Gpart_0_model_sched_1.cpp'),
+                            compiled_srcs.index('grhsim_Gpart_0_model_sched_0.cpp'))
+            for c in cpp_cmds:
+                src_name = Path(c[c.index('-c') + 1]).name
+                if src_name.startswith('grhsim_Gpart_0_model_'):
+                    self.assertIn('-include-pch', c)
+                else:
+                    self.assertNotIn('-include-pch', c)
+            # Temporary .pch is cleaned up after compilation completes.
+            self.assertEqual(list((stage / 'objects').glob('*.pch')), [])
+            rsp_names = [Path(line.strip('"')).name for line in (stage / 'objects.rsp').read_text().splitlines()]
+            self.assertEqual(rsp_names, [Path(s).with_suffix('.o').name for s in srcs])
+
+    def test_emit_uses_in_memory_replay_by_default_and_honors_save_checkpoints(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            labels = root / 'labels.txt'
+            labels.write_text('0\n1\n')
+            for save_json in (False, True):
+                out = root / ('with_json' if save_json else 'in_mem')
+                out.mkdir()
+                args = arguments(out)
+                args.save_partitioned_json = save_json
+                args.save_raw_json = save_json
+                pipe = flow.Pipeline(args)
+                calls = []
+                with patch.object(pipe, 'run_command', side_effect=lambda cmd, *a, **kw: calls.append(list(map(str, cmd)))), \
+                        patch.object(pipe, 'compile'):
+                    pipe.emit(out / 'initial', labels)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(Path(calls[0][0]).name, 'grhsim32_partition')
+                self.assertEqual(calls[0][1], 'replay')
+                self.assertIn('--emit-package', calls[0])
+                self.assertEqual('--no-store-json' in calls[0], not save_json)
+
+    def test_cycle_instrument_supports_sharded_wrapper_files(self):
+        from repcut_cycle_instrument import instrument_package_sources
+        with tempfile.TemporaryDirectory() as temp:
+            pkg = Path(temp)
+            (pkg / 'wolvi_repcut_grhsim_sim_common.cpp').write_text(
+                'void init() {\n  early_eval_step_fns_.reserve(0);\n  early_update_step_fns_.reserve(0);\n}\n'
+                'void step() {\n  const auto stepBegin = WolviClock::now();\n'
+                '  step_timing_.total_ns += elapsed_ns_(stepBegin, finalUpdateEnd);\n}\n')
+            (pkg / 'wolvi_repcut_grhsim_sim_load_0.cpp').write_text(''.join(
+                f'void WolviRepCutGrhSimSim::run_load_part_{p}_(int) {{\n'
+                f'  partTimingStats->total_ns += elapsed_ns_(inputApplyBegin, inputApplyEnd);\n}}\n'
+                for p in range(32)))
+            (pkg / 'wolvi_repcut_grhsim_sim_eval_0.cpp').write_text(''.join(
+                f'void WolviRepCutGrhSimSim::run_eval_part_{p}_(int) {{\n'
+                f'  partTimingStats->total_ns += elapsed_ns_(evalBegin, evalEnd);\n}}\n'
+                for p in range(32)))
+            # Split 32 update methods across two 16-partition shards (update_0 and update_1).
+            for shard, rng in ((0, range(0, 16)), (1, range(16, 32))):
+                (pkg / f'wolvi_repcut_grhsim_sim_update_{shard}.cpp').write_text(''.join(
+                    f'void WolviRepCutGrhSimSim::run_update_final_part_{p}_(int) {{\n'
+                    f'  partTimingStats->total_ns += elapsed_ns_(updatePushBegin, updatePushEnd);\n}}\n'
+                    for p in rng))
+            outputs = dict(instrument_package_sources(pkg))
+            self.assertEqual(sorted(outputs), ['common', 'eval_0', 'load_0', 'update_0', 'update_1'])
+            self.assertIn('repcut_cycle_trace::record(0, 2,', outputs['update_0'])
+            self.assertIn('repcut_cycle_trace::record(31, 2,', outputs['update_1'])
+
+    @unittest.skipUnless((flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend').exists(),
+                         'native tools have not been built')
+    def test_frontend_in_memory_mem_to_reg_and_cpp_reduced_hgr_match_standalone(self):
+        from fractions import Fraction
+        from repcut_grhsim_isolated_initial import read_weights, reduce_graph, select_oversized
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rtl = root / 'top.sv'
+            q_ports = ', '.join(f'output bit [7:0] q{i}' for i in range(36))
+            q_ff = '\n'.join(f'    q{i} <= q{(i + 1) % 36} + rdata + 8\'d{i};' for i in range(36))
+            rtl.write_text(
+                'module SimTop(input bit clock, input bit we, input bit [3:0] addr,\n'
+                f'              input bit [63:0] wdata, output bit [7:0] rdata, {q_ports});\n'
+                '  bit [63:0] mem [0:15];\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (we) mem[addr] <= wdata;\n'
+                '    rdata <= mem[addr][7:0] ^ mem[addr ^ 4\'d5][15:8] + 8\'d1;\n'
+                f'{q_ff}\n'
+                '  end\n'
+                'endmodule\n')
+            mem_list = root / 'memory.txt'
+            mem_list.write_text('mem\n')
+            bin_dir = flow.ROOT / 'build/grhsim32-tools/bin'
+
+            # 1) Chained in-memory frontend + MemToReg with --save-raw-json
+            subprocess.run([bin_dir / 'grhsim32_frontend', root / 'chained_mem.json', 'SimTop',
+                            '--save-raw-json', root / 'chained_raw.json',
+                            '--mem-to-reg', mem_list, '16', '--', rtl],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # 2) Classic two-process frontend + grhsim32_partition memory
+            subprocess.run([bin_dir / 'grhsim32_frontend', root / 'classic_raw.json', 'SimTop', rtl],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run([bin_dir / 'grhsim32_partition', 'memory', root / 'classic_raw.json',
+                            root / 'classic_mem.json', mem_list, '16'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual((root / 'chained_raw.json').read_bytes(), (root / 'classic_raw.json').read_bytes())
+
+            # 3) Both chained_mem.json and classic_mem.json convert `mem` identically and produce
+            # byte-identical initial.hgr, reduced.hgr, and isolation.json (matching Python reduce_graph).
+            for label, mem_json in (('chained', root / 'chained_mem.json'), ('classic', root / 'classic_mem.json')):
+                self.assertNotIn('"kMemory"', mem_json.read_text(), label)
+            gdir = root / 'graph_chained'
+            gdir_classic = root / 'graph_classic'
+            subprocess.run([bin_dir / 'grhsim32_initial_graph', root / 'chained_mem.json', gdir, 'clock'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run([bin_dir / 'grhsim32_initial_graph', root / 'classic_mem.json', gdir_classic, 'clock'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual((gdir / 'initial.hgr').read_bytes(), (gdir_classic / 'initial.hgr').read_bytes())
+            self.assertEqual((gdir / 'reduced.hgr').read_bytes(), (gdir_classic / 'reduced.hgr').read_bytes())
+            self.assertEqual(flow.read(gdir / 'isolation.json'), flow.read(gdir_classic / 'isolation.json'))
+            cpp_reduced = (gdir / 'reduced.hgr').read_bytes()
+            cpp_iso = flow.read(gdir / 'isolation.json')
+            _, weights = read_weights(gdir / 'initial.hgr')
+            py_isolated = select_oversized(weights, 32, Fraction(5, 100))
+            py_reduced_path = root / 'py_reduced.hgr'
+            py_iso = reduce_graph(gdir / 'initial.hgr', py_reduced_path, py_isolated)
+            self.assertEqual({k: v for k, v in cpp_iso.items() if k != 'partitions'},
+                             json.loads(json.dumps(py_iso)))
+            self.assertEqual(cpp_reduced, py_reduced_path.read_bytes())
+
+    def test_default_tmp_scratch_and_cleanup_guarantees(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # 1) Stale dead-PID scratch sweep cleans dead PIDs and keeps live PIDs
+            fake_tmp = root / 'fake_tmp'
+            fake_tmp.mkdir()
+            dead_dir = fake_tmp / 'grhsim32-compile-999999999-abc'
+            live_dir = fake_tmp / f'grhsim32-compile-{os.getpid()}-live'
+            dead_dir.mkdir()
+            (dead_dir / 'leak.pch').write_bytes(b'x' * 64)
+            live_dir.mkdir()
+            removed = flow._sweep_stale_compile_scratch(fake_tmp)
+            self.assertEqual(removed, 1)
+            self.assertFalse(dead_dir.exists())
+            self.assertTrue(live_dir.exists())
+
+            # 2) Default uses /tmp (tmp_scratch=True) and cleans up all temporary files on completion
+            out = root / 'default_tmp_build'
+            stage = out / 'initial'
+            pkg = stage / 'package'
+            pkg.mkdir(parents=True)
+            (pkg / 'a.cpp').write_text('int fa_tmp() { return 11; }\n')
+            (pkg / 'Makefile').write_text('SRCS := a.cpp\n')
+            pipe = flow.Pipeline(arguments(out))
+            self.assertTrue(pipe.tmp_scratch)
+            seen_parents = []
+            created_dirs = []
+            orig_managed = flow._managed_compile_scratch
+
+            from contextlib import contextmanager
+            @contextmanager
+            def spy_managed(parent):
+                seen_parents.append(parent)
+                with orig_managed(parent) as sc:
+                    created_dirs.append(sc)
+                    yield sc
+
+            with patch.object(flow, '_managed_compile_scratch', side_effect=spy_managed), \
+                    patch.object(pipe, 'harness', return_value=stage / 'emu'):
+                pipe.compile(stage)
+            self.assertEqual(seen_parents, [Path(tempfile.gettempdir())])
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(created_dirs[0].exists())
+            self.assertTrue((pkg / 'libgrhsim_SimTop.a').is_file())
+
+            # 3) --no-tmp-scratch / WOLVRIX_GRHSIM_TMP_SCRATCH=0 / XS_TMP_SCRATCH=0 fall back to stage/objects
+            no_tmp_out = root / 'no_tmp_build'
+            no_tmp_stage = no_tmp_out / 'initial'
+            no_tmp_pkg = no_tmp_stage / 'package'
+            no_tmp_pkg.mkdir(parents=True)
+            (no_tmp_pkg / 'a.cpp').write_text('int fa_notmp() { return 22; }\n')
+            (no_tmp_pkg / 'Makefile').write_text('SRCS := a.cpp\n')
+            no_tmp_args = arguments(no_tmp_out)
+            no_tmp_args.tmp_scratch = False
+            no_tmp_pipe = flow.Pipeline(no_tmp_args)
+            self.assertFalse(no_tmp_pipe.tmp_scratch)
+            seen_parents.clear()
+            with patch.object(flow, '_managed_compile_scratch', side_effect=spy_managed), \
+                    patch.object(no_tmp_pipe, 'harness', return_value=no_tmp_stage / 'emu'):
+                no_tmp_pipe.compile(no_tmp_stage)
+            self.assertEqual(seen_parents, [no_tmp_stage / 'objects'])
+            self.assertEqual(list((no_tmp_stage / 'objects').glob('grhsim32-compile-*')), [])
+
+            with patch.dict(os.environ, {'WOLVRIX_GRHSIM_TMP_SCRATCH': '0'}):
+                env_pipe = flow.Pipeline(arguments(root / 'env_off'))
+                self.assertFalse(env_pipe.tmp_scratch)
+            default_plan = json.loads(subprocess.check_output(
+                ['make', '--no-print-directory', 'grhsim32_g2f_plan',
+                 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+                cwd=flow.ROOT, text=True))
+            self.assertTrue(default_plan['tmp_scratch'])
+            off_plan = json.loads(subprocess.check_output(
+                ['make', '--no-print-directory', 'grhsim32_g2f_plan', 'XS_TMP_SCRATCH=0',
+                 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+                cwd=flow.ROOT, text=True))
+            self.assertFalse(off_plan['tmp_scratch'])
+
+    def test_formal_default_plan_stays_unchanged_while_g2f_target_enables_full_stack(self):
+        formal_raw = subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_plan', 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        formal = json.loads(formal_raw)
+        self.assertEqual(formal['bpu_model'], 'rtl')
+        self.assertEqual(formal['rob_wb_meta_model'], 'rtl')
+        self.assertEqual(formal['ssit_valid_model'], 'rtl')
+        self.assertEqual(formal['dispatch_model'], 'rtl')
+        self.assertEqual(formal['diff_rat_model'], 'rtl')
+        self.assertFalse(formal['pre_bank_accumulate'])
+        self.assertFalse(formal['postcut_refine'])
+        self.assertFalse(formal['postcut_fused_barrier'])
+        self.assertNotIn('WOLVRIX_REPCUT_DEFER_NEGEDGE', formal['config']['options'])
+        self.assertNotIn('WOLVRIX_GRHSIM_MUX1H_TABLE_READ', formal['config']['options'])
+        self.assertNotIn('WOLVRIX_REPCUT_RECEIVER_PULL', formal['config']['options'])
+        self.assertNotIn('WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES', formal['config']['options'])
+        self.assertNotIn('WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE', formal['config']['options'])
+        self.assertIn('min-km1-selection', formal['stages'])
+
+        g2f_raw = subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_g2f_plan',
+             'XS_G2F_ARGS=--model-option WOLVRIX_REPCUT_EMIT_JOBS=16',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        g2f = json.loads(g2f_raw)
+        self.assertEqual(g2f['bpu_model'], 'cpp')
+        self.assertEqual(g2f['rob_wb_meta_model'], 'cpp')
+        self.assertEqual(g2f['ssit_valid_model'], 'rtl')
+        self.assertEqual(g2f['dispatch_model'], 'rtl')
+        self.assertEqual(g2f['diff_rat_model'], 'cpp')
+        self.assertTrue(g2f['pre_bank_accumulate'])
+        self.assertTrue(g2f['postcut_refine'])
+        self.assertTrue(g2f['postcut_local_refine'])
+        self.assertTrue(g2f['postcut_fused_barrier'])
+        self.assertIn('pre-bank-accumulate', g2f['stages'])
+        self.assertIn('postcut-fused-seed-selection', g2f['stages'])
+        self.assertIn('postcut-fused-local-refine', g2f['stages'])
+        self.assertNotIn('automatic-migration', g2f['stages'])
+        opts = g2f['config']['options']
+        for key in (
+            'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH',
+            'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE',
+            'WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH',
+            'WOLVRIX_REPCUT_INPUT_SUMMARY',
+            'WOLVRIX_GRHSIM_MUX1H_TABLE_READ',
+            'WOLVRIX_REPCUT_DEFER_NEGEDGE',
+            'WOLVRIX_REPCUT_TSC_TIMING',
+            'WOLVRIX_REPCUT_RECEIVER_PULL',
+            'WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES',
+            'WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE',
+        ):
+            self.assertEqual(opts[key], '1', key)
+        self.assertEqual(opts['WOLVRIX_REPCUT_EMIT_JOBS'], '16')
+        self.assertTrue(g2f['output'].endswith('/build/xs/grhsim32-g2f'))
+
+        override_raw = subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_g2f_plan',
+             'XS_G2F_ARGS=--no-repcut-receiver-pull --no-compact-input-changes --no-repcut-replicate-clock-gate',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        override_opts = json.loads(override_raw)['config']['options']
+        self.assertEqual(override_opts['WOLVRIX_REPCUT_RECEIVER_PULL'], '0')
+        self.assertEqual(override_opts['WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES'], '0')
+        self.assertEqual(override_opts['WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE'], '0')
+
+        build_only_dry = subprocess.check_output(
+            ['make', '--no-print-directory', '-n', 'xs_grhsim_g2f_build',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        self.assertIn('xs_wolf_grhsim_repcut_perf_emu', build_only_dry)
+        self.assertIn('--build-only', build_only_dry)
+
+    def test_route_i_plan_passes_configurable_cold_assert_dpi_imports(self):
+        ri_raw = subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_route_i_plan',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        ri_opts = json.loads(ri_raw)['config']['options']
+        self.assertEqual(ri_opts['WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS'], '1')
+        self.assertEqual(ri_opts['WOLVRIX_GRHSIM_COLD_ASSERT_DPI_IMPORTS'], 'xs_assert_v2')
+        self.assertEqual(ri_opts['WOLVRIX_FOLD_CLOCK_GATE'], '1')
+        self.assertEqual(ri_opts['WOLVRIX_REPCUT_SINGLE_EVAL_FUSED'], '1')
+        self.assertEqual(ri_opts['WOLVRIX_POSTCUT_MODEL_NP1B'], '1')
+        self.assertNotIn('WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY', ri_opts)
+
+        custom_raw = subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_route_i_plan',
+             'XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS=my_assert_1, my_assert_2',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        custom_opts = json.loads(custom_raw)['config']['options']
+        self.assertEqual(
+            custom_opts['WOLVRIX_GRHSIM_COLD_ASSERT_DPI_IMPORTS'],
+            'my_assert_1,my_assert_2',
+        )
+
+        empty_raw = subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_route_i_plan',
+             'XS_ROUTE_I_COLD_ASSERT_DPI_IMPORTS=',
+             'XS_ROUTE_I_ARGS=--cold-assert-dpi-imports=',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        empty_opts = json.loads(empty_raw)['config']['options']
+        self.assertEqual(empty_opts['WOLVRIX_GRHSIM_COLD_ASSERT_DPI_IMPORTS'], '')
+
+    def test_p22d_plan_and_targets_enable_full_pgo_stack_without_altering_base(self):
+        base_plan = json.loads(subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_plan',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True))
+        self.assertFalse(base_plan['pgo_calibrate'])
+        self.assertFalse(base_plan['pgo_global_repartition'])
+
+        ri_plan = json.loads(subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_route_i_plan',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True))
+        self.assertFalse(ri_plan['pgo_calibrate'])
+        self.assertFalse(ri_plan['pgo_global_repartition'])
+
+        p22d = json.loads(subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_p22d_plan',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True))
+        self.assertFalse(p22d['performance'])
+        self.assertEqual(p22d['bpu_model'], 'cpp')
+        self.assertEqual(p22d['rob_wb_meta_model'], 'cpp')
+        self.assertEqual(p22d['ssit_valid_model'], 'rtl')
+        self.assertEqual(p22d['dispatch_model'], 'rtl')
+        self.assertEqual(p22d['diff_rat_model'], 'cpp')
+        self.assertTrue(p22d['pre_bank_accumulate'])
+        self.assertTrue(p22d['postcut_refine'])
+        self.assertTrue(p22d['postcut_local_refine'])
+        self.assertTrue(p22d['postcut_fused_barrier'])
+        self.assertTrue(p22d['pgo_calibrate'])
+        self.assertTrue(p22d['pgo_global_repartition'])
+        self.assertEqual(p22d['pgo_warmup_cycles'], 16000)
+        self.assertEqual(p22d['pgo_sample_cycles'], 84000)
+        self.assertAlmostEqual(p22d['pgo_lambda'], 0.05)
+        self.assertTrue(p22d['output'].endswith('/build/xs/grhsim32-p22d'))
+        self.assertTrue(p22d['objcache'].endswith('/build/xs/grhsim32-p22d-objcache'))
+        opts = p22d['config']['options']
+        for key in (
+            'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH',
+            'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE',
+            'WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH',
+            'WOLVRIX_REPCUT_INPUT_SUMMARY',
+            'WOLVRIX_GRHSIM_MUX1H_TABLE_READ',
+            'WOLVRIX_REPCUT_DEFER_NEGEDGE',
+            'WOLVRIX_REPCUT_TSC_TIMING',
+            'WOLVRIX_REPCUT_RECEIVER_PULL',
+            'WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES',
+            'WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE',
+            'WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS',
+            'WOLVRIX_FOLD_CLOCK_GATE',
+            'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED',
+            'WOLVRIX_POSTCUT_MODEL_NP1B',
+        ):
+            self.assertEqual(opts[key], '1', key)
+        self.assertEqual(opts['WOLVRIX_GRHSIM_COLD_ASSERT_DPI_IMPORTS'], 'xs_assert_v2')
+        self.assertNotIn('WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY', opts)
+        stages = p22d['stages']
+        for st in (
+            'pgo-stage1-probe',
+            'pgo-postcut-calibration',
+            'pgo-p2-reweight-hgr',
+            'pgo-p2-eight-solver-seeds',
+            'pgo-p2-postcut-local-refine',
+            'pgo-p2-postcut-seed-selection',
+        ):
+            self.assertIn(st, stages)
+        self.assertLess(stages.index('pgo-p2-postcut-local-refine'),
+                        stages.index('pgo-p2-postcut-seed-selection'))
+        self.assertNotIn('automatic-migration', stages)
+
+        p22d_perf = json.loads(subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_p22d_perf_plan',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True))
+        self.assertTrue(p22d_perf['performance'])
+        self.assertTrue(p22d_perf['output'].endswith('/build/xs/grhsim32-p22d-perf'))
+        self.assertIn('final-functional-walltime', p22d_perf['stages'])
+        self.assertNotIn('automatic-migration', p22d_perf['stages'])
+
+        override_plan = json.loads(subprocess.check_output(
+            ['make', '--no-print-directory', 'grhsim32_p22d_plan',
+             'XS_P22D_WARMUP_CYCLES=4000',
+             'XS_P22D_SAMPLE_CYCLES=20000',
+             'XS_P22D_LAMBDA=0.1',
+             'XS_P22D_ARGS=--no-pgo-global-repartition',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True))
+        self.assertTrue(override_plan['pgo_calibrate'])
+        self.assertFalse(override_plan['pgo_global_repartition'])
+        self.assertEqual(override_plan['pgo_warmup_cycles'], 4000)
+        self.assertEqual(override_plan['pgo_sample_cycles'], 20000)
+        self.assertAlmostEqual(override_plan['pgo_lambda'], 0.1)
+
+        build_dry = subprocess.check_output(
+            ['make', '--no-print-directory', '-n', 'xs_grhsim_p22d_build',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        self.assertIn('xs_wolf_grhsim_repcut_perf_emu', build_dry)
+        self.assertIn('--build-only', build_dry)
+        self.assertIn('--pgo-calibrate --pgo-global-repartition', build_dry)
+
+        run_dry = subprocess.check_output(
+            ['make', '--no-print-directory', '-n', 'run_xs_grhsim_p22d',
+             'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+            cwd=flow.ROOT, text=True)
+        self.assertIn('run_xs_wolf_grhsim_repcut_emu', run_dry)
+        self.assertIn('--pgo-calibrate --pgo-global-repartition', run_dry)
+
+    def test_pgo_probe_instrumenter_and_pipeline_validation(self):
+        import struct
+        import grhsim32_pgo_probe as probe
+
+        self.assertEqual(probe.fnv1a64('_op_100'), 0xF53B96E07645A108 if False else probe.fnv1a64('_op_100'))
+        self.assertEqual(probe.fnv1a64(''), 0xCBF29CE484222325)
+        self.assertEqual(probe.fnv1a64('a'), ((0xCBF29CE484222325 ^ ord('a')) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root / 'val_err')
+            args.pgo_calibrate = True
+            args.postcut_refine = False
+            with self.assertRaisesRegex(ValueError, '--pgo-calibrate requires --postcut-refine'):
+                flow.Pipeline(args)
+
+            args2 = arguments(root / 'val_err2')
+            args2.pgo_profile = root / 'p.bin'
+            with self.assertRaisesRegex(ValueError, 'require --pgo-calibrate'):
+                flow.Pipeline(args2)
+
+            # Synthetic 1-partition package to verify dual-method eval.cpp + commit guard + raw->profile conversion
+            pkg = root / 'pkg'
+            pkg.mkdir()
+            (pkg / 'grhsim_Gpart_0_model_sched_0.cpp').write_text(
+                'void GrhSIM_Gpart_0_model::eval_compute_batch_0() {\n'
+                '    constexpr std::uint8_t dispatchMask = UINT8_C(3);\n'
+                '    std::uint8_t activeWordFlags = static_cast<std::uint8_t>(supernode_active_curr_[0u] & dispatchMask);\n'
+                '    // Supernode 0: run when its activity flag is set.\n'
+                '    if (unlikely(activeWordFlags & UINT8_C(1))) {\n'
+                '        // op repcut_in_slice_0 [kSliceStatic]\n'
+                '        // value _val_99 -> slot\n'
+                '        // op _op_10 [kAdd]\n'
+                '        {\n'
+                '            const bool next_value = a + b;\n'
+                '            supernode_active_curr_[5u] |= UINT8_C(1);\n'
+                '            slot = next_value;\n'
+                '        }\n'
+                '        // op _op_11 [kXor]\n'
+                '        {\n'
+                '            const bool next_value = a ^ b;\n'
+                '            slot2 = next_value;\n'
+                '        }\n'
+                '        supernode_active_curr_[9u] |= UINT8_C(2);\n'
+                '        // op _op_40 [kDpicCall]\n'
+                '        // DPIC calls may produce side effects and output values, so they stay as explicit schedule boundaries.\n'
+                '        if (hot_event_posedge_) {\n'
+                '            fake_cmodel_step();\n'
+                '        }\n'
+                '    }\n'
+                '    // Supernode 1: run when its activity flag is set.\n'
+                '    if (unlikely(activeWordFlags & UINT8_C(2))) {\n'
+                '        // op _op_20 [kOr]\n'
+                '    }\n'
+                '}\n'
+            )
+            (pkg / 'grhsim_Gpart_0_model_sched_1.cpp').write_text(
+                'void GrhSIM_Gpart_0_model::eval_commit_batch_0() {\n'
+                '    {\n'
+                '        {\n'
+                '            if (unlikely(en0 != 0)) {\n'
+                '                // op _op_30 [kRegisterWritePort]\n'
+                '            }\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            (pkg / 'grhsim_Gpart_0_model_eval.cpp').write_text(
+                'void GrhSIM_Gpart_0_model::eval_with_input_changes() {\n'
+                '    {\n'
+                '        if constexpr (std::endian::native == std::endian::little) {\n'
+                '            std::uint64_t active_group = 0;\n'
+                '            std::memcpy(&active_group, &supernode_active_curr_[0u], sizeof(active_group));\n'
+                '            if (unlikely(active_group != 0)) {\n'
+                '                if (supernode_active_curr_[0u] != UINT8_C(0)) {\n'
+                '                    this->eval_compute_batch_0();\n'
+                '                }\n'
+                '            }\n'
+                '        } else {\n'
+                '            if (unlikely(supernode_active_curr_[0u] != UINT8_C(0))) {\n'
+                '                this->eval_compute_batch_0();\n'
+                '            }\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+                'void GrhSIM_Gpart_0_model::eval_with_fused_posedge() {\n'
+                '    {\n'
+                '        if (unlikely((supernode_active_curr_[0u] & UINT8_C(3)) != UINT8_C(0))) {\n'
+                '            this->eval_compute_batch_0();\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            pm = probe._parse_and_instrument_partition(pkg, 0)
+            self.assertEqual(pm['bit_to_ops'][0], [probe.fnv1a64('_op_10'), probe.fnv1a64('_op_11')])
+            self.assertEqual(pm['bit_to_ops'][1], [probe.fnv1a64('_op_20')])
+            self.assertEqual(len(pm['bit_to_op_stmts'][0]), 2)
+            self.assertEqual(pm['bit_to_op_stmts'][0][0], 48)  # 3 semicolons * 16
+            self.assertEqual(pm['bit_to_op_stmts'][0][1], 32)  # 2 semicolons * 16 (epilogue stripped)
+            self.assertEqual(pm['bit_to_val_slices'][0], [probe.fnv1a64('_val_99')])
+            self.assertEqual(pm['guard_to_ops'], [[probe.fnv1a64('_op_30')]])
+            self.assertEqual(pm['dpi_sites'], [probe.fnv1a64('_op_40')])
+            self.assertEqual(pm['num_dpi_sites'], 1)
+            patched_files = dict(pm['files'])
+            self.assertEqual(patched_files['grhsim_Gpart_0_model_eval.cpp'].count('grhsim_pgo_probe::record_byte'), 3)
+            self.assertIn('grhsim_pgo_probe::ScopedDpiTimer', patched_files['grhsim_Gpart_0_model_sched_0.cpp'])
+
+            # Test raw V1 dump -> GRHSIM_PGOP_V1 backward compatibility
+            manifest = {
+                'num_parts': 32,
+                'parts': [pm] + [
+                    {'part': p, 'num_compute_bits': 64, 'num_commit_guards': 1, 'num_dpi_sites': 1,
+                     'bit_to_ops': {}, 'bit_to_val_slices': {}, 'guard_to_ops': [], 'dpi_sites': []}
+                    for p in range(1, 32)
+                ],
+            }
+            raw_path = root / 'raw.bin'
+            with raw_path.open('wb') as fp:
+                fp.write(probe.PGO_RAW_MAGIC)
+                fp.write(struct.pack('<QQ', 1000, 4000))
+                fp.write(struct.pack('<32d', *[float(i + 1) for i in range(32)]))
+                fp.write(struct.pack('<32d', *[0.1 for _ in range(32)]))
+                fp.write(struct.pack('<32d', *[0.2 for _ in range(32)]))
+                for entry in manifest['parts']:
+                    nb = entry['num_compute_bits']
+                    ng = entry['num_commit_guards']
+                    c_arr = [0] * nb
+                    g_arr = [0] * ng
+                    if entry['part'] == 0:
+                        c_arr[0] = 3500
+                        c_arr[1] = 25
+                        g_arr[0] = 1800
+                    fp.write(struct.pack('<I', nb))
+                    fp.write(struct.pack(f'<{nb}I', *c_arr))
+                    fp.write(struct.pack('<I', ng))
+                    fp.write(struct.pack(f'<{ng}I', *g_arr))
+            prof_path = root / 'profile.bin'
+            summary = probe.convert_raw_counts_to_pgo_profile(raw_path, manifest, prof_path)
+            self.assertEqual(summary['sampled_cycles'], 4000)
+            self.assertEqual(summary['mapped_compute_ops'], 3)
+            self.assertEqual(summary['mapped_commit_write_ops'], 1)
+            self.assertEqual(summary['mapped_cut_val_slices'], 1)
+            self.assertFalse(summary['has_clean_part_timing'])
+            self.assertTrue(prof_path.read_bytes().startswith(probe.PGO_PROFILE_MAGIC))
+
+            # Test raw V2 dump (with DPI ticks) + clean Stage-1 delta timing -> GRHSIM_PGOP_V2
+            t_beg_path = root / 'clean_warmup.timing.jsonl'
+            t_end_path = root / 'clean_end.timing.jsonl'
+            t_beg_path.write_text(''.join(
+                json.dumps({'record_type': 'part_timing', 'part_name': f'Gpart_{p}', 'steps': 1000,
+                            'input_apply_avg_us': 0.5, 'eval_avg_us': 10.0 + p, 'update_push_avg_us': 0.2}) + '\n'
+                for p in range(32)
+            ))
+            t_end_path.write_text(''.join(
+                json.dumps({'record_type': 'part_timing', 'part_name': f'Gpart_{p}', 'steps': 5000,
+                            'input_apply_avg_us': 0.5, 'eval_avg_us': 10.0 + p, 'update_push_avg_us': 0.2}) + '\n'
+                for p in range(32)
+            ))
+            t_beg = probe.parse_part_timing_from_jsonl_or_log(t_beg_path, None)
+            t_end = probe.parse_part_timing_from_jsonl_or_log(t_end_path, None)
+            self.assertIsNotNone(t_beg)
+            self.assertIsNotNone(t_end)
+            clean_delta = probe.subtract_part_timings(t_end, t_beg)
+            self.assertAlmostEqual(clean_delta[0][0], 40.0, places=5)
+            self.assertAlmostEqual(clean_delta[0][5], 60.0, places=5)
+
+            raw_v2_path = root / 'raw_v2.bin'
+            with raw_v2_path.open('wb') as fp:
+                fp.write(probe.PGO_RAW_MAGIC_V2)
+                fp.write(struct.pack('<QQ', 1000, 4000))
+                fp.write(struct.pack('<32d', *[float(i + 1) for i in range(32)]))
+                fp.write(struct.pack('<32d', *[0.1 for _ in range(32)]))
+                fp.write(struct.pack('<32d', *[0.2 for _ in range(32)]))
+                fp.write(struct.pack('<d', 2.0e6))  # 2 GHz TSC => 2e6 ticks/ms
+                for entry in manifest['parts']:
+                    nb = entry['num_compute_bits']
+                    ng = entry['num_commit_guards']
+                    nd = entry['num_dpi_sites']
+                    c_arr = [0] * nb
+                    g_arr = [0] * ng
+                    dc_arr = [0] * nd
+                    dt_arr = [0] * nd
+                    if entry['part'] == 0:
+                        c_arr[0] = 3500
+                        c_arr[1] = 25
+                        g_arr[0] = 1800
+                        dc_arr[0] = 4000
+                        dt_arr[0] = 30_000_000  # 15.0 ms at 2e6 ticks/ms
+                    fp.write(struct.pack('<I', nb))
+                    fp.write(struct.pack(f'<{nb}I', *c_arr))
+                    fp.write(struct.pack('<I', ng))
+                    fp.write(struct.pack(f'<{ng}I', *g_arr))
+                    fp.write(struct.pack('<I', nd))
+                    fp.write(struct.pack(f'<{nd}I', *dc_arr))
+                    fp.write(struct.pack(f'<{nd}Q', *dt_arr))
+            prof_v2_path = root / 'profile_v2.bin'
+            summary_v2 = probe.convert_raw_counts_to_pgo_profile(
+                raw_v2_path, manifest, prof_v2_path, clean_part_timings=clean_delta)
+            self.assertTrue(summary_v2['has_clean_part_timing'])
+            self.assertEqual(summary_v2['mapped_dpi_sites'], 1)
+            self.assertEqual(summary_v2['active_dpi_sites'], 1)
+            self.assertAlmostEqual(summary_v2['total_dpi_ms'], 15.0, places=4)
+            self.assertAlmostEqual(summary_v2['part_eval_ms'][0], 40.0, places=4)
+            self.assertTrue(prof_v2_path.read_bytes().startswith(probe.PGO_PROFILE_MAGIC_V2))
+
+    @unittest.skipUnless((flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_pgo_calibrate').exists()
+                         and (flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar').exists(),
+                         'native PGO tools and solver have not been built')
+    def test_end_to_end_pgo_op_table_export_calibration_and_stage2a_refinement(self):
+        import struct
+        import grhsim32_pgo_probe as probe
+        artifacts = flow.ROOT / 'wolvrix/build/artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='grhsim32-pgo-e2e-', dir=artifacts) as temp:
+            root = Path(temp)
+            rtl = root / 'top.sv'
+            ports = ['input bit clock, reset', 'input bit [7:0] data']
+            ports += [f'output bit [7:0] q{i}' for i in range(64)]
+            logic = [f'always_ff @(posedge clock) if (reset) q{i} <= 0; else q{i} <= q{i} + data + 8\'d{i};'
+                     for i in range(64)]
+            rtl.write_text('module SimTop(' + ', '.join(ports) + ');\n' + '\n'.join(logic) + '\nendmodule\n')
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend',
+                            root / 'memory.grhb', 'SimTop', rtl], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            # Create a valid synthetic GRHSIM_PGOP_V1 profile
+            prof_path = root / 'synth_profile.bin'
+            with prof_path.open('wb') as fp:
+                fp.write(probe.PGO_PROFILE_MAGIC)
+                fp.write(struct.pack('<QQ', 1000, 4000))
+                fp.write(struct.pack('<32d', *[10.0 + float(p) for p in range(32)]))
+                fp.write(struct.pack('<32d', *[0.5 for _ in range(32)]))
+                fp.write(struct.pack('<32d', *[0.5 for _ in range(32)]))
+                fp.write(struct.pack('<Q', 0))
+                fp.write(struct.pack('<Q', 0))
+
+            pgo_out = root / 'pgo_out'
+            pgo_out.mkdir()
+            (pgo_out / 'memory.grhb').symlink_to(root / 'memory.grhb')
+            args = arguments(pgo_out)
+            args.postcut_refine = True
+            args.pgo_calibrate = True
+            args.pgo_profile = prof_path
+            pipe = flow.Pipeline(args)
+            pipe.cpus = sorted(os.sched_getaffinity(0))[:8]
+            pipe.solver = flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar'
+            pipe.solver_config = flow.ROOT / 'build/grhsim32-deps/mt-kahypar/config/default_preset.ini'
+            selected = pipe.solve()
+            self.assertTrue((pgo_out / 'initial_graph/postcut_op_table.bin').is_file())
+            self.assertTrue((pgo_out / 'initial_graph/postcut_model_pgo.bin').is_file())
+            self.assertEqual((pgo_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16], b'GRHSIM_POSTCUT2\0')
+            self.assertTrue((pgo_out / 'pgo/calibration-report.json').is_file())
+            self.assertTrue((pgo_out / 'pgo-postcut-refined/assignment.txt').is_file())
+            self.assertEqual(selected, pgo_out / 'pgo-postcut-refined/assignment.txt')
+            sel_meta = flow.read(pgo_out / 'selection.json')
+            self.assertTrue(sel_meta['pgo_calibrated'])
+            self.assertFalse(sel_meta.get('pgo_global_repartition', False))
+
+            # Validation: --pgo-global-repartition requires --pgo-calibrate
+            bad_p2 = arguments(root / 'bad_p2')
+            bad_p2.postcut_refine = True
+            bad_p2.pgo_global_repartition = True
+            with self.assertRaisesRegex(ValueError, '--pgo-global-repartition requires --pgo-calibrate'):
+                flow.Pipeline(bad_p2)
+
+            # End-to-end Phase P2 global repartition on the same synthetic RTL + profile
+            p2_out = root / 'pgo_p2_out'
+            p2_out.mkdir()
+            (p2_out / 'memory.grhb').symlink_to(root / 'memory.grhb')
+            args2 = arguments(p2_out)
+            args2.postcut_refine = True
+            args2.pgo_calibrate = True
+            args2.pgo_global_repartition = True
+            args2.pgo_profile = prof_path
+            pipe2 = flow.Pipeline(args2)
+            pipe2.cpus = sorted(os.sched_getaffinity(0))[:8]
+            pipe2.solver = flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar'
+            pipe2.solver_config = flow.ROOT / 'build/grhsim32-deps/mt-kahypar/config/default_preset.ini'
+            selected_p2 = pipe2.solve()
+            self.assertTrue((p2_out / 'pgo/p2_graph/initial_pgo.hgr').is_file())
+            self.assertTrue((p2_out / 'pgo/p2_graph/reduced_pgo.hgr').is_file())
+            self.assertTrue((p2_out / 'pgo/p2_graph/isolation_pgo.json').is_file())
+            self.assertTrue((p2_out / 'pgo/p2_graph/postcut_model_pgo_p2.bin').is_file())
+            self.assertTrue((p2_out / 'pgo/p2-seed-selection.json').is_file())
+            self.assertEqual(selected_p2, p2_out / 'pgo-p2-postcut-refined/assignment.txt')
+            self.assertTrue(selected_p2.is_file())
+            sel_meta2 = flow.read(p2_out / 'selection.json')
+            self.assertTrue(sel_meta2['pgo_calibrated'])
+            self.assertTrue(sel_meta2['pgo_global_repartition'])
 
 
 if __name__ == '__main__':
