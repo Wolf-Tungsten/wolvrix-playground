@@ -27,7 +27,7 @@ PARTITION_MODES = ("legacy", "equal", "adjacent", "graph")
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
                         partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
-                        same_activity=False, prefix="-"):
+                        same_activity=False, split_activity=False, split_activity_min_members=None, prefix="-"):
     args = [f"{prefix}capacity={capacity}"]
     if fixed_cost:
         args.append(f"{prefix}fixed-cost={fixed_cost}")
@@ -43,16 +43,24 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
         args.append(f"{prefix}unbounded-writes")
     if same_activity:
         args.append(f"{prefix}same-activity")
+    if split_activity:
+        args.append(f"{prefix}split-activity")
+    if split_activity_min_members is not None:
+        args.append(f"{prefix}split-activity-min-members={split_activity_min_members}")
     return args
 
 
 def run_partition(source, top, output, threads, capacity=64, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
-               duplicate_decisions=False, activity_driven_outputs=None, same_activity=False):
+               duplicate_decisions=False, activity_driven_outputs=None, same_activity=False,
+               split_activity=False, split_activity_min_members=None):
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     same_activity = same_activity or os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY") == "1"
+    split_activity = split_activity or os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY") == "1"
+    if split_activity_min_members is None:
+        split_activity_min_members = os.environ.get("GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS") or None
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
     loads, guide_passes, passes = [], [], []
@@ -88,7 +96,8 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
                             capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
                             partition_mode=partition_mode, partition_profile=partition_profile,
                             unbounded_same_source=unbounded_same_source, unbounded_writes=unbounded_writes,
-                            same_activity=same_activity))
+                            same_activity=same_activity, split_activity=split_activity,
+                            split_activity_min_members=split_activity_min_members))
                     elif name == "duplicate":
                         if duplicate_epsilon is not None:
                             args.append(f"-epsilon={duplicate_epsilon}")
@@ -230,6 +239,10 @@ def main():
     parser.add_argument("--unbounded-writes", action="store_true")
     parser.add_argument("--same-activity", action="store_true",
                         help="merge adjacent operations with identical sampled need signatures")
+    parser.add_argument("--split-activity", action="store_true",
+                        help="split nodes by sampled need signatures when the score is positive")
+    parser.add_argument("--split-activity-min-members", type=int,
+                        help="minimum membership of a split signature group")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "suite", "determinism"):
         command = commands.add_parser(name)
@@ -259,6 +272,8 @@ def main():
         "unbounded_same_source": args.unbounded_same_source,
         "unbounded_writes": args.unbounded_writes,
         "same_activity": args.same_activity,
+        "split_activity": args.split_activity,
+        "split_activity_min_members": args.split_activity_min_members,
     }
     if args.command == "run":
         run_partition(args.input, args.top, args.output, args.threads, args.capacity,

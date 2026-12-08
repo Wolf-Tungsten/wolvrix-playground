@@ -83,11 +83,11 @@ def measure(steps, name, threads, action, *, report_name=None, **details):
 def run_pass(session, steps, name, design, threads, args, **details):
     def action():
         diagnostics = session.run_pass(name, design=design, args=args)
-        prefix = {"grhsim-partition-order": "partition ",
-                  "grhsim-partition-merge": "partition same activity"}.get(name)
-        if prefix:
+        prefixes = {"grhsim-partition-order": ("partition ",),
+                    "grhsim-partition-merge": ("partition same activity", "partition activity split")}.get(name)
+        if prefixes:
             for diagnostic in diagnostics:
-                if diagnostic.get("kind") == "info" and diagnostic.get("message", "").startswith(prefix):
+                if diagnostic.get("kind") == "info" and diagnostic.get("message", "").startswith(prefixes):
                     print(diagnostic["text"], flush=True)
         require_success(session, name)
 

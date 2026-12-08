@@ -137,6 +137,8 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               unbounded_same_source=getattr(args, "unbounded_same_source", False),
                               unbounded_writes=getattr(args, "unbounded_writes", False),
                               same_activity=getattr(args, "same_activity", False),
+                              split_activity=getattr(args, "split_activity", False),
+                              split_activity_min_members=getattr(args, "split_activity_min_members", None),
                               duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
                               activity_driven_outputs=getattr(args, "activity_driven_outputs", None),
                               cross_node_values=os.environ.get("WOLVRIX_GRHSIM_CROSS_NODE_VALUES") == "1")
@@ -386,7 +388,8 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
             capacity, fixed_cost=args.fixed_cost, boundary_cost=args.boundary_cost,
             partition_mode=args.partition_mode, partition_profile=args.partition_profile,
             unbounded_same_source=args.unbounded_same_source, unbounded_writes=args.unbounded_writes,
-            same_activity=args.same_activity, prefix="--")[1:])
+            same_activity=args.same_activity, split_activity=args.split_activity,
+            split_activity_min_members=args.split_activity_min_members, prefix="--")[1:])
         if args.duplicate_epsilon is not None:
             command.append(f"--duplicate-epsilon={args.duplicate_epsilon}")
         for switch in GENERATION_SWITCHES:
@@ -586,6 +589,10 @@ def add_partition_options(parser):
     parser.add_argument("--unbounded-writes", action="store_true")
     parser.add_argument("--same-activity", action="store_true",
                         help="merge adjacent operations with identical sampled need signatures")
+    parser.add_argument("--split-activity", action="store_true",
+                        help="split nodes by sampled need signatures when the score is positive")
+    parser.add_argument("--split-activity-min-members", type=int,
+                        help="minimum membership of a split signature group")
     parser.add_argument("--duplicate-epsilon", type=float)
 
 
