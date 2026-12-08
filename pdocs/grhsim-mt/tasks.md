@@ -42,11 +42,12 @@
 | 任务 | 内容 | 门 | 依赖 | 状态 |
 | --- | --- | --- | --- | --- |
 | M2-1 | 普查：新 SV 前端 + 现有 pass 链跑新版香山 SV，逐阶段统计 op/形状/状态，对照旧流程检查点，列出失败项 | `pdocs/grhsim-mt/M2-census.md` | M1 | 完成 |
-| M2-2 | 取入 `tools/grhsim32/` 的构建骨架与 `frontend.cpp`、`scripts/grhsim32.py`、`config/grhsim32.json`、P22D Makefile 目标（模型默认 rtl），前端移植到新 API，支持 `--frontend-only`（暂输出 JSON） | `make xs_grhsim_p22d` 的前端阶段在主检出跑通 | M2-1 | 进行中 |
+| M2-2 | 取入 `tools/grhsim32/` 的构建骨架与 `frontend.cpp`、`scripts/grhsim32.py`、`config/grhsim32.json`、P22D Makefile 目标（模型默认 rtl），前端移植到新 API，支持 `--frontend-only`（暂输出 JSON） | `make xs_grhsim_p22d` 的前端阶段在主检出跑通 | M2-1 | 完成 |
 | M2-3 | `mem-to-reg`：在带形状的 `registerDecl` 上按名选择拆行，含测试 | 测试通过；3 个选中存储器在香山图上转换成功 | M2-1 | 待办 |
 | M2-4 | `comb-lane-pack`：按普查结论决定范围后移植，含测试（可能拆成两个任务） | 测试通过；香山图上 `grh.verify` 通过 | M2-1 | 待办 |
 | M2-5 | SV 摄入修正：把旧侧新增的摄入测试移植为探针，逐条确认并补缺口 | 探针全绿 | M2-1 | 待办 |
-| M2-6 | `xmr-resolve` 性能（新 48–176 秒，旧 1.6 秒）；相邻同源切片合并等通用 pass 功能缺口 | 对应测试通过 | M2-1 | 待办 |
+| M2-6a | `xmr-resolve` 性能（新 241–247 秒，旧 1.6 秒），先做，后续每次前端验证都受它拖累 | <10 秒，检查点逐字节不变，102/102 | M2-2 | 进行中 |
+| M2-6b | 相邻同源切片合并等通用 pass 功能缺口 | 对应测试通过 | M2-1 | 待办 |
 | M2-7 | 针对新 IR 的二进制检查点编解码，含往返与截断测试，前端改为输出二进制 | 与 JSON 往返一致；香山检查点读写时间有记录 | M2-2 | 待办 |
 | M2-8 | 阶段验收：完整前端链跑香山，op 统计与 M0 基线检查点对账，写 `M2-acceptance.md` | 规划 M2 的门 | M2-2…M2-7 | 待办 |
 
@@ -58,7 +59,7 @@
 | --- | --- |
 | M3 | `accumulate-sink`；`activity-schedule`（按 6 段拆）；activity model 与 execution plan；`grhsim_cpp.cpp`（49k 行，按状态/组合/提交/调度/宽值/DPI 等约 12 段拆）；测试移植；HDLBits 回归 |
 | M4 | `repcut` 及代价/分配模型；`clock-gate-fold`；`memory-write-coalesce`；`predicate-set`；`reg-to-mem` 重设计（设计、实现、测试各一）；打包与线程运行时；小设计多分区对拍 |
-| M5 | 外层脚本与配置取入；`tools/grhsim32` 各工具移植；CModel 与 `grhsim.mk`；第一阶段跑通；PGO 全流程跑通 |
+| M5 | `tools/grhsim32` 其余工具移植；DiffTest harness 移植取入（`c53962d`）；第一阶段跑通；PGO 全流程跑通（无 CModel，D9） |
 | M6 | 8 次测速与对账；清理与文档 |
 | M7 | 语义树与 `combArrayUpdate` 支持；检查点扩展；恢复 FIRRTL 仿真断言；FIRRTL 输入跑通 |
 
@@ -95,3 +96,5 @@
   - `xmr-resolve` 明显变慢：两次运行 47.9 秒与 176.0 秒，旧流程 1.6 秒。并入 M2-6。
   - JSON 检查点 1.65 GB，写 3.2 秒，读 36.3 秒，峰值内存约 20 GiB（旧二进制 690 MB）。支持 D3 保留二进制检查点。
   - `comb-lane-pack` 旧基线实测 2,254 组、815,123 个打包 bit，建议移植。
+
+- 2026-12-09 M2-2 完成（29 分钟）。外层提交 `60ff0c2`。P22D 驱动、配置、Makefile 目标和原生前端已在主检出，前端移植到新 IR API。`make xs_grhsim_p22d --frontend-only` 在主检出跑通，产出的检查点与 M2-1 普查的最终图逐字节相同（1.65 GB）。前端耗时 378 秒，旧前端 160 秒，其中 `xmr-resolve` 占 247 秒（旧 1.6 秒）。`comb-lane-pack` 与 `mem-to-reg` 的槽位已留好，注册 pass 即可启用。前端之后的阶段会报“尚未迁移”。DiffTest 移植 `c53962d` 可无冲突套到主检出的 DiffTest 上，留到 M5。
