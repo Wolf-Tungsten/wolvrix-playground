@@ -4,8 +4,12 @@ GRHSIM_SAMPLE_REPLAY_GRAPH ?=
 GRHSIM_SAMPLE_REPLAY_OUTPUT ?= $(GRHSIM_SAMPLE_REPLAY_WORK)/output
 GRHSIM_SAMPLE_REPLAY_TOP ?=
 GRHSIM_SAMPLE_REPLAY_FIXTURES := $(WOLVRIX_DIR)/tests/emit/data/grhsim-event
+GRHSIM_SAMPLE_SIGNATURES ?=
+GRHSIM_SAMPLE_SIGNATURE_GROUPS ?=
+GRHSIM_SAMPLE_SIGNATURE_QUERY_WORK ?= $(GRHSIM_SAMPLE_REPLAY_WORK)/query-test
 
-.PHONY: build_grhsim_sample_replay run_grhsim_sample_replay test_grhsim_sample_replay
+.PHONY: build_grhsim_sample_replay run_grhsim_sample_replay test_grhsim_sample_replay \
+	test_grhsim_sample_replay_parallel query_grhsim_sample_signatures test_grhsim_sample_signature_query
 
 build_grhsim_sample_replay:
 	@mkdir -p "$(GRHSIM_SAMPLE_REPLAY_WORK)/tmp" "$(GRHSIM_SAMPLE_REPLAY_WORK)/ccache"
@@ -20,6 +24,18 @@ run_grhsim_sample_replay:
 	@mkdir -p "$(dir $(GRHSIM_SAMPLE_REPLAY_OUTPUT))"
 	@"$(GRHSIM_SAMPLE_REPLAY_EXE)" "$(GRHSIM_SAMPLE_REPLAY_GRAPH)" "$(GRHSIM_SAMPLE_OBJECTS)" \
 		"$(GRHSIM_SAMPLE_TRACE)" "$(GRHSIM_SAMPLE_REPLAY_OUTPUT)" $(if $(strip $(GRHSIM_SAMPLE_REPLAY_TOP)),"$(GRHSIM_SAMPLE_REPLAY_TOP)")
+
+query_grhsim_sample_signatures:
+	@test -n "$(GRHSIM_SAMPLE_SIGNATURES)" && test -n "$(GRHSIM_SAMPLE_SIGNATURE_GROUPS)" || \
+		{ echo 'Set GRHSIM_SAMPLE_SIGNATURES and GRHSIM_SAMPLE_SIGNATURE_GROUPS.' >&2; exit 2; }
+	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -S "$(REPO_ROOT)/scripts/grhsim/query_sample_signatures.py" \
+		"$(GRHSIM_SAMPLE_SIGNATURES)" "$(GRHSIM_SAMPLE_SIGNATURE_GROUPS)"
+
+test_grhsim_sample_signature_query:
+	@mkdir -p "$(GRHSIM_SAMPLE_SIGNATURE_QUERY_WORK)/tmp"
+	@TMPDIR="$(abspath $(GRHSIM_SAMPLE_SIGNATURE_QUERY_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
+		$(PYTHON) -S "$(REPO_ROOT)/scripts/grhsim/test_sample_signature_query.py" \
+		"$(GRHSIM_SAMPLE_SIGNATURE_QUERY_WORK)/tmp"
 
 test_grhsim_sample_replay: build_grhsim_sample_replay _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	+$(MAKE) --no-print-directory run_grhsim_emit GRHSIM_EMIT_SKIP_BUILD=1 GRHSIM_EVENT_SAMPLE=1 \
@@ -41,3 +57,17 @@ test_grhsim_sample_replay: build_grhsim_sample_replay _grhsim_emit_work $(GRHSIM
 		$$2 == clock { if ($$3 != 6 || $$4 != 5 || $$5 != 5) exit 1; ++windows } \
 		END { if (windows != 2) exit 1 }' \
 		"$(GRHSIM_SAMPLE_REPLAY_WORK)/model/sample-objects.tsv" "$(GRHSIM_SAMPLE_REPLAY_OUTPUT).counts.tsv"
+
+test_grhsim_sample_replay_parallel: test_grhsim_sample_replay
+	+GRHSIM_SAMPLE_REPLAY_THREADS=1 $(MAKE) --no-print-directory run_grhsim_sample_replay \
+		GRHSIM_SAMPLE_REPLAY_GRAPH="$(GRHSIM_SAMPLE_REPLAY_WORK)/simplify/simplify.json" \
+		GRHSIM_SAMPLE_OBJECTS="$(GRHSIM_SAMPLE_REPLAY_WORK)/model/sample-objects.tsv" \
+		GRHSIM_SAMPLE_TRACE="$(GRHSIM_SAMPLE_REPLAY_WORK)/sample.bin" \
+		GRHSIM_SAMPLE_REPLAY_OUTPUT="$(GRHSIM_SAMPLE_REPLAY_WORK)/serial"
+	+GRHSIM_SAMPLE_REPLAY_THREADS=2 $(MAKE) --no-print-directory run_grhsim_sample_replay \
+		GRHSIM_SAMPLE_REPLAY_GRAPH="$(GRHSIM_SAMPLE_REPLAY_WORK)/simplify/simplify.json" \
+		GRHSIM_SAMPLE_OBJECTS="$(GRHSIM_SAMPLE_REPLAY_WORK)/model/sample-objects.tsv" \
+		GRHSIM_SAMPLE_TRACE="$(GRHSIM_SAMPLE_REPLAY_WORK)/sample.bin" \
+		GRHSIM_SAMPLE_REPLAY_OUTPUT="$(GRHSIM_SAMPLE_REPLAY_WORK)/parallel"
+	@$(PYTHON) -S "$(REPO_ROOT)/scripts/grhsim/test_sample_signature_output.py" \
+		"$(GRHSIM_SAMPLE_REPLAY_WORK)/serial" "$(GRHSIM_SAMPLE_REPLAY_WORK)/parallel"
