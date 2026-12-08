@@ -4571,6 +4571,7 @@ include $(REPO_ROOT)/scripts/grhsim/simplify.mk
 include $(REPO_ROOT)/scripts/grhsim/partition.mk
 include $(REPO_ROOT)/scripts/grhsim/emit.mk
 include $(REPO_ROOT)/scripts/grhsim/runtime.mk
+include $(REPO_ROOT)/scripts/grhsim/replay.mk
 include $(REPO_ROOT)/scripts/grhsim/reference.mk
 include $(REPO_ROOT)/scripts/grhsim/difftest.mk
 include $(REPO_ROOT)/scripts/grhsim/xiangshan.mk
