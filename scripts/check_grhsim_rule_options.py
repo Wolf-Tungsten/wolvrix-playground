@@ -287,6 +287,8 @@ def variable_names(root, sources, xs_options):
 
     for path in ("scripts/grhsim/simplify.py", "scripts/grhsim/partition.py", "scripts/grhsim/emit.py"):
         required.update(re.findall(VARIABLE_SITE, sources[path]))
+    phase_stats = without_cpp_comments((root / f"{TRANSFORM}/grhsim-partition/structure-phases.hpp").read_text(encoding="utf-8"))
+    required.update(re.findall(VARIABLE_SITE, phase_stats))
     core = without_cpp_comments((root / "wolvrix/lib/core/wolvrix.cpp").read_text(encoding="utf-8"))
     provenance = re.search(r"\bbool firrtlProvenanceEnabled\(\).*?(?=^\s{0,8}\})", core,
                            re.MULTILINE | re.DOTALL)

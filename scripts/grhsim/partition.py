@@ -56,7 +56,7 @@ def run_partition(source, top, output, threads, capacity=192, *, session=None, c
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
                duplicate_decisions=False, activity_driven_outputs=None, same_activity=None,
-               split_activity=False, split_activity_min_members=None):
+               split_activity=False, split_activity_min_members=None, stats_args=()):
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
     if same_activity is None:
@@ -114,6 +114,7 @@ def run_partition(source, top, output, threads, capacity=192, *, session=None, c
                         args.extend(["-part=partition", f"-model-output={work / MODEL}"])
                         if cross_node_values:
                             args.append("-cross-node-values")
+                        args.extend(stats_args)
                     simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
             finally:
                 timing["partition"] = simplify.elapsed_metrics(passes, stage_wall, stage_cpu, threads)
