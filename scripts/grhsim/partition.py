@@ -27,7 +27,7 @@ PARTITION_MODES = ("legacy", "equal", "adjacent", "graph")
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
                         partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
-                        prefix="-"):
+                        same_activity=False, prefix="-"):
     args = [f"{prefix}capacity={capacity}"]
     if fixed_cost:
         args.append(f"{prefix}fixed-cost={fixed_cost}")
@@ -41,15 +41,18 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
         args.append(f"{prefix}unbounded-same-source")
     if unbounded_writes:
         args.append(f"{prefix}unbounded-writes")
+    if same_activity:
+        args.append(f"{prefix}same-activity")
     return args
 
 
 def run_partition(source, top, output, threads, capacity=64, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False, duplicate_epsilon=None,
-               duplicate_decisions=False, activity_driven_outputs=None):
+               duplicate_decisions=False, activity_driven_outputs=None, same_activity=False):
     if activity_driven_outputs is None:
         activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
+    same_activity = same_activity or os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY") == "1"
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
     loads, guide_passes, passes = [], [], []
@@ -84,7 +87,8 @@ def run_partition(source, top, output, threads, capacity=64, *, session=None, ch
                         args.extend(partition_arguments(
                             capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
                             partition_mode=partition_mode, partition_profile=partition_profile,
-                            unbounded_same_source=unbounded_same_source, unbounded_writes=unbounded_writes))
+                            unbounded_same_source=unbounded_same_source, unbounded_writes=unbounded_writes,
+                            same_activity=same_activity))
                     elif name == "duplicate":
                         if duplicate_epsilon is not None:
                             args.append(f"-epsilon={duplicate_epsilon}")
@@ -224,6 +228,8 @@ def main():
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
+    parser.add_argument("--same-activity", action="store_true",
+                        help="merge adjacent operations with identical sampled need signatures")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "suite", "determinism"):
         command = commands.add_parser(name)
@@ -252,6 +258,7 @@ def main():
         "partition_profile": args.partition_profile,
         "unbounded_same_source": args.unbounded_same_source,
         "unbounded_writes": args.unbounded_writes,
+        "same_activity": args.same_activity,
     }
     if args.command == "run":
         run_partition(args.input, args.top, args.output, args.threads, args.capacity,
