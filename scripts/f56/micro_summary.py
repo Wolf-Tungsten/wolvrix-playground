@@ -180,6 +180,25 @@ def baseline_totals(root, micro, paths):
     return counts
 
 
+def supplement_grhsim_values(root, capture, paths, whole):
+    """Use a matching replay with enough instance depth to recover producer counts."""
+    frozen_path, _, _ = frozen_capture(root, "grhsim", "noguide")
+    frozen = read_json(frozen_path)
+    replay = read_json(capture / "structure-noguide.json")
+    for field in ("input_sha256", "top", "config", "sn", "xv", "members", "phases"):
+        if replay.get(field) != frozen[field]:
+            raise ValueError(f"{capture}: GRHSIM replay differs from the frozen baseline in {field}")
+    replay_counts = exact_module_rows(paths, replay, capture / "modules-noguide.tsv")
+    for path in paths:
+        expected_sn, known_xv = whole[path]
+        if path not in replay_counts:
+            raise ValueError(f"{capture}: GRHSIM replay lacks the instance depth for {path}")
+        sn, xv = replay_counts[path]
+        if sn != expected_sn or (known_xv is not None and xv != known_xv):
+            raise ValueError(f"{capture}: GRHSIM replay disagrees with the frozen baseline for {path}")
+        whole[path] = [sn, xv]
+
+
 def relative(left, right):
     if left == 0:
         return 0.0 if right == 0 else None
@@ -236,7 +255,7 @@ def cell(value, field):
     return str(value)
 
 
-def write_summary(micro, rows, replay):
+def write_summary(micro, rows, replay, grhsim_supplement):
     columns = {
         "module": "模块",
         **{f"{side}_{field}": f"{side.upper()} {title}" for side, _ in SIDES for field, title in FIELDS.items()},
@@ -255,7 +274,9 @@ def write_summary(micro, rows, replay):
              f"GSIM 容量 15，GRHSIM noguide 容量 192（{'化简检查点重放' if replay else '首次采集'}）。"
              "XV 按跨超节点读取的值去重，含普通数据值和状态读。相对差为 (GRHSIM − GSIM) ÷ GSIM。", "",
              "整机 SN 先按最多成员的完整来源实例归属，平票取字典序首项，再汇总到所选实例及其子树。"
-             "整机 XV 按生产者来源实例归属，GSIM 使用原始跨节点读记录，GRHSIM 使用冻结模块表中可精确聚合的实例。", "",
+             "整机 XV 按生产者来源实例归属，GSIM 使用原始跨节点读记录，"
+             + ("GRHSIM 使用与冻结基线一致的整机重放明细。"
+                if grhsim_supplement else "GRHSIM 使用冻结模块表中可精确聚合的实例。"), "",
              "空格表示缺少读数或无可用分母。合计按列累加可用读数，合计相对差只比较两边均有读数的模块。"
              "耗时合计是逐模块运行时间之和。", ""]
     count = sum(row.get("whole_grhsim_xv") is not None for row in rows)
@@ -275,6 +296,7 @@ def main():
     parser.add_argument("--micro-root", type=Path)
     parser.add_argument("--modules", type=Path, required=True)
     parser.add_argument("--replay", action="store_true")
+    parser.add_argument("--whole-grhsim-capture", type=Path)
     args = parser.parse_args()
     micro = args.micro_root or args.root / "micro"
     micro.mkdir(parents=True, exist_ok=True)
@@ -282,8 +304,10 @@ def main():
     if not modules:
         parser.error(f"No micro models in {args.modules}")
     whole = baseline_totals(args.root, micro, tuple(modules.values()))
+    if args.whole_grhsim_capture:
+        supplement_grhsim_values(args.root, args.whole_grhsim_capture, tuple(modules.values()), whole["grhsim"])
     rows = collect_rows(micro, modules, whole, args.replay)
-    write_summary(micro, rows, args.replay)
+    write_summary(micro, rows, args.replay, args.whole_grhsim_capture)
 
 
 if __name__ == "__main__":

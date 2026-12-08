@@ -17,6 +17,15 @@ F56_GRHSIM_PREFIX_DEPTH ?= 4
 F56_GRHSIM_CGROUP ?= 1
 F56_GRHSIM_SCOPE = $(if $(filter 1,$(F56_GRHSIM_CGROUP)),systemd-run --user --scope -p MemoryMax=96G -p MemorySwapMax=0 -p OOMPolicy=continue bash "$(REPO_ROOT)/scripts/f56/grhsim-scope.sh" "$$run")
 
+F56_R03_WORK := $(F56_ROOT)/rounds/R03
+F56_R03_ANALYSIS ?=
+
+.PHONY: f56_r03_analyze
+f56_r03_analyze:
+	@test -n "$(F56_R03_ANALYSIS)" && test -f "$(F56_R03_WORK)/$(F56_R03_ANALYSIS)"
+	@mkdir -p "$(F56_R03_WORK)/tmp"
+	@TMPDIR="$(abspath $(F56_R03_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -S "$(F56_R03_WORK)/$(F56_R03_ANALYSIS)"
+
 .PHONY: f56_grhsim_structure
 f56_grhsim_structure:
 	@set -eu; run="$(abspath $(F56_GRHSIM_RUN_DIR))"; \

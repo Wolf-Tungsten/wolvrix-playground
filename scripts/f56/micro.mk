@@ -11,6 +11,7 @@ F56_MICRO_GSIM_BUILD ?= $(F56_ROOT)/rounds/R00/gsim-build
 F56_MICRO_WOLVRIX_BUILD ?= $(if $(filter file,$(origin WOLVRIX_BUILD_DIR)),$(F56_ROOT)/rounds/R01/build,$(WOLVRIX_BUILD_DIR))
 F56_MICRO_REPLAY_DIR = $(F56_MICRO_DIR)/grhsim/replay
 F56_MICRO_REPLAY_MEMORY_MAX ?= 32G
+F56_MICRO_WHOLE_GRHSIM_CAPTURE ?=
 
 .PHONY: f56_micro_extract f56_micro_structure f56_micro_all f56_micro_summary f56_micro_replay
 .PHONY: _f56_micro_gsim _f56_micro_grhsim _f56_micro_replay_one _f56_micro_replay_serial
@@ -104,7 +105,8 @@ f56_micro_all:
 f56_micro_summary:
 	@mkdir -p "$(F56_MICRO_WORK)/tmp"
 	@TMPDIR="$(abspath $(F56_MICRO_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) "$(REPO_ROOT)/scripts/f56/micro_summary.py" \
-		--root "$(abspath $(F56_ROOT))" --modules "$(F56_MICRO_MODULES)" $(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),--replay)
+		--root "$(abspath $(F56_ROOT))" --modules "$(F56_MICRO_MODULES)" $(if $(filter 1,$(F56_MICRO_REPLAY_SUMMARY)),--replay) \
+		$(if $(strip $(F56_MICRO_WHOLE_GRHSIM_CAPTURE)),--whole-grhsim-capture "$(abspath $(F56_MICRO_WHOLE_GRHSIM_CAPTURE))")
 
 f56_micro_replay:
 	@set -eu; work="$(abspath $(F56_MICRO_WORK))"; mkdir -p "$$work"; \
