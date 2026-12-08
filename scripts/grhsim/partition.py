@@ -22,7 +22,7 @@ TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "merge", "duplicate", "order", "verify", "stats")
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
-PARTITION_MODES = ("legacy", "equal", "adjacent", "graph")
+PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack")
 
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
@@ -80,11 +80,12 @@ def run_partition(source, top, output, threads, capacity=192, *, session=None, c
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
-            guide_args = [f"-top={top}"]
-            sample_prefix = os.environ.get("GRHSIM_GUIDE_SAMPLE_PREFIX")
-            if sample_prefix:
-                guide_args.append(f"-sample-signatures={Path(sample_prefix).resolve()}")
-            simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args)
+            if partition_mode != "pack":
+                guide_args = [f"-top={top}"]
+                sample_prefix = os.environ.get("GRHSIM_GUIDE_SAMPLE_PREFIX")
+                if sample_prefix:
+                    guide_args.append(f"-sample-signatures={Path(sample_prefix).resolve()}")
+                simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args)
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
                 for name in STEPS:

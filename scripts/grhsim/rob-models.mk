@@ -12,6 +12,8 @@ rob_model_root = $(ROB_MODEL_ROOT_$(1))
 ROB_F49 ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F49
 ROB_FROZEN_RTL ?= $(ROB_F49)/inputs/rtl-build/rtl
 ROB_GSIM ?= $(ROB_F49)/gsim/tool/gsim/gsim
+ROB_GSIM_SHA256 ?= $(shell jq -r '.tool.sha256' "$(ROB_F49)/gsim/build-identity.json")
+ROB_GSIM_EMIT_RUNTIME_PROFILE ?= 0
 ROB_GSIM_FLAGS := --supernode-max-size=15 --cpp-max-size-KB=8192 --sep-mod=__DOT__ --sep-aggr=__DOT__
 ROB_MODEL_CXX ?= $(GRHSIM_XS_CXX)
 ROB_MODEL_CXXFLAGS ?= $(GRHSIM_XS_OPTIMIZE)
@@ -60,13 +62,13 @@ rob_model_generate-gsim: | rob_extract
 	@mkdir -p "$(ROB_MODEL_ROOT_gsim)"
 	@touch "$(ROB_MODEL_ROOT_gsim)/.generation-incomplete"
 	@rm -f "$(ROB_MODEL_ROOT_gsim)/bin/.ready"
-	@printf '%s  %s\n' "$$(jq -r '.tool.sha256' "$(ROB_F49)/gsim/build-identity.json")" "$(ROB_GSIM)" | sha256sum -c -
+	@printf '%s  %s\n' "$(ROB_GSIM_SHA256)" "$(ROB_GSIM)" | sha256sum -c -
 	@set -eu; root="$(ROB_MODEL_ROOT_gsim)"; \
 	    scratch="$$(mktemp -d "$$root/.generation.XXXXXXXX")"; \
 	    trap 'rm -rf -- "$$scratch"' EXIT; \
 	    mkdir "$$scratch/model"; \
 	    LC_ALL=C /usr/bin/time -v -o "$$root/generation.time" \
-	        timeout --kill-after=5s "$(ROB_GENERATE_TIMEOUT)" $(ROB_MODEL_ENV) GSIM_EMIT_RUNTIME_PROFILE=0 \
+	        timeout --kill-after=5s "$(ROB_GENERATE_TIMEOUT)" $(ROB_MODEL_ENV) GSIM_EMIT_RUNTIME_PROFILE="$(ROB_GSIM_EMIT_RUNTIME_PROFILE)" \
 	        "$(ROB_GSIM)" $(ROB_GSIM_FLAGS) --dump-stats-json --dump-stages=Final \
 	        --dir "$$scratch/model" "$(ROB_INPUT_DIR)/Rob_gsim.fir" >"$$root/generation.log" 2>&1; \
 	    timeout --kill-after=5s "$(ROB_EXTRACT_TIMEOUT)" $(ROB_MODEL_ENV) $(PYTHON) -S \
