@@ -33,15 +33,29 @@
 | M1-B2 | 测试解耦：FIRRTL 与通用测试中依赖 CPU 发射器的仿真断言停用并列清单，移除 `firrtl_emit_fixture.hpp`、`grhsim_oracle.hpp` 的依赖 | 保留的摄入/通用测试不再链接 grhsim 发射器且通过；停用清单写入 `pdocs/grhsim-mt/M1-disabled-assertions.md` | M1-B1 | 完成 |
 | M1-B3 | 删除 wolvrix 源码：grhsim dialect、`transform/grhsim*`、`emit/grhsim*`、运行时、sample replay、相关 app、工厂项、pybind 动作、CMake 登记、仅仿真的测试 | 构建通过，剩余 ctest 全绿 | M1-B2 | 完成 |
 | M1-B4 | 删除 wolvrix 的 grhsim 文档；外层删除 `scripts/grhsim/`、`grhsim_flow.py`、规则检查与对应 Makefile 目标；外层 FIRRTL 脚本解耦；更新 `AGENTS.md` | `make` 目标表无悬空引用；FIRRTL 输入与摄入目标仍可用 | M1-B3 | 完成 |
-| M1-B5 | 阶段验收：全量构建、全量 ctest、`test_ingest_*` 目标、`rg -i grhsim` 余项审计；写 `pdocs/grhsim-mt/M1-acceptance.md` | 规划 M1 的门；删除清单分类审计 | M1-B4 | 进行中 |
+| M1-B5 | 阶段验收：全量构建、全量 ctest、`test_ingest_*` 目标、`rg -i grhsim` 余项审计；写 `pdocs/grhsim-mt/M1-acceptance.md` | 规划 M1 的门；删除清单分类审计 | M1-B4 | 完成 |
 
-## M2 及以后
+## M2 前端与检查点对齐（SV 输入）
+
+主检出内串行执行（共用一个 wolvrix 构建目录）。M2-3 起的拆分会根据 M2-1 的普查结果调整。
+
+| 任务 | 内容 | 门 | 依赖 | 状态 |
+| --- | --- | --- | --- | --- |
+| M2-1 | 普查：新 SV 前端 + 现有 pass 链跑新版香山 SV，逐阶段统计 op/形状/状态，对照旧流程检查点，列出失败项 | `pdocs/grhsim-mt/M2-census.md` | M1 | 进行中 |
+| M2-2 | 取入 `tools/grhsim32/` 的构建骨架与 `frontend.cpp`、`scripts/grhsim32.py`、`config/grhsim32.json`、P22D Makefile 目标（模型默认 rtl），前端移植到新 API，支持 `--frontend-only`（暂输出 JSON） | `make xs_grhsim_p22d` 的前端阶段在主检出跑通 | M2-1 | 待办 |
+| M2-3 | `mem-to-reg`：在带形状的 `registerDecl` 上按名选择拆行，含测试 | 测试通过；3 个选中存储器在香山图上转换成功 | M2-1 | 待办 |
+| M2-4 | `comb-lane-pack`：按普查结论决定范围后移植，含测试（可能拆成两个任务） | 测试通过；香山图上 `grh.verify` 通过 | M2-1 | 待办 |
+| M2-5 | SV 摄入修正：把旧侧新增的摄入测试移植为探针，逐条确认并补缺口 | 探针全绿 | M2-1 | 待办 |
+| M2-6 | 通用 pass 的功能缺口（相邻同源切片合并等）与普查发现的失败项 | 对应测试通过 | M2-1 | 待办 |
+| M2-7 | 针对新 IR 的二进制检查点编解码，含往返与截断测试，前端改为输出二进制 | 与 JSON 往返一致；香山检查点读写时间有记录 | M2-2 | 待办 |
+| M2-8 | 阶段验收：完整前端链跑香山，op 统计与 M0 基线检查点对账，写 `M2-acceptance.md` | 规划 M2 的门 | M2-2…M2-7 | 待办 |
+
+## M3 及以后
 
 到达时再细拆到 1 小时粒度，届时依据 M0/M1 的实际发现。当前的粗分：
 
 | 阶段 | 预计任务 |
 | --- | --- |
-| M2 | 新 SV 前端对新版香山的 op 分布普查（核对 `combArrayUpdate`、多维状态）；移植 `tools/grhsim32/frontend`；`comb-lane-pack`；`mem-to-reg`；SV 摄入修正逐条探针；通用 pass 功能缺口；二进制检查点；与 M0 基线检查点对账 |
 | M3 | `accumulate-sink`；`activity-schedule`（按 6 段拆）；activity model 与 execution plan；`grhsim_cpp.cpp`（49k 行，按状态/组合/提交/调度/宽值/DPI 等约 12 段拆）；测试移植；HDLBits 回归 |
 | M4 | `repcut` 及代价/分配模型；`clock-gate-fold`；`memory-write-coalesce`；`predicate-set`；`reg-to-mem` 重设计（设计、实现、测试各一）；打包与线程运行时；小设计多分区对拍 |
 | M5 | 外层脚本与配置取入；`tools/grhsim32` 各工具移植；CModel 与 `grhsim.mk`；第一阶段跑通；PGO 全流程跑通 |
@@ -71,3 +85,5 @@
 - 2026-12-08 M0-A5 完成（9 分钟），**M0 全部完成**。外层提交 `4be3a66`，记录在 [M0-baseline.md](M0-baseline.md)。**正式基线：7.70 kcycles/s**（墙钟中位数 12.985 秒，范围 12.43–14.61 秒；8 次全部通过 DiffTest，各退休 238,535 条指令）。M6 的 97% 线为 7.47 kcycles/s。结构数据：32 分区、20 个 single-eval 单元、0 条跨单元 negedge 边、7,976 个翻译单元。
 
 - 2026-12-09 M1-B4 完成（33 分钟）。wolvrix 提交 `3403d5b1`，外层提交 `34ab477`（480 个文件，删除 98,658 行，范围比预期的 `scripts/grhsim/` 118 个文件大得多：还包括事件/CPU/单时钟的回归与性能配方、30 个 workload Makefile 中的退役规则等共 414 个路径）。`test_wolvrix` 102 通过；摄入目标全过；45 个保留的根目标与 28 个 workload 目标 `make -n` 通过。若干保留脚本被改写而非裁剪（FIRRTL inspector、compare/replacer、ROB trace 配方、pipeline manifest）。可选的 `test_firrtl_target`（1.6 GB 冻结输入）失败：`latch-transparent-read` 拒绝 ClockGate 夹具中的语义树成员关系，是否由 M1 引起待 M1-B5 查明。M1-B5 增加一项：对全部删除内容做分类审计，防止误删。
+
+- 2026-12-09 M1-B5 完成（21 分钟），**M1 全部完成**。外层提交 `2a006d3`，验收记录在 [M1-acceptance.md](M1-acceptance.md)。删除内容分 21 组全部有结论：外层实际删除 407 个文件 92,882 行，wolvrix 删除 176 个文件 68,816 行。审计恢复了两项误删的通用能力：独立的 ROB FIRRTL 输入准备脚本（`scripts/prepare_xs_rob_firrtl.py`）和两个产物身份回归测试。香山整芯片 FIRRTL 摄入：删除后 139.85 秒，删除前（标签处隔离构建）140.14 秒，无退化。`test_firrtl_target` 的 ClockGate 失败在标签处同样出现，属既有问题，与 M1 无关。停用断言清单现为 364 + 7 条。
