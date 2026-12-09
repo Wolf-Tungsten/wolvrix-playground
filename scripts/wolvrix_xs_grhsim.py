@@ -14,6 +14,7 @@ from pathlib import Path
 
 import wolvrix
 
+from grhsim.partition import PARTITION_MODES
 from grhsim_flow import (FlowOptions, add_cpp_emit_switches, checked, cpp_emit_switches, emit_cpp,
                          finish_simulation_graph, record_stage_event, run_pass, stage_journal_scope,
                          store_checkpoint)
@@ -183,7 +184,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="fixed cost per event-staged supernode execution (default: 0)")
     parser.add_argument("--event-staged-boundary-cost", type=int,
                         help="partition publication cost in member execution units")
-    parser.add_argument("--event-staged-partition-mode", choices=("legacy", "equal", "adjacent", "graph", "pack"),
+    parser.add_argument("--event-staged-partition-mode", choices=PARTITION_MODES,
                         help="supernode partition strategy")
     parser.add_argument("--event-staged-partition-profile", type=Path,
                         help="measured execution frequencies for partition experiments")

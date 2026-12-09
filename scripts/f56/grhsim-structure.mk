@@ -33,6 +33,7 @@ f56_grhsim_structure:
 		exec 9>"$$run/capture.lock"; flock -n 9; \
 		args=(--input "$(abspath $(F56_INPUT))" --top "$(F56_TOP)" --threads "$(F56_GRHSIM_THREADS)" \
 			--capacity "$(F56_GRHSIM_CAPACITY)" --config "$(F56_GRHSIM_CONFIG)" --work-dir "$$run" \
+			$(if $(strip $(GRHSIM_PARTITION_MODE)),--partition-mode "$(GRHSIM_PARTITION_MODE)") \
 			--output-dir "$(abspath $(F56_GRHSIM_OUTPUT_DIR))" --prefix-depth "$(F56_GRHSIM_PREFIX_DEPTH)" \
 			--retained-instance "$(F56_GRHSIM_RETAINED_INSTANCE)" \
 			$(if $(strip $(F56_GRHSIM_MANIFEST)),--manifest "$(abspath $(F56_GRHSIM_MANIFEST))") \

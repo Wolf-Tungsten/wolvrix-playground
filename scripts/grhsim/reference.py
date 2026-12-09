@@ -148,6 +148,12 @@ def run_reference(args):
                 rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
                 if rewrites["decode_families"] != 2 or rewrites["decode_comparisons"] != 16:
                     raise ValueError(f"Expected two emitted eight-row decoder families in {output}")
+                if group == "directed":
+                    stats = json.loads((output / "partition/model.json").read_text(encoding="utf-8"))
+                    oversized = {int(size): count for size, count in stats["size_distribution"].items()
+                                 if int(size) > case_args.capacity}
+                    if stats["capacity"] != 1 or oversized != {8: 2}:
+                        raise ValueError(f"Expected only the two decoder families above capacity 1 in {output}")
             if name in ("shared-write-guards", "shared-write-guards-split"):
                 rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
                 if rewrites["write_groups"] != 2 or rewrites["grouped_writes"] != 16:

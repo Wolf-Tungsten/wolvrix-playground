@@ -231,8 +231,10 @@ def script_arguments(sources, report):
 
 
 def variable_names(root, sources, xs_options):
+    makefile_paths = [root / "Makefile", *sorted((root / "scripts/grhsim").glob("*.mk")),
+                      root / "scripts/f58/event-census.mk"]
     makefiles = {path.stem: re.sub(r"(?m)^\s*#.*$", "", path.read_text(encoding="utf-8"))
-                 for path in [root / "Makefile", *sorted((root / "scripts/grhsim").glob("*.mk"))]}
+                 for path in makefile_paths}
     variable_ref = rf"\$\(({VARIABLE})\)"
     variable_set = rf"\b({VARIABLE})\s*[?:+]?="
     make_source = "\n".join(makefiles.values())

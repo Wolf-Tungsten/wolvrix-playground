@@ -23,7 +23,7 @@ DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "merge", "duplicate", "order", "verify", "stats")
 DEFAULT_CAPACITY = 12288
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
-PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack")
+PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack", "semantic")
 
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
@@ -61,7 +61,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
                exact_wake_sources=False, duplicate_epsilon=None,
                duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
-               split_activity=False, split_activity_min_members=None, stats_args=()):
+               split_activity=False, split_activity_min_members=None, stats_args=(), input_stats_args=(),
+               verify_events=False, verify_events_diagnostic_limit=None):
     if duplicate_epsilon is None:
         duplicate_epsilon = os.environ.get("GRHSIM_PARTITION_DUPLICATE_EPSILON") or None
     duplicate_max_members = os.environ.get("GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS")
@@ -142,6 +143,11 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                             args.append("-cross-node-values")
                         args.extend(stats_args)
                     simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
+                    if name == "cones" and input_stats_args:
+                        simplify.run_pass(session, passes, simplify.STATS_PASS, simplify.DESIGN, threads,
+                                          [f"-top={top}", f"-threads={threads}",
+                                           *(["-in-memory"] if in_memory else []),
+                                           "-part=partition", *input_stats_args])
                     if name == "duplicate" and duplicate_decisions:
                         (work / DUPLICATE_DECISIONS).replace(output / DUPLICATE_DECISIONS)
             finally:
@@ -151,6 +157,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                 (work / CHECKPOINT).replace(output / CHECKPOINT)
                 timing["checkpoint"] = str(output / CHECKPOINT)
             (work / MODEL).replace(output / MODEL)
+            if verify_events:
+                verify_event_schedule(session, passes, top, threads, verify_events_diagnostic_limit)
             timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)
@@ -160,6 +168,30 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
         simplify.write_json(output / TIMING, timing)
     print(f"Verified {top} with {timing['model']['node_count']} supernodes", flush=True)
     return timing
+
+
+def verify_event_schedule(session, steps, top, threads, diagnostic_limit):
+    name = "grhsim-partition-verify-events"
+    args = [f"-top={top}", f"-threads={threads}"]
+    if diagnostic_limit is not None:
+        args.append(f"-diagnostic-limit={diagnostic_limit}")
+
+    def check():
+        print_level = session.diagnostics_print_min_level
+        raise_level = session.diagnostics_raise_min_level
+        session.diagnostics_print_min_level = "none"
+        session.diagnostics_raise_min_level = "none"
+        try:
+            diagnostics = session.run_pass(name, design=simplify.DESIGN, args=args)
+        finally:
+            session.diagnostics_print_min_level = print_level
+            session.diagnostics_raise_min_level = raise_level
+        for diagnostic in diagnostics:
+            print(diagnostic["text"], file=sys.stderr)
+        sys.stderr.flush()
+        simplify.require_success(session, name)
+
+    simplify.measure(steps, name, threads, check)
 
 
 def run_case(source, top, output, threads, capacity, oracle, **partition_options):
@@ -288,6 +320,17 @@ def main():
                                  help="copy budget as a fraction of the pre-duplication graph operation count")
             command.add_argument("--duplicate-decisions", action="store_true", default=None)
             command.add_argument("--activity-driven-outputs", type=int, choices=(0, 1))
+            command.add_argument("--structure-output", type=Path)
+            command.add_argument("--event-census-output", type=Path,
+                                 help="write the Compute event census before partition graph rewrites")
+            command.add_argument("--event-census-canonical-roots", action="store_true",
+                                 help="group census detectors by edge kind and value-preserving SSA root")
+            command.add_argument("--effect-census-output", type=Path,
+                                 help="write the read-only effect aggregation and contraction census")
+            command.add_argument("--verify-events", action="store_true",
+                                 help="check the completed schedule against the F57 event rules")
+            command.add_argument("--verify-events-diagnostic-limit", type=int,
+                                 help="limit printed samples per event violation reason")
         elif name == "suite":
             inputs = command.add_mutually_exclusive_group(required=True)
             inputs.add_argument("--inputs", type=Path, nargs="+")
@@ -311,9 +354,25 @@ def main():
         "split_activity_min_members": args.split_activity_min_members,
     }
     if args.command == "run":
+        if args.event_census_canonical_roots and args.event_census_output is None:
+            parser.error("--event-census-canonical-roots requires --event-census-output")
+        if (args.verify_events_diagnostic_limit is not None and
+                (not args.verify_events or args.verify_events_diagnostic_limit < 0)):
+            parser.error("--verify-events-diagnostic-limit requires --verify-events and a nonnegative limit")
+        stats_args = [f"-structure-output={args.structure_output.resolve()}"] if args.structure_output else []
+        input_stats_args = (["-event-census-only", f"-event-census-output={args.event_census_output.resolve()}"]
+                            if args.event_census_output else [])
+        if args.event_census_canonical_roots:
+            input_stats_args.append("-event-census-canonical-roots")
+        if args.effect_census_output:
+            effect_arg = f"-effect-census-output={args.effect_census_output.resolve()}"
+            input_stats_args.append(effect_arg)
+            stats_args.append(effect_arg)
         run_partition(args.input, args.top, args.output, args.threads, args.capacity,
                    duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions,
-                   activity_driven_outputs=args.activity_driven_outputs, **args.partition_options)
+                   activity_driven_outputs=args.activity_driven_outputs, stats_args=stats_args,
+                   input_stats_args=input_stats_args, verify_events=args.verify_events,
+                   verify_events_diagnostic_limit=args.verify_events_diagnostic_limit, **args.partition_options)
         return 0
     sources = args.inputs or sorted(args.dut_dir.glob("dut_*.v"))
     if not sources:

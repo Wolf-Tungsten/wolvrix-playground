@@ -85,7 +85,7 @@ def run_pass(session, steps, name, design, threads, args, **details):
         diagnostics = session.run_pass(name, design=design, args=args)
         prefixes = {"grhsim-partition-order": ("partition ",),
                     "grhsim-partition-merge": ("partition same activity", "partition activity split",
-                                               "partition split shared")}.get(name)
+                                               "partition split shared", "partition expression capacity")}.get(name)
         if prefixes:
             for diagnostic in diagnostics:
                 if diagnostic.get("kind") == "info" and diagnostic.get("message", "").startswith(prefixes):

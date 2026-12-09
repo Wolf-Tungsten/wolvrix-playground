@@ -82,6 +82,7 @@ def main():
     parser.add_argument("--top", required=True)
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--capacity", type=int, default=192)
+    parser.add_argument("--partition-mode", choices=partition.PARTITION_MODES, default="legacy")
     parser.add_argument("--config", choices=CONFIGS, required=True)
     parser.add_argument("--signature-prefix", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
@@ -141,7 +142,7 @@ def main():
         def frontend(session, top):
             session.read_sources(**request, out_design=simplify.DESIGN)
 
-    options = dict(capacity=args.capacity, partition_mode="legacy", same_activity=same_activity,
+    options = dict(capacity=args.capacity, partition_mode=args.partition_mode, same_activity=same_activity,
                    exact_wake_sources=args.exact_wake_sources, split_activity=False,
                    checkpoint=args.save_partition_checkpoint)
     stats_args = []

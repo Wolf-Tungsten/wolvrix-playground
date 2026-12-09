@@ -55,6 +55,7 @@ class RuleTable:
     entries: dict[str, str]
     pending: dict[str, int]
     checklist: str
+    event_checklist: str = ""
 
 
 def rows(markdown: str) -> Iterator[list[str]]:
@@ -170,8 +171,9 @@ def load_rule_table(
     if kind == "emit":
         # The emission table keeps its option inventory under the same heading.
         _, _, checklist = checklist.partition("### 检查、诊断及代码位置\n")
+    event_checklist = read_section(markdown, "事件校验清单") if kind == "partition" else ""
     pass_count = check_table_passes(markdown, kind, doc.name, registered, report)
-    return RuleTable(kind, doc.name, index, entries, pending, checklist), pass_count
+    return RuleTable(kind, doc.name, index, entries, pending, checklist, event_checklist), pass_count
 
 
 def rule_ids(expression: str) -> set[str]:
@@ -320,6 +322,11 @@ def check_locations(root: Path, table: RuleTable, report: Report) -> tuple[int, 
         checks += 1
     if checks == 0:
         report("代码位置", table.name, "校验清单", "缺少校验项")
+    if table.kind == "partition":
+        for label, _, value in data_rows(table.event_checklist, headings, "代码位置",
+                                         table.name, "事件校验清单", report):
+            locations.append((label, "校验", value))
+            checks += 1
 
     for location, field, value in locations:
         for group in re.split(r"[；。]", value.removesuffix("。")):
