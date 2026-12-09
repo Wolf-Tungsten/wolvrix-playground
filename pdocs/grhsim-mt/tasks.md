@@ -62,7 +62,7 @@
 | M3-2a | 恢复跨计算节点传值的纯运算调度 | DPI、纯系统函数和下游组合运算按依赖顺序各执行一次 | 完成 |
 | M3-2b | 恢复提交布局分组和同事件合并 | 4,096 布局分组保留，8,192 上限能够合并同事件组，组内按 `writerOrder` 排序 | 完成 |
 | M3-2c | 移植 P22D 默认路径的单前驱与单后继计算节点合并评分 | 计算节点归属、扇出和拓扑顺序通过回归，冻结香山的调度普查和合并记录与前次一致 | 完成 |
-| M3-2d | 移植共享事件区组件并核对其余旧侧计算调度差异 | 共享组件和循环细化回归通过，记录其余默认路径差异 | 辅助组件通过，调度接入待办 |
+| M3-2d | 移植共享事件区组件并核对其余旧侧计算调度差异 | 共享组件和循环细化回归通过，记录其余默认路径差异 | 完成 |
 | M3-3a | 移植 activity model 和 execution plan 数据结构 | 带形状状态的写事件和读激活正确，场景位范围及非法 ID 回归通过 | 完成 |
 | M3-3b | 从实际发射计划构建 `analyzeExecutionPlan` | 移植的执行计划测试通过，香山 GRHB 检查点可生成执行计划 | 完成 |
 | M3-4a | 移植状态布局、布尔 lane 规划和编译器兼容 helper | 多维布局和写口解码、布尔规划、编译器探针通过回归 | 完成 |
@@ -73,12 +73,12 @@
 
 到达时再按实际发现拆分。
 
-| 阶段 | 预计任务 |
-| --- | --- |
-| M4 | `repcut` 及代价/分配模型；`clock-gate-fold`；`memory-write-coalesce`；`predicate-set`；`reg-to-mem` 重设计（设计、实现、测试各一）；打包与线程运行时；小设计多分区对拍 |
-| M5 | `tools/grhsim32` 其余工具移植；DiffTest harness 移植取入（`c53962d`）；第一阶段跑通；PGO 全流程跑通（无 CModel，D9） |
-| M6 | 8 次测速与对账；清理与文档 |
-| M7 | 语义树与 `combArrayUpdate` 支持；检查点扩展；恢复 FIRRTL 仿真断言；FIRRTL 输入跑通 |
+| 阶段 | 验收 | 状态 |
+| --- | --- | --- |
+| M4 | `repcut`、局部 pass 和打包运行时；小设计多分区对拍；[形状状态合并](M4-reg-to-mem.md) | 小设计对拍通过，香山分区内恢复 3,880 组形状状态 |
+| M5 | 原生工具、DiffTest harness、第一阶段及两阶段 PGO；[验收记录](M5-M6-acceptance.md) | SV 第一阶段及最终模型均通过 16,000 周期 DiffTest |
+| M6 | 8 次 100,000 周期 DiffTest；同 M0 对比，并清理文档 | 两轮各通过 8/8，恢复状态合并后 3.94 kcycles/s，未达 7.47 kcycles/s |
+| M7 | 语义树与 `combArrayUpdate` 支持；GRHB 扩展；FIRRTL 仿真断言及[香山整机对拍](M7-firrtl-acceptance.md) | 整机 32 线程通过 16,000 周期 DiffTest，FIRRTL 摄入及冻结模块仿真通过 |
 
 ## 进度记录
 
@@ -148,3 +148,19 @@
 - 2026-12-09 M3-3b 完成。`make grhsim32_schedule GRHSIM32_SCHEDULE_PLAN=1` 在冻结香山 GRHB 上完成 Bank、调度、`grh.verify` 和实际发射计划构建。规划耗时 12.567 秒。计划核对了 52,024 个计算组、477 个提交组、6,527 个 DPI 调用、402 个 latch 写口和 4,113 个数组写口。132 个多写口状态的 3,416 个写口按 `writerOrder` 提交。移植的计划测试还检查调用规划前后的生成源码逐字节一致。[整图日志](../../ptmp/grhsim-mt/M3-3b/xiangshan-plan-v4.log)
 
 - 2026-12-09 M3-4b 与 M3-5 完成，wolvrix 提交 `4c68bd91`。状态和数组测试覆盖 73 位叶元素的整数组、前缀和叶读写、越界、广播、掩码及不同边沿的写序。Bank 回归对拍 3,000 周期，DPI 回归覆盖同边沿返回值和输出参数。恢复 `make run_hdlbits_grhsim` 后，`make run_all_hdlbits_grhsim_tests` 在 P22D 基线使用的 HDLBits `c129edc` 上通过 162/162。三级触发器回归确认首次求值能消费 `init()` 后的输入边沿。带参数的顶层通过固定头文件名连接原有测试。共享组件和 SCC 细化辅助代码的两项回归通过，显式事件区调度接入仍待完成。[HDLBits 日志](../../ptmp/grhsim-mt/M3-hdlbits/all-3.log) [发射测试日志](../../ptmp/grhsim-mt/M4-predicate/test-2.log)
+
+- 2026-12-09 M3-2d 完成，wolvrix 提交 `94e77af6`。单终点和共享事件区、共享组件及 SCC 细化回归 3/3 通过。冻结香山检查点通过 `grh.verify`，默认调度摘要与 M3-2c 逐字节一致。[事件区验收记录](../../ptmp/grhsim-mt/status/M3-2d.md)
+
+- 2026-12-09 M4 的 RepCut 显式分区重放、代价模型、初始分配、时钟折叠、`predicate-set`、`memory-write-coalesce` 和线程打包通过集成回归，`make test_wolvrix` 126/126。两分区和四分区分别以 push 和 receiver-pull 模式与单分区对拍，各 192 个半周期。四 lane 融合冒烟的轨迹逐字节一致，记录 95 对融合边沿。`reg-to-mem` 重新设计仍在进行。[集成回归](../../ptmp/grhsim-mt/M4-package/integrated-wolvrix.log) [融合冒烟](../../ptmp/grhsim-mt/M4-package/fused-smoke.log)
+
+- 2026-12-09 M5 原生初始图已接通。小型 SV 检查点与冻结香山 GRHB 均完成六轴 HGR 导出，香山得到 302,261 个节点和 598,543 条超边。香山这次显式允许对 963 个共享相等解码组采用工作量上界。旧读回工具核对了 postcut 模型与 PGO 操作表。实际分区求解、模型构建和 DiffTest 仍待验收。[香山日志](../../ptmp/grhsim-mt/M5-initial-graph/xiangshan-v3.log) [二进制读回](../../ptmp/grhsim-mt/M5-initial-graph/verify-xiangshan.log)
+
+- 2026-12-09 完成 `reg-to-mem` 的形状状态改写及行为回归，wolvrix 提交 `a88a3b52`。切分前的香山图可恢复 4,117 个组和 107,707 个标量寄存器，改写后 `grh.verify` 通过。[M4 验收](M4-reg-to-mem.md)
+
+- 2026-12-09 M5 的全 RTL 香山 SV 第一阶段和两阶段 PGO 流程通过功能验收。最终采用六轴容量可行的 seed 2，16,000 周期 DiffTest 退休 6,896 条指令。[M5 记录](M5-M6-acceptance.md#m5-香山-sv-功能验收)
+
+- 2026-12-09 M6 的八次 100,000 周期 DiffTest 均通过，吞吐中位数 5.24 kcycles/s。最慢分区 `part_0` 的求值中位数由 51.04 µs 增至 78.23 µs。该版本的分区重放仅合并 4 组标量状态，优化后的重放及测速待验证。[M6 记录](M5-M6-acceptance.md#m6-等价与性能)
+
+- 2026-12-09 M7 的 GRHB v3、语义树分区及 FIRRTL 输入已合入外层提交 `1315d99`。优化编译的香山 FIRRTL 模型使用 32 线程跑完 16,000 周期 CoreMark DiffTest，与 SV 的退休指令、核内周期和结束 PC 一致。[M7 验收](M7-firrtl-acceptance.md)
+
+- 2026-12-09 恢复 FIRRTL 数组、语义树、混合输入和冻结模块的运行时断言，wolvrix 提交 `ce569251`。`reg-to-mem` 保留 PGO 标识的改动为 `bc167f62`。相同 seed 2 恢复形状合并后八次 DiffTest 全过，最慢分区转为 `part_26`，性能门仍待完成。[固定 seed 复测](M5-M6-acceptance.md#恢复分区内-reg-to-mem-后复测)
