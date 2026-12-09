@@ -378,6 +378,9 @@ eval():
 - **决定**：新模型**不将顶层输出锥并入 Compute**（关闭 `activityDrivenOutputs`），顶层输出端口与延迟显示参数统一在循环收敛后由 `p_output()` 基于最新状态与输入求值发布。
 - **原因**：若把 Output 锥并入 Compute，输出路径上的组合超节点将被迫保持 `sn_event = ⊤`；由于“读先于写”把它们排在寄存器写口之前，每次与顶层输出相关的寄存器（如香山每拍递增的 `difftest_step`）更新时，都会后向置位这些 `sn_event = ⊤` 节点并触发 `again = true`，直接把上升沿 1 轮收敛破坏为 2 轮。
 - **附带收益**：在 `cones.cpp` 的独立 Output 锥划分下，`p_output()` 自行计算输出组合逻辑、直接读取收敛后的状态和输入（不读取 Compute 中 `op_self_event = ∅` 的值），不会把任何 Compute 组合逻辑拉升到 `sn_event = ⊤`。
+- **前提：剥离要复制状态读口，不能只复制值。** 上一条收益只在 Output 侧拥有**自己的状态读口**时成立。把顶层输出端口、乃至延迟显示等输出效果的实参从 Compute 剥离出去，必须把它们用到的**状态读运算本身**（寄存器读、数组读口连同地址锥）及读口到使用点之间的组合锥复制进 Output 相位，由 `p_output()` 在收敛后重新读状态求值；Compute 一侧保留原读口。只剥离输出根、或只复制读口下游的值，Output 使用点仍引用 Compute 中同一个读口的 `ValueId`，被记为该 Compute 值的外部读者，生产箱照样升为 `⊤`，又因读先于写排在写口前，写口一改值就后向置位并触发 `again`，1 轮退化为 2 轮。
+  - 例：寄存器 `cnt` 的读口 `r = read(cnt)` 同时供 `cnt` 的写口（`cnt <= r + 1`）和顶层输出 `io_cnt = r`。只剥离 `io_cnt` 时，`r` 仍属 Compute 且有 Output 读者 → `r` 所在箱为 `⊤`、排在 `cnt` 写口之前 → 每个上升沿写 `cnt` 后置位该箱、`again = true`。正确做法是 Output 相位另建 `r' = read(cnt)`、`io_cnt = r'`，Compute 中的 `r` 只剩写口一个读者，`sn_event(r) = {posedge clk}`，且 `io_cnt` 读到写后状态。
+  - 实测（F58 R08）：`activityDrivenOutputs=0` 的 F58 整机检查点上，仍有 170 个 Output 与 Compute 共用的状态读（116 个寄存器读、54 个数组读），对应 170 个箱仅因 Output 升为 `⊤` 且都有后置写箱；全部种类中仅因 Output 升为 `⊤` 的箱 2,114 个。修正排在 F58 R10。
 
 ---
 
