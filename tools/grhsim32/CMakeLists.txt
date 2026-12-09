@@ -10,7 +10,9 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../wolvrix" wolvrix EXCLUDE_FRO
 
 add_executable(grhsim32_frontend frontend.cpp)
 target_link_libraries(grhsim32_frontend PRIVATE wolvrix::lib)
-add_custom_target(grhsim32_tools DEPENDS grhsim32_frontend)
+add_executable(grhsim32_checkpoint_json checkpoint_json.cpp)
+target_link_libraries(grhsim32_checkpoint_json PRIVATE wolvrix::lib)
+add_custom_target(grhsim32_tools DEPENDS grhsim32_frontend grhsim32_checkpoint_json)
 
 # TODO(M3-M5): build initial_graph, partition, replay, context, assignment_eval,
 # score, postcut_refine, pgo_calibrate, codepage and collapse_retry.

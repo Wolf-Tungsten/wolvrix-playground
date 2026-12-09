@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'scripts'
 NATIVE = ROOT / 'tools/grhsim32'
 NATIVE_BUILD = ROOT / 'ptmp/grhsim32/native-tools'
-CHECKPOINT_NAME = 'memory.json'
+CHECKPOINT_NAME = 'memory.grhb'
 MODEL_SELECTORS = ('bpu_model', 'rob_wb_meta_model', 'ssit_valid_model',
                    'dispatch_model', 'diff_rat_model')
 # TODO(M3-M5): enable downstream execution once the tools support Wolvrix IR.
@@ -1615,7 +1615,7 @@ class Pipeline:
 
     def resume_frontend(self):
         if not self.memory_checkpoint().is_file() or not (self.out / 'input.f').is_file():
-            raise ValueError('--resume requires a completed frontend checkpoint and input.f')
+            raise ValueError(f'--resume requires a completed {CHECKPOINT_NAME} and input.f')
         previous = read(self.out / 'configuration.json')
         current = self.configuration()
         operational_options = {'jobs', 'tmp_scratch', 'compile_scratch_dir'}
@@ -1829,7 +1829,7 @@ def main():
     parser.add_argument('--objcache', type=Path,
                         help='optional content-addressed object cache directory for generated partition TUs')
     parser.add_argument('--save-raw-json', action=argparse.BooleanOptionalAction, default=False,
-                        help='also write pre-MemToReg raw.json checkpoint alongside memory.json')
+                        help=f'also write pre-MemToReg raw.json checkpoint alongside {CHECKPOINT_NAME}')
     parser.add_argument('--save-partitioned-json', action=argparse.BooleanOptionalAction, default=False,
                         help='also write materialized partitioned.json checkpoint during replay+emit')
     parser.add_argument('--pch', action=argparse.BooleanOptionalAction, default=None,

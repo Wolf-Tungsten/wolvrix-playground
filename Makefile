@@ -2746,7 +2746,11 @@ build_grhsim32_frontend:
 		-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$(CC)" -DCMAKE_CXX_COMPILER="$(CXX)" \
 		$(GRHSIM32_NATIVE_CMAKE_ARGS)
 	TMPDIR="$(abspath $(GRHSIM32_NATIVE_BUILD))/tmp" $(CMAKE) \
-		--build "$(abspath $(GRHSIM32_NATIVE_BUILD))" --target grhsim32_frontend -j "$(GRHSIM32_NATIVE_JOBS)"
+		--build "$(abspath $(GRHSIM32_NATIVE_BUILD))" --target grhsim32_tools -j "$(GRHSIM32_NATIVE_JOBS)"
+
+.PHONY: grhsim32_checkpoint_json
+grhsim32_checkpoint_json: build_grhsim32_frontend
+	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_checkpoint_json" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_CHECKPOINT_JSON)"
 
 # P22D XiangShan driver and stage plans.
 XS_P22D_BPU_MODEL ?= rtl

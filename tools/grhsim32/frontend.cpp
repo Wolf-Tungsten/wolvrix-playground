@@ -1,3 +1,4 @@
+#include "core/grh_binary.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "core/wolvrix.hpp"
@@ -154,19 +155,29 @@ void applySelectedMemToReg(core::PassManager &manager, core::Design &design,
     logFrontendTiming("selected_mem_to_reg", start);
 }
 
-void checkCheckpointExtension(const fs::path &path)
+void checkCheckpointExtension(const fs::path &path, bool jsonOnly = false)
 {
-    if (path.extension() != ".json") {
-        throw std::runtime_error("unsupported checkpoint extension: " + path.string() + " (expected .json)");
+    if (path.extension() != ".json" && (jsonOnly || path.extension() != ".grhb")) {
+        throw std::runtime_error("unsupported checkpoint extension: " + path.string() +
+                                 (jsonOnly ? " (expected .json)" : " (expected .grhb or .json)"));
     }
 }
 
 void storeDesignCheckpoint(const core::Design &design, const fs::path &path, const char *top)
 {
-    checkCheckpointExtension(path);
     const auto start = TimingClock::now();
     auto pending = path;
     pending += ".pending";
+    if (path.extension() == ".grhb") {
+        const auto *graph = design.findGraph(top);
+        if (!graph) {
+            throw std::runtime_error("checkpoint top graph not found: " + std::string(top));
+        }
+        wolvrix::lib::store::storeDesignBinaryFile(design, pending, std::span(&graph, 1));
+        fs::rename(pending, path);
+        logFrontendTiming("store_grhb", start);
+        return;
+    }
     core::StoreOptions options;
     options.outputFilename = pending.string();
     options.topOverrides = {top};
@@ -187,9 +198,10 @@ int main(int argc, char **argv)
     try {
         if (argc < 4) {
             throw std::runtime_error(
-                "usage: grhsim32_frontend checkpoint.json top "
+                "usage: grhsim32_frontend checkpoint.grhb top "
                 "[--save-raw-json raw.json] [--mem-to-reg list.txt row_limit] -- [slang arguments...]\n"
-                "   or: grhsim32_frontend checkpoint.json top [slang arguments...]");
+                "   or: grhsim32_frontend checkpoint.grhb top [slang arguments...]\n"
+                "       use a .json checkpoint name for JSON output");
         }
         const fs::path checkpoint(argv[1]);
         checkCheckpointExtension(checkpoint);
@@ -205,7 +217,7 @@ int main(int argc, char **argv)
                 const std::string_view flag(*arg);
                 if (flag == "--save-raw-json" && sep - arg >= 2) {
                     rawJson = *++arg;
-                    checkCheckpointExtension(*rawJson);
+                    checkCheckpointExtension(*rawJson, true);
                 } else if (flag == "--mem-to-reg" && sep - arg >= 3) {
                     memListPath = *++arg;
                     memRowLimit = *++arg;
