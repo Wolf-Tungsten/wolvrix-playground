@@ -221,7 +221,7 @@ Counters validatePlan(const core::Graph &graph, const Plan &plan, const core::Se
         counts["masked_writes"] += masked;
         counts["broadcast_writes"] += fill;
     }
-    checkPlan(plan.orderedWritesByState.size() == multiwriterStates, "ordered write state count differs from GRH");
+    checkPlan(plan.orderedWritesByState.size() <= multiwriterStates, "ordered write state count exceeds GRH");
     std::unordered_set<std::string_view> orderedStates;
     for (const auto &group : plan.orderedWritesByState) {
         checkPlan(group.size() > 1 && writes.contains(group.front()), "invalid ordered write group");
@@ -238,6 +238,19 @@ Counters validatePlan(const core::Graph &graph, const Plan &plan, const core::Se
         }
         counts["ordered_writes"] += group.size();
     }
+    for (const auto &write : plan.writes) {
+        if (writersPerState.at(write.state) < 2 || orderedStates.contains(write.state)) {
+            continue;
+        }
+        const auto type = grh::stateLogicalType(graph, graph.findOperation(write.state));
+        const bool staticLeaf = write.memory && !write.broadcast && write.rowCount == 1 &&
+            write.indices.size() == type.shape.size() && std::ranges::all_of(write.indices, [&](auto index) {
+                const auto def = graph.valueDef(index);
+                return def.valid() && graph.opKind(def) == op::constant;
+            });
+        checkPlan(staticLeaf, "multi-writer state requires an ordered group unless all writes select static leaf rows");
+    }
+    counts["static_row_write_states"] = multiwriterStates - orderedStates.size();
 
     checkPlan(plan.states.size() == inventory.at("scalar_registers") +
                   inventory.at("shaped_registers") + inventory.at("latches"),
@@ -361,10 +374,12 @@ int main(int argc, char **argv)
             std::cerr << '[' << tag << "] " << message << '\n';
         };
 
-        transform::AccumulateSinkOptions sink;
-        sink.mode = transform::AccumulateSinkOptions::Mode::Bank;
-        sink.path = top;
-        manager.addPass(std::make_unique<transform::AccumulateSinkPass>(sink));
+        if (!graph->semanticTree()) {
+            transform::AccumulateSinkOptions sink;
+            sink.mode = transform::AccumulateSinkOptions::Mode::Bank;
+            sink.path = top;
+            manager.addPass(std::make_unique<transform::AccumulateSinkPass>(sink));
+        }
 
         transform::ActivityScheduleOptions schedule;
         schedule.path = top;
