@@ -8,9 +8,11 @@ F58_EVENT_BASELINE ?=
 F58_EFFECT_CENSUS ?= 0
 F58_VERIFY_EVENTS ?= 0
 F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT ?= 2
+F58_LEGACY_VERIFIER_REPORT ?= 0
 
 .PHONY: f58_event_census f58_compare_event_census f58_effect_census_micros f58_verify_events_micros
 f58_event_census: private GRHSIM_PARTITION_WORK = $(abspath $(F58_EVENT_OUTPUT))
+f58_event_census: private f58_event_structure = $(if $(filter event-two-layer,$(GRHSIM_PARTITION_MODE)),,1)
 f58_event_census:
 	@test -n "$(F58_EVENT_INPUT)" && test -s "$(F58_EVENT_INPUT)" && test -n "$(F58_EVENT_TOP)" \
 		|| { printf '%s\n' 'Set F58_EVENT_INPUT to a simplify checkpoint and F58_EVENT_TOP to its top.' >&2; exit 2; }
@@ -18,21 +20,26 @@ f58_event_census:
 		case "$(F58_EVENT_CENSUS)" in 0|1) ;; *) printf '%s\n' 'F58_EVENT_CENSUS must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_EFFECT_CENSUS)" in 0|1) ;; *) printf '%s\n' 'F58_EFFECT_CENSUS must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_VERIFY_EVENTS)" in 0|1) ;; *) printf '%s\n' 'F58_VERIFY_EVENTS must be 0 or 1.' >&2; exit 2 ;; esac; \
+		case "$(F58_LEGACY_VERIFIER_REPORT)" in 0|1) ;; *) printf '%s\n' 'F58_LEGACY_VERIFIER_REPORT must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_EVENT_CANONICAL_ROOTS):$(F58_EVENT_CENSUS)" in 0:0|0:1|1:1) ;; \
 			*) printf '%s\n' 'F58_EVENT_CANONICAL_ROOTS must be 0 or 1 and requires F58_EVENT_CENSUS=1 when enabled.' >&2; exit 2 ;; esac; \
-		mkdir -p "$$out/tmp" "$$out/structure"; \
+		mkdir -p "$$out/tmp"; \
 		exec 9>"$$out/replay.lock"; flock -n 9; \
 		printf 'pending\n' > "$$out/exit-status"; \
-		: > "$$out/structure/phases.tsv"; \
+		if [[ "$(f58_event_structure)" == 1 ]]; then \
+			mkdir -p "$$out/structure"; : > "$$out/structure/phases.tsv"; \
+		fi; \
 		command=(systemd-run --user --scope -p MemoryMax=96G -p MemorySwapMax=0 -p OOMPolicy=continue \
 			bash "$(REPO_ROOT)/scripts/f56/grhsim-scope.sh" "$$out" env LC_ALL=C \
 			$(if $(filter 1,$(F58_EVENT_CANONICAL_ROOTS) $(F58_EFFECT_CENSUS)),GRHSIM_TRACK_PROVENANCE=1) \
-			WOLVRIX_GRHSIM_STRUCTURE_PHASES="$$out/structure/phases.tsv" $(GRHSIM_RUN_PARTITION) run \
+			$(if $(f58_event_structure),WOLVRIX_GRHSIM_STRUCTURE_PHASES="$$out/structure/phases.tsv") \
+			$(GRHSIM_RUN_PARTITION) run \
 			--input "$(abspath $(F58_EVENT_INPUT))" --top "$(F58_EVENT_TOP)" --output "$$out" \
-			--structure-output "$$out/structure" \
+			$(if $(f58_event_structure),--structure-output "$$out/structure") \
 			$(if $(filter 1,$(F58_EVENT_CENSUS)),--event-census-output "$$out/event-census.json") \
 			$(if $(filter 1,$(F58_EVENT_CANONICAL_ROOTS)),--event-census-canonical-roots) \
 			$(if $(filter 1,$(F58_EFFECT_CENSUS)),--effect-census-output "$$out/effect-census.json") \
+			$(if $(filter 1,$(F58_LEGACY_VERIFIER_REPORT)),--legacy-verifier-report "$$out/legacy-verifier.json") \
 			$(if $(filter 1,$(F58_VERIFY_EVENTS)),--verify-events \
 				$(if $(strip $(F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT)),--verify-events-diagnostic-limit "$(F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT)"))); \
 		ulimit -c 0; printf '%q ' "$${command[@]}" > "$$out/command.txt"; printf '\n' >> "$$out/command.txt"; \

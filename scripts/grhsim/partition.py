@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+from collections import Counter
 from contextlib import nullcontext
 import json
 import os
@@ -21,6 +22,8 @@ MODEL = "model.json"
 TIMING = "timing.json"
 DUPLICATE_DECISIONS = "duplicate-decisions.csv"
 STEPS = ("cones", "coarsen", "merge", "duplicate", "order", "verify", "stats")
+EVENT_TWO_LAYER_MODE = "event-two-layer"
+EVENT_TWO_LAYER_STEPS = ("cones", "coarsen", "merge", "verify-events", "stats")
 DEFAULT_CAPACITY = 12288
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack", "semantic")
@@ -62,14 +65,16 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                exact_wake_sources=False, duplicate_epsilon=None,
                duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=(), input_stats_args=(),
-               verify_events=False, verify_events_diagnostic_limit=None):
+               verify_events=False, verify_events_diagnostic_limit=None, legacy_verifier_report=None):
+    event_two_layer = partition_mode == EVENT_TWO_LAYER_MODE
+    selected_steps = EVENT_TWO_LAYER_STEPS if event_two_layer else STEPS
     if duplicate_epsilon is None:
         duplicate_epsilon = os.environ.get("GRHSIM_PARTITION_DUPLICATE_EPSILON") or None
     duplicate_max_members = os.environ.get("GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS")
     if duplicate_decisions is None:
         duplicate_decisions = os.environ.get("GRHSIM_PARTITION_DUPLICATE_DECISIONS") == "1"
     if activity_driven_outputs is None:
-        activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS
+        activity_driven_outputs = DEFAULT_ACTIVITY_DRIVEN_OUTPUTS and not event_two_layer
     if same_activity is None:
         same_activity = os.environ.get("GRHSIM_PARTITION_SAME_ACTIVITY", "1") == "1"
     exact_wake_sources = exact_wake_sources or os.environ.get("GRHSIM_PARTITION_EXACT_WAKE_SOURCES") == "1"
@@ -95,7 +100,7 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
-            if partition_mode != "pack":
+            if partition_mode not in ("pack", EVENT_TWO_LAYER_MODE):
                 guide_args = [f"-top={top}"]
                 guide_source = os.environ.get("GRHSIM_GUIDE_SOURCE")
                 if guide_source:
@@ -106,7 +111,7 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                 simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args)
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
-                for name in STEPS:
+                for name in selected_steps:
                     pass_name = "grhsim-partition-" + name
                     args = [f"-top={top}", f"-threads={threads}"]
                     if in_memory:
@@ -142,7 +147,11 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                         if cross_node_values:
                             args.append("-cross-node-values")
                         args.extend(stats_args)
-                    simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
+                    if name == "verify-events":
+                        verify_event_schedule(session, passes, top, threads, verify_events_diagnostic_limit,
+                                              in_memory=in_memory, checkpoint=work / CHECKPOINT if checkpoint else None)
+                    else:
+                        simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
                     if name == "cones" and input_stats_args:
                         simplify.run_pass(session, passes, simplify.STATS_PASS, simplify.DESIGN, threads,
                                           [f"-top={top}", f"-threads={threads}",
@@ -157,8 +166,10 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                 (work / CHECKPOINT).replace(output / CHECKPOINT)
                 timing["checkpoint"] = str(output / CHECKPOINT)
             (work / MODEL).replace(output / MODEL)
-            if verify_events:
+            if verify_events and not event_two_layer:
                 verify_event_schedule(session, passes, top, threads, verify_events_diagnostic_limit)
+            if legacy_verifier_report is not None:
+                write_legacy_verifier_report(session, top, threads, in_memory, legacy_verifier_report)
             timing["success"] = True
     except Exception as error:
         timing["error"] = str(error)
@@ -170,28 +181,58 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
     return timing
 
 
-def verify_event_schedule(session, steps, top, threads, diagnostic_limit):
+def verifier_diagnostics(session, name, args):
+    print_level = session.diagnostics_print_min_level
+    raise_level = session.diagnostics_raise_min_level
+    session.diagnostics_print_min_level = "none"
+    session.diagnostics_raise_min_level = "none"
+    try:
+        return session.run_pass(name, design=simplify.DESIGN, args=args)
+    finally:
+        session.diagnostics_print_min_level = print_level
+        session.diagnostics_raise_min_level = raise_level
+
+
+def verify_event_schedule(session, steps, top, threads, diagnostic_limit, *, in_memory=False, checkpoint=None):
     name = "grhsim-partition-verify-events"
     args = [f"-top={top}", f"-threads={threads}"]
+    if in_memory:
+        args.append("-in-memory")
+    if checkpoint is not None:
+        args.append(f"-checkpoint={checkpoint}")
     if diagnostic_limit is not None:
         args.append(f"-diagnostic-limit={diagnostic_limit}")
 
     def check():
-        print_level = session.diagnostics_print_min_level
-        raise_level = session.diagnostics_raise_min_level
-        session.diagnostics_print_min_level = "none"
-        session.diagnostics_raise_min_level = "none"
-        try:
-            diagnostics = session.run_pass(name, design=simplify.DESIGN, args=args)
-        finally:
-            session.diagnostics_print_min_level = print_level
-            session.diagnostics_raise_min_level = raise_level
-        for diagnostic in diagnostics:
+        for diagnostic in verifier_diagnostics(session, name, args):
             print(diagnostic["text"], file=sys.stderr)
         sys.stderr.flush()
         simplify.require_success(session, name)
 
     simplify.measure(steps, name, threads, check)
+
+
+def write_legacy_verifier_report(session, top, threads, in_memory, output):
+    name = "grhsim-partition-verify"
+    args = [f"-top={top}", f"-threads={threads}"]
+    if in_memory:
+        args.append("-in-memory")
+    diagnostics = verifier_diagnostics(session, name, args)
+    counts = Counter()
+    examples = {}
+    for diagnostic in diagnostics:
+        if diagnostic["kind"] != "error":
+            continue
+        message = diagnostic["message"]
+        category, separator, _ = message.partition(":")
+        if not separator:
+            category = "other"
+        counts[category] += 1
+        examples.setdefault(category, message)
+    result = {"pass": name, "success": session.history()[-1]["success"], "errors": sum(counts.values()),
+              "counts": dict(sorted(counts.items())), "examples": examples}
+    simplify.write_json(output, result)
+    print(f"{name}: {result['errors']} errors, report {output}", flush=True)
 
 
 def run_case(source, top, output, threads, capacity, oracle, **partition_options):
@@ -277,8 +318,12 @@ def check_determinism(sources, args):
             with simplify.wolvrix.Session() as session:
                 replay = output / "replay.json"
                 simplify.read_input(session, paths[0], runs[0]["partition"]["top"])
-                simplify.run_pass(session, [], "grhsim-partition-verify", simplify.DESIGN, args.threads,
-                                [f"-threads={args.threads}", f"-checkpoint={replay}"])
+                if args.partition_mode == EVENT_TWO_LAYER_MODE:
+                    verify_event_schedule(session, [], runs[0]["partition"]["top"], args.threads, None,
+                                          checkpoint=replay)
+                else:
+                    simplify.run_pass(session, [], "grhsim-partition-verify", simplify.DESIGN, args.threads,
+                                      [f"-threads={args.threads}", f"-checkpoint={replay}"])
                 replay_identical = replay.read_bytes() == data[0]
             identical = identical and replay_identical
         else:
@@ -296,7 +341,7 @@ def main():
     parser.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
     parser.add_argument("--fixed-cost", type=int, default=0)
     parser.add_argument("--boundary-cost", type=int)
-    parser.add_argument("--partition-mode", choices=PARTITION_MODES)
+    parser.add_argument("--partition-mode", choices=(*PARTITION_MODES, EVENT_TWO_LAYER_MODE))
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
@@ -331,6 +376,8 @@ def main():
                                  help="check the completed schedule against the F57 event rules")
             command.add_argument("--verify-events-diagnostic-limit", type=int,
                                  help="limit printed samples per event violation reason")
+            command.add_argument("--legacy-verifier-report", type=Path,
+                                 help="write counts and examples from the legacy partition verifier")
         elif name == "suite":
             inputs = command.add_mutually_exclusive_group(required=True)
             inputs.add_argument("--inputs", type=Path, nargs="+")
@@ -357,8 +404,9 @@ def main():
         if args.event_census_canonical_roots and args.event_census_output is None:
             parser.error("--event-census-canonical-roots requires --event-census-output")
         if (args.verify_events_diagnostic_limit is not None and
-                (not args.verify_events or args.verify_events_diagnostic_limit < 0)):
-            parser.error("--verify-events-diagnostic-limit requires --verify-events and a nonnegative limit")
+                (args.verify_events_diagnostic_limit < 0 or
+                 not (args.verify_events or args.partition_mode == EVENT_TWO_LAYER_MODE))):
+            parser.error("--verify-events-diagnostic-limit requires event verification and a nonnegative limit")
         stats_args = [f"-structure-output={args.structure_output.resolve()}"] if args.structure_output else []
         input_stats_args = (["-event-census-only", f"-event-census-output={args.event_census_output.resolve()}"]
                             if args.event_census_output else [])
@@ -372,7 +420,8 @@ def main():
                    duplicate_epsilon=args.duplicate_epsilon, duplicate_decisions=args.duplicate_decisions,
                    activity_driven_outputs=args.activity_driven_outputs, stats_args=stats_args,
                    input_stats_args=input_stats_args, verify_events=args.verify_events,
-                   verify_events_diagnostic_limit=args.verify_events_diagnostic_limit, **args.partition_options)
+                   verify_events_diagnostic_limit=args.verify_events_diagnostic_limit,
+                   legacy_verifier_report=args.legacy_verifier_report, **args.partition_options)
         return 0
     sources = args.inputs or sorted(args.dut_dir.glob("dut_*.v"))
     if not sources:
