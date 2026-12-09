@@ -6,6 +6,7 @@ F58_EVENT_CENSUS ?= 1
 F58_EVENT_CANONICAL_ROOTS ?= 0
 F58_EVENT_BASELINE ?=
 F58_EFFECT_CENSUS ?= 0
+F58_SEMANTIC_OWNERSHIP ?= 0
 F58_VERIFY_EVENTS ?= 0
 F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT ?= 2
 F58_LEGACY_VERIFIER_REPORT ?= 0
@@ -19,6 +20,7 @@ f58_event_census:
 	@set -eu; out="$(abspath $(F58_EVENT_OUTPUT))"; \
 		case "$(F58_EVENT_CENSUS)" in 0|1) ;; *) printf '%s\n' 'F58_EVENT_CENSUS must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_EFFECT_CENSUS)" in 0|1) ;; *) printf '%s\n' 'F58_EFFECT_CENSUS must be 0 or 1.' >&2; exit 2 ;; esac; \
+		case "$(F58_SEMANTIC_OWNERSHIP)" in 0|1) ;; *) printf '%s\n' 'F58_SEMANTIC_OWNERSHIP must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_VERIFY_EVENTS)" in 0|1) ;; *) printf '%s\n' 'F58_VERIFY_EVENTS must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_LEGACY_VERIFIER_REPORT)" in 0|1) ;; *) printf '%s\n' 'F58_LEGACY_VERIFIER_REPORT must be 0 or 1.' >&2; exit 2 ;; esac; \
 		case "$(F58_EVENT_CANONICAL_ROOTS):$(F58_EVENT_CENSUS)" in 0:0|0:1|1:1) ;; \
@@ -39,6 +41,7 @@ f58_event_census:
 			$(if $(filter 1,$(F58_EVENT_CENSUS)),--event-census-output "$$out/event-census.json") \
 			$(if $(filter 1,$(F58_EVENT_CANONICAL_ROOTS)),--event-census-canonical-roots) \
 			$(if $(filter 1,$(F58_EFFECT_CENSUS)),--effect-census-output "$$out/effect-census.json") \
+			$(if $(filter 1,$(F58_SEMANTIC_OWNERSHIP)),--semantic-ownership-output "$$out/semantic-ownership.tsv") \
 			$(if $(filter 1,$(F58_LEGACY_VERIFIER_REPORT)),--legacy-verifier-report "$$out/legacy-verifier.json") \
 			$(if $(filter 1,$(F58_VERIFY_EVENTS)),--verify-events \
 				$(if $(strip $(F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT)),--verify-events-diagnostic-limit "$(F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT)"))); \

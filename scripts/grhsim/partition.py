@@ -65,8 +65,11 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                exact_wake_sources=False, duplicate_epsilon=None,
                duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=(), input_stats_args=(),
-               verify_events=False, verify_events_diagnostic_limit=None, legacy_verifier_report=None):
+               verify_events=False, verify_events_diagnostic_limit=None, legacy_verifier_report=None,
+               semantic_ownership_output=None):
     event_two_layer = partition_mode == EVENT_TWO_LAYER_MODE
+    if semantic_ownership_output is not None and not event_two_layer:
+        raise ValueError("semantic ownership output requires event-two-layer partition mode")
     selected_steps = EVENT_TWO_LAYER_STEPS if event_two_layer else STEPS
     if duplicate_epsilon is None:
         duplicate_epsilon = os.environ.get("GRHSIM_PARTITION_DUPLICATE_EPSILON") or None
@@ -126,6 +129,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                             exact_wake_sources=exact_wake_sources,
                             same_activity=same_activity, split_activity=split_activity,
                             split_activity_min_members=split_activity_min_members))
+                        if semantic_ownership_output is not None:
+                            args.append(f"-semantic-ownership-output={semantic_ownership_output.resolve()}")
                         if same_source_adjacent:
                             args.append("-same-source-adjacent")
                         if topo_min_cut:
@@ -372,6 +377,8 @@ def main():
                                  help="group census detectors by edge kind and value-preserving SSA root")
             command.add_argument("--effect-census-output", type=Path,
                                  help="write the read-only effect aggregation and contraction census")
+            command.add_argument("--semantic-ownership-output", type=Path,
+                                 help="write first-layer Compute ownership in event-two-layer mode")
             command.add_argument("--verify-events", action="store_true",
                                  help="check the completed schedule against the F57 event rules")
             command.add_argument("--verify-events-diagnostic-limit", type=int,
@@ -401,6 +408,8 @@ def main():
         "split_activity_min_members": args.split_activity_min_members,
     }
     if args.command == "run":
+        if args.semantic_ownership_output is not None and args.partition_mode != EVENT_TWO_LAYER_MODE:
+            parser.error("--semantic-ownership-output requires --partition-mode event-two-layer")
         if args.event_census_canonical_roots and args.event_census_output is None:
             parser.error("--event-census-canonical-roots requires --event-census-output")
         if (args.verify_events_diagnostic_limit is not None and
@@ -421,7 +430,8 @@ def main():
                    activity_driven_outputs=args.activity_driven_outputs, stats_args=stats_args,
                    input_stats_args=input_stats_args, verify_events=args.verify_events,
                    verify_events_diagnostic_limit=args.verify_events_diagnostic_limit,
-                   legacy_verifier_report=args.legacy_verifier_report, **args.partition_options)
+                   legacy_verifier_report=args.legacy_verifier_report,
+                   semantic_ownership_output=args.semantic_ownership_output, **args.partition_options)
         return 0
     sources = args.inputs or sorted(args.dut_dir.glob("dut_*.v"))
     if not sources:

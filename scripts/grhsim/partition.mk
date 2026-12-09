@@ -84,3 +84,20 @@ test_grhsim_partition_firrtl: build_grhsim_partition
 	@set -o pipefail; $(GRHSIM_RUN_PARTITION) suite --inputs $(foreach file,$(GRHSIM_FIRRTL_FIXTURES),"$(file)") \
 		--oracle "$(GRHSIM_PARTITION_ORACLE)" --output "$(GRHSIM_PARTITION_WORK)/partition-firrtl" \
 		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-grhsim-partition-firrtl.log"
+
+GRHSIM_OWNERSHIP_LEFT ?=
+GRHSIM_OWNERSHIP_RIGHT ?=
+GRHSIM_OWNERSHIP_EXAMPLES ?= 5
+
+.PHONY: compare_grhsim_semantic_ownership test_grhsim_semantic_ownership_compare
+compare_grhsim_semantic_ownership:
+	@test -n "$(GRHSIM_OWNERSHIP_LEFT)" && test -n "$(GRHSIM_OWNERSHIP_RIGHT)" \
+		|| { printf '%s\n' 'Set GRHSIM_OWNERSHIP_LEFT and GRHSIM_OWNERSHIP_RIGHT to ownership sidecars.' >&2; exit 2; }
+	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) "$(REPO_ROOT)/scripts/grhsim/compare_semantic_ownership.py" \
+		--examples "$(GRHSIM_OWNERSHIP_EXAMPLES)" -- "$(GRHSIM_OWNERSHIP_LEFT)" "$(GRHSIM_OWNERSHIP_RIGHT)"
+
+test_grhsim_semantic_ownership_compare:
+	@mkdir -p "$(GRHSIM_PARTITION_WORK)/tmp"
+	@set -o pipefail; TMPDIR="$(abspath $(GRHSIM_PARTITION_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
+		$(PYTHON) -m unittest discover -s "$(REPO_ROOT)/scripts/grhsim" -p 'test_compare_semantic_ownership.py' -v \
+		2>&1 | tee "$(GRHSIM_PARTITION_WORK)/test-grhsim-semantic-ownership-compare.log"
