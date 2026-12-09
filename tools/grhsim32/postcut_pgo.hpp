@@ -27,6 +27,11 @@ inline constexpr char kProfileMagic[16] = {
 inline constexpr char kProfileMagicV2[16] = {
     'G', 'R', 'H', 'S', 'I', 'M', '_', 'P', 'G', 'O', 'P', '_', 'V', '2', '\0', '\0'};
 
+inline constexpr char kProfileMagicV3[16] = {
+    'G', 'R', 'H', 'S', 'I', 'M', '_', 'P', 'G', 'O', 'P', '_', 'V', '3', '\0', '\0'};
+
+inline constexpr uint32_t kBucketRateQ14Scale = 16384u;
+
 inline uint64_t fnv1a64(std::string_view sv) noexcept
 {
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -174,6 +179,31 @@ struct PgoProfileData
     // Optional V2 extensions (per-call-site DPI timing + clean uninstrumented Stage-1 partition timing flag)
     bool hasCleanPartTiming = false;
     std::vector<MappedDpiSample> dpiSamples;
+    // Optional V3 steady-state multi-bucket / multi-workload extensions (for barrier_slack reduction)
+    uint32_t numWorkloads = 0;
+    uint32_t numBuckets = 0;
+    uint32_t numRateProfiles = 0;
+    std::vector<uint8_t> bucketWorkloadIds;     // size == numBuckets
+    std::vector<uint64_t> bucketCycles;         // size == numBuckets
+    std::vector<double> bucketWeights;          // size == numBuckets, sum == 1.0
+    std::vector<uint16_t> bucketRateTableQ14;   // size == numRateProfiles * numBuckets (16384 == 1.0 fire/cycle)
+    std::vector<uint32_t> opBucketProfileIdx;   // size == opSamples.size(), each < numRateProfiles
+    std::vector<uint32_t> valBucketProfileIdx;  // size == valSliceSamples.size(), each < numRateProfiles
+    std::vector<double> dpiBucketMs;            // size == dpiSamples.size() * numBuckets (scaled to sampledCycles)
+
+    double opBucketRate(std::size_t opIdx, uint32_t b) const noexcept
+    {
+        const std::size_t pIdx = opBucketProfileIdx[opIdx];
+        return static_cast<double>(bucketRateTableQ14[pIdx * numBuckets + b]) /
+               static_cast<double>(kBucketRateQ14Scale);
+    }
+
+    double valBucketRate(std::size_t valIdx, uint32_t b) const noexcept
+    {
+        const std::size_t pIdx = valBucketProfileIdx[valIdx];
+        return static_cast<double>(bucketRateTableQ14[pIdx * numBuckets + b]) /
+               static_cast<double>(kBucketRateQ14Scale);
+    }
 };
 
 inline void writePgoProfile(const PgoProfileData &prof, const std::filesystem::path &path)
@@ -182,8 +212,9 @@ inline void writePgoProfile(const PgoProfileData &prof, const std::filesystem::p
         std::filesystem::create_directories(path.parent_path());
     std::ofstream os(path, std::ios::binary | std::ios::trunc);
     if (!os) throw std::runtime_error("cannot open PGO profile for write: " + path.string());
-    const bool isV2 = prof.hasCleanPartTiming || !prof.dpiSamples.empty();
-    os.write(isV2 ? kProfileMagicV2 : kProfileMagic, sizeof(kProfileMagic));
+    const bool isV3 = (prof.numBuckets >= 2);
+    const bool isV2 = isV3 || prof.hasCleanPartTiming || !prof.dpiSamples.empty();
+    os.write(isV3 ? kProfileMagicV3 : (isV2 ? kProfileMagicV2 : kProfileMagic), sizeof(kProfileMagic));
     postcut::detail_io::writePod(os, prof.warmupCycles);
     postcut::detail_io::writePod(os, prof.sampledCycles);
     postcut::detail_io::writePod(os, prof.partEvalMs);
@@ -197,6 +228,19 @@ inline void writePgoProfile(const PgoProfileData &prof, const std::filesystem::p
         postcut::detail_io::writePod(os, cleanFlag);
         postcut::detail_io::writeVec(os, prof.dpiSamples);
     }
+    if (isV3)
+    {
+        postcut::detail_io::writePod(os, prof.numWorkloads);
+        postcut::detail_io::writePod(os, prof.numBuckets);
+        postcut::detail_io::writePod(os, prof.numRateProfiles);
+        postcut::detail_io::writeVec(os, prof.bucketWorkloadIds);
+        postcut::detail_io::writeVec(os, prof.bucketCycles);
+        postcut::detail_io::writeVec(os, prof.bucketWeights);
+        postcut::detail_io::writeVec(os, prof.bucketRateTableQ14);
+        postcut::detail_io::writeVec(os, prof.opBucketProfileIdx);
+        postcut::detail_io::writeVec(os, prof.valBucketProfileIdx);
+        postcut::detail_io::writeVec(os, prof.dpiBucketMs);
+    }
     if (!os) throw std::runtime_error("failed writing PGO profile: " + path.string());
 }
 
@@ -208,7 +252,8 @@ inline PgoProfileData readPgoProfile(const std::filesystem::path &path)
     is.read(magic, sizeof(magic));
     const bool isV1 = is && (std::memcmp(magic, kProfileMagic, sizeof(kProfileMagic)) == 0);
     const bool isV2 = is && (std::memcmp(magic, kProfileMagicV2, sizeof(kProfileMagicV2)) == 0);
-    if (!isV1 && !isV2)
+    const bool isV3 = is && (std::memcmp(magic, kProfileMagicV3, sizeof(kProfileMagicV3)) == 0);
+    if (!isV1 && !isV2 && !isV3)
         throw std::runtime_error("invalid PGO profile magic: " + path.string());
     PgoProfileData prof;
     prof.warmupCycles = postcut::detail_io::readPod<uint64_t>(is);
@@ -218,11 +263,47 @@ inline PgoProfileData readPgoProfile(const std::filesystem::path &path)
     prof.partUpdatePushMs = postcut::detail_io::readPod<std::array<double, postcut::kMaxParts>>(is);
     postcut::detail_io::readVec(is, prof.opSamples);
     postcut::detail_io::readVec(is, prof.valSliceSamples);
-    if (isV2)
+    if (isV2 || isV3)
     {
         const uint8_t cleanFlag = postcut::detail_io::readPod<uint8_t>(is);
         prof.hasCleanPartTiming = (cleanFlag != 0u);
         postcut::detail_io::readVec(is, prof.dpiSamples);
+    }
+    if (isV3)
+    {
+        prof.numWorkloads = postcut::detail_io::readPod<uint32_t>(is);
+        prof.numBuckets = postcut::detail_io::readPod<uint32_t>(is);
+        prof.numRateProfiles = postcut::detail_io::readPod<uint32_t>(is);
+        if (prof.numBuckets < 2 || prof.numBuckets > 32 || prof.numWorkloads == 0 || prof.numWorkloads > prof.numBuckets)
+            throw std::runtime_error("invalid V3 bucket dimensions in PGO profile: " + path.string());
+        postcut::detail_io::readVec(is, prof.bucketWorkloadIds);
+        postcut::detail_io::readVec(is, prof.bucketCycles);
+        postcut::detail_io::readVec(is, prof.bucketWeights);
+        postcut::detail_io::readVec(is, prof.bucketRateTableQ14);
+        postcut::detail_io::readVec(is, prof.opBucketProfileIdx);
+        postcut::detail_io::readVec(is, prof.valBucketProfileIdx);
+        postcut::detail_io::readVec(is, prof.dpiBucketMs);
+        const std::size_t b = prof.numBuckets;
+        if (prof.bucketWorkloadIds.size() != b ||
+            prof.bucketCycles.size() != b ||
+            prof.bucketWeights.size() != b ||
+            prof.bucketRateTableQ14.size() != static_cast<std::size_t>(prof.numRateProfiles) * b ||
+            prof.opBucketProfileIdx.size() != prof.opSamples.size() ||
+            prof.valBucketProfileIdx.size() != prof.valSliceSamples.size() ||
+            prof.dpiBucketMs.size() != prof.dpiSamples.size() * b)
+        {
+            throw std::runtime_error("mismatched V3 bucket vector sizes in PGO profile: " + path.string());
+        }
+        for (uint32_t pIdx : prof.opBucketProfileIdx)
+        {
+            if (pIdx >= prof.numRateProfiles)
+                throw std::runtime_error("out-of-range opBucketProfileIdx in V3 PGO profile: " + path.string());
+        }
+        for (uint32_t pIdx : prof.valBucketProfileIdx)
+        {
+            if (pIdx >= prof.numRateProfiles)
+                throw std::runtime_error("out-of-range valBucketProfileIdx in V3 PGO profile: " + path.string());
+        }
     }
     return prof;
 }

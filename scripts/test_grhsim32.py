@@ -966,6 +966,7 @@ class CleanFlowTests(unittest.TestCase):
         self.assertEqual(len(p22d['pgo_extra_images']), 1)
         self.assertTrue(p22d['pgo_extra_images'][0].endswith('/ready-to-run/linux.bin'))
         self.assertAlmostEqual(p22d['pgo_envelope_floor'], 0.70)
+        self.assertEqual(p22d['pgo_buckets'], 32)
         self.assertTrue(p22d['output'].endswith('/build/xs/grhsim32-p22d'))
         self.assertTrue(p22d['objcache'].endswith('/build/xs/grhsim32-p22d-objcache'))
         opts = p22d['config']['options']
@@ -1032,11 +1033,13 @@ class CleanFlowTests(unittest.TestCase):
              'XS_P22D_P2_SEEDS=12',
              'XS_P22D_EXTRA_IMAGES=',
              'XS_P22D_ENVELOPE_FLOOR=0.80',
+             'XS_P22D_BUCKETS=16',
              'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
             cwd=flow.ROOT, text=True))
         self.assertEqual(seeds_plan['pgo_p2_seeds'], 12)
         self.assertEqual(seeds_plan['pgo_extra_images'], [])
         self.assertAlmostEqual(seeds_plan['pgo_envelope_floor'], 0.80)
+        self.assertEqual(seeds_plan['pgo_buckets'], 16)
 
         build_dry = subprocess.check_output(
             ['make', '--no-print-directory', '-n', 'xs_grhsim_p22d_build',
@@ -1338,6 +1341,79 @@ class CleanFlowTests(unittest.TestCase):
             bad_floor.pgo_envelope_floor = 0.0
             with self.assertRaisesRegex(ValueError, '--pgo-envelope-floor'):
                 flow.Pipeline(bad_floor)
+            bad_buck = arguments(root / 'bad_buck')
+            bad_buck.postcut_refine = True
+            bad_buck.pgo_calibrate = True
+            bad_buck.pgo_buckets = 64
+            with self.assertRaisesRegex(ValueError, '--pgo-buckets'):
+                flow.Pipeline(bad_buck)
+
+            # Test PGORAW_3 multi-bucket dump -> GRHSIM_PGOP_V3 lossless multi-workload concatenation
+            def write_raw_v3(path: Path, sampled: int, b_cycles: list[int], bit0_b: list[int], bit1_b: list[int],
+                             guard0_b: list[int], dpi_ms_b: list[float]):
+                nb_k = len(b_cycles)
+                with path.open('wb') as fp:
+                    fp.write(probe.PGO_RAW_MAGIC_V3)
+                    fp.write(struct.pack('<QQ', 1000, sampled))
+                    fp.write(struct.pack('<32d', *[float(i + 1) for i in range(32)]))
+                    fp.write(struct.pack('<32d', *[0.1 for _ in range(32)]))
+                    fp.write(struct.pack('<32d', *[0.2 for _ in range(32)]))
+                    fp.write(struct.pack('<d', 2.0e6))
+                    fp.write(struct.pack('<I', nb_k))
+                    fp.write(struct.pack(f'<{nb_k}Q', *b_cycles))
+                    for entry in manifest['parts']:
+                        nb = entry['num_compute_bits']
+                        ng = entry['num_commit_guards']
+                        nd = entry['num_dpi_sites']
+                        c_arr = [0] * (nb_k * nb)
+                        g_arr = [0] * (nb_k * ng)
+                        dc_arr = [0] * (nb_k * nd)
+                        dt_arr = [0] * (nb_k * nd)
+                        if entry['part'] == 0:
+                            for bi in range(nb_k):
+                                c_arr[bi * nb + 0] = bit0_b[bi]
+                                c_arr[bi * nb + 1] = bit1_b[bi]
+                                g_arr[bi * ng + 0] = guard0_b[bi]
+                                dc_arr[bi * nd + 0] = b_cycles[bi]
+                                dt_arr[bi * nd + 0] = int(round(dpi_ms_b[bi] * 2.0e6))
+                        fp.write(struct.pack('<I', nb))
+                        fp.write(struct.pack(f'<{nb_k * nb}I', *c_arr))
+                        fp.write(struct.pack('<I', ng))
+                        fp.write(struct.pack(f'<{nb_k * ng}I', *g_arr))
+                        fp.write(struct.pack('<I', nd))
+                        fp.write(struct.pack(f'<{nb_k * nd}I', *dc_arr))
+                        fp.write(struct.pack(f'<{nb_k * nd}Q', *dt_arr))
+
+            raw_v3_cm = root / 'raw_v3_cm.bin'
+            raw_v3_lx = root / 'raw_v3_lx.bin'
+            write_raw_v3(raw_v3_cm, 4000, [2000, 2000], [1800, 200], [100, 100], [1000, 200], [10.0, 2.0])
+            write_raw_v3(raw_v3_lx, 2000, [1000, 1000], [100, 100], [50, 950], [200, 800], [1.0, 9.0])
+            prof_v3_path = root / 'profile_v3.bin'
+            sum_v3 = probe.merge_raw_counts_to_pgo_profile(
+                [
+                    {'label': 'coremark', 'raw_path': raw_v3_cm, 'clean_part_timings': clean_delta},
+                    {'label': 'linux', 'raw_path': raw_v3_lx, 'clean_part_timings': clean_b},
+                ],
+                manifest,
+                prof_v3_path,
+            )
+            self.assertEqual(sum_v3['profile_version'], 3)
+            self.assertEqual(sum_v3['num_workloads'], 2)
+            self.assertEqual(sum_v3['num_buckets'], 4)
+            self.assertAlmostEqual(sum(b['weight'] for b in sum_v3['buckets']), 1.0, places=5)
+            self.assertTrue(prof_v3_path.read_bytes().startswith(probe.PGO_PROFILE_MAGIC_V3))
+            # Verify generated bucketed C++ probe sources compile cleanly with system compiler
+            pm_all = [pm] + [
+                {'part': p, 'num_compute_bits': 64, 'num_commit_guards': 1, 'num_dpi_sites': 1,
+                 'bit_to_ops': {}, 'bit_to_op_stmts': {}, 'bit_to_val_slices': {}, 'guard_to_ops': [], 'dpi_sites': []}
+                for p in range(1, 32)
+            ]
+            hdr_b, cpp_b = probe._generate_probe_state_sources(pm_all, num_parts=32, num_buckets=16)
+            (root / 'grhsim_pgo_probe_state.hpp').write_text(hdr_b)
+            (root / 'grhsim_pgo_probe_state.cpp').write_text(cpp_b)
+            subprocess.run([flow.compiler(), '-std=c++20', '-O1', '-I', str(root), '-c',
+                            str(root / 'grhsim_pgo_probe_state.cpp'), '-o', str(root / 'probe_state.o')],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     @unittest.skipUnless((flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_pgo_calibrate').exists()
                          and (flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar').exists(),
@@ -1431,6 +1507,80 @@ class CleanFlowTests(unittest.TestCase):
             self.assertTrue(sel_meta2['pgo_global_repartition'])
             self.assertEqual(sel_meta2['pgo_p2_seeds'], 4)
             self.assertEqual(len(sel_meta2['p2_attempts']), 4)
+
+            # End-to-end GRHSIM_PGOP_V3 (multi-workload / multi-bucket) -> POSTCUT4 -> P2 reweight + fused refine
+            prof_v3_e2e = root / 'synth_profile_v3.bin'
+            with prof_v3_e2e.open('wb') as fp:
+                fp.write(probe.PGO_PROFILE_MAGIC_V3)
+                fp.write(struct.pack('<QQ', 1000, 4000))
+                fp.write(struct.pack('<32d', *[10.0 + float(p) for p in range(32)]))
+                fp.write(struct.pack('<32d', *[0.5 for _ in range(32)]))
+                fp.write(struct.pack('<32d', *[0.5 for _ in range(32)]))
+                fp.write(struct.pack('<Q', 0))  # 0 opSamples
+                fp.write(struct.pack('<Q', 0))  # 0 valSliceSamples
+                fp.write(struct.pack('<B', 1))  # hasCleanPartTiming
+                fp.write(struct.pack('<Q', 0))  # 0 dpiSamples
+                fp.write(struct.pack('<III', 2, 4, 0))  # 2 workloads, 4 buckets, 0 rateProfiles
+                fp.write(struct.pack('<Q4B', 4, 0, 0, 1, 1))
+                fp.write(struct.pack('<Q4Q', 4, 2000, 2000, 2000, 2000))
+                fp.write(struct.pack('<Q4d', 4, 0.25, 0.25, 0.25, 0.25))
+                fp.write(struct.pack('<Q', 0))  # rateTable
+                fp.write(struct.pack('<Q', 0))  # opBucketProfileIdx
+                fp.write(struct.pack('<Q', 0))  # valBucketProfileIdx
+                fp.write(struct.pack('<Q', 0))  # dpiBucketMs
+
+            p4_out = root / 'pgo_p4_out'
+            p4_out.mkdir()
+            (p4_out / 'memory.grhb').symlink_to(root / 'memory.grhb')
+            args4 = arguments(p4_out)
+            args4.postcut_refine = True
+            args4.postcut_fused_barrier = True
+            args4.pgo_calibrate = True
+            args4.pgo_global_repartition = True
+            args4.pgo_p2_seeds = 4
+            args4.pgo_profile = prof_v3_e2e
+            pipe4 = flow.Pipeline(args4)
+            pipe4.cpus = sorted(os.sched_getaffinity(0))[:8]
+            pipe4.solver = flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar'
+            pipe4.solver_config = flow.ROOT / 'build/grhsim32-deps/mt-kahypar/config/default_preset.ini'
+            selected_p4 = pipe4.solve()
+            self.assertEqual((p4_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16],
+                             b'GRHSIM_POSTCUT4\0')
+            self.assertEqual((p4_out / 'pgo/p2_graph/postcut_model_pgo_p2.bin').read_bytes()[:16],
+                             b'GRHSIM_POSTCUT4\0')
+            calib_rep4 = flow.read(p4_out / 'pgo/calibration-report.json')
+            self.assertEqual(calib_rep4['pgo_workload_count'], 2)
+            self.assertEqual(calib_rep4['pgo_bucket_count'], 4)
+            ref_rep4 = flow.read(p4_out / 'pgo-p2-postcut-refined/report.json')
+            self.assertIn('predicted_jensen_slack', ref_rep4['after'])
+            self.assertTrue(selected_p4.is_file())
+
+    def test_extract_sn_op_stmts_accounts_for_prelude_and_concat_helpers(self):
+        import grhsim32_pgo_probe as probe
+        plain_sn = """
+            auto &slot_a = value_bool_slots_[0];
+            // op _op_plain_0 [kOr]
+            {
+                const bool next_value = slot_a;
+                slot_a = next_value;
+            }
+        """
+        heavy_prelude_sn = """
+            auto &slot_a = value_words_2_slots_[0];
+            const auto v0 = grhsim_concat_scalars_words<2>(std::array<std::uint64_t, 8>{1,2,3,4,5,6,7,8}, std::array<std::size_t, 8>{8,8,8,8,8,8,8,12}, 68);
+            const auto v1 = grhsim_concat_scalars_words<2>(std::array<std::uint64_t, 8>{1,2,3,4,5,6,7,8}, std::array<std::size_t, 8>{8,8,8,8,8,8,8,12}, 68);
+            const auto v2 = grhsim_or_words(v0, v1, 68);
+            // op _op_heavy_0 [kOr]
+            {
+                const auto next_words = grhsim_or_words(v2, v0, 68);
+                if (grhsim_assign_words_2<68>(slot_a, next_words)) {
+                    supernode_active_curr_[0u] |= UINT8_C(1);
+                }
+            }
+        """
+        plain_q4 = dict(probe._extract_sn_op_stmts_q4(plain_sn))[probe.fnv1a64('_op_plain_0')]
+        heavy_q4 = dict(probe._extract_sn_op_stmts_q4(heavy_prelude_sn))[probe.fnv1a64('_op_heavy_0')]
+        self.assertGreater(heavy_q4, 8 * plain_q4)
 
     def test_model_flags_backend_probe_fallback_ladder(self):
         import grhsim_compiler as gc

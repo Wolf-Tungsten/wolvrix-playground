@@ -86,6 +86,12 @@ public:
         const uint32_t nOwn = m_.ownerSetCount();
         const uint32_t nCond = static_cast<uint32_t>(m_.condItems.size());
         const uint32_t nVal = m_.valueCount();
+        nBuck_ = (m_.pgoCalibrated && m_.pgoBucketCount >= 2 && m_.pgoBucketCount <= kMaxPgoBuckets &&
+                  m_.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * m_.pgoBucketCount)
+                     ? m_.pgoBucketCount
+                     : 0u;
+        hasValBuckets_ = (nBuck_ >= 2 &&
+                          m_.valueBucketFlipQ.size() == static_cast<std::size_t>(nVal) * nBuck_);
 
         // Pin atoms belonging to isolated partitions OR participating in inferred read-only storage
         pinnedAtom_.assign(nAtoms, 0u);
@@ -444,6 +450,9 @@ private:
             const uint64_t fr0 = m_.demandFixedRaw0[d], fr1 = m_.demandFixedRaw1[d];
             const uint64_t fl0 = m_.demandFixedLeg0[d], fl1 = m_.demandFixedLeg1[d];
             const uint64_t sf = m_.demandStaticFull[d];
+            const uint32_t *bExp = (nBuck_ >= 2)
+                                       ? (m_.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck_)
+                                       : nullptr;
             for (uint32_t p : ps)
             {
                 if (demOcc_[base + p] == 0u) continue;
@@ -454,6 +463,11 @@ private:
                     pm.raw0 += fr0; pm.raw1 += fr1;
                     pm.leg0 += fl0; pm.leg1 += fl1;
                     pm.staticFull += sf;
+                    if (bExp != nullptr)
+                    {
+                        for (uint32_t b = 0; b < nBuck_; ++b)
+                            pm.bucketExp0[b] += bExp[b];
+                    }
                 }
                 else
                 {
@@ -461,6 +475,11 @@ private:
                     pm.raw0 -= fr0; pm.raw1 -= fr1;
                     pm.leg0 -= fl0; pm.leg1 -= fl1;
                     pm.staticFull -= sf;
+                    if (bExp != nullptr)
+                    {
+                        for (uint32_t b = 0; b < nBuck_; ++b)
+                            pm.bucketExp0[b] -= bExp[b];
+                    }
                 }
             }
         }
@@ -488,13 +507,33 @@ private:
                 auto &pm = summary_.parts[p];
                 if (fire0)
                 {
-                    if (sign > 0) { pm.exp0 += ci.expWork; pm.raw0 += ci.rawWork; pm.leg0 += ci.legWork; }
-                    else          { pm.exp0 -= ci.expWork; pm.raw0 -= ci.rawWork; pm.leg0 -= ci.legWork; }
+                    if (sign > 0)
+                    {
+                        pm.exp0 += ci.expWork; pm.raw0 += ci.rawWork; pm.leg0 += ci.legWork;
+                        if (nBuck_ >= 2 && ci.expWork > 0)
+                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] += ci.expWork;
+                    }
+                    else
+                    {
+                        pm.exp0 -= ci.expWork; pm.raw0 -= ci.rawWork; pm.leg0 -= ci.legWork;
+                        if (nBuck_ >= 2 && ci.expWork > 0)
+                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] -= ci.expWork;
+                    }
                 }
                 if (fire1)
                 {
-                    if (sign > 0) { pm.exp1 += ci.expWork; pm.raw1 += ci.rawWork; pm.leg1 += ci.legWork; }
-                    else          { pm.exp1 -= ci.expWork; pm.raw1 -= ci.rawWork; pm.leg1 -= ci.legWork; }
+                    if (sign > 0)
+                    {
+                        pm.exp1 += ci.expWork; pm.raw1 += ci.rawWork; pm.leg1 += ci.legWork;
+                        if (nBuck_ >= 2 && ci.expWork > 0)
+                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] += ci.expWork;
+                    }
+                    else
+                    {
+                        pm.exp1 -= ci.expWork; pm.raw1 -= ci.rawWork; pm.leg1 -= ci.legWork;
+                        if (nBuck_ >= 2 && ci.expWork > 0)
+                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] -= ci.expWork;
+                    }
                 }
             }
         }
@@ -516,6 +555,9 @@ private:
             const uint64_t flipQ = (v < m_.valueFlipRateQ.size()) ? static_cast<uint64_t>(m_.valueFlipRateQ[v]) : 256ULL;
             const uint64_t actUnits = words * flipQ;
             const uint64_t actTot = actUnits * (1ULL + deg);
+            const uint16_t *bFlip = hasValBuckets_
+                                        ? (m_.valueBucketFlipQ.data() + static_cast<std::size_t>(v) * nBuck_)
+                                        : nullptr;
             const uint64_t tKey = (static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask);
             uint64_t &tBits = transferBits_[tKey];
             const uint64_t oldBW = (tBits + 63ULL) / 64ULL;
@@ -545,12 +587,22 @@ private:
                 summary_.parts[ownerPart].unbundledSentWords += tot;
                 summary_.parts[ownerPart].uniqueSentWords += words;
                 summary_.parts[ownerPart].activeSentWordUnits += actUnits;
+                if (bFlip != nullptr)
+                {
+                    for (uint32_t b = 0; b < nBuck_; ++b)
+                        summary_.parts[ownerPart].bucketActSentUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
+                }
                 while (rmask)
                 {
                     const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rmask));
                     rmask &= (rmask - 1u);
                     summary_.parts[rp].unbundledRecvWords += words;
                     summary_.parts[rp].activeRecvWordUnits += actUnits;
+                    if (bFlip != nullptr)
+                    {
+                        for (uint32_t b = 0; b < nBuck_; ++b)
+                            summary_.parts[rp].bucketActRecvUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
+                    }
                 }
             }
             else
@@ -560,12 +612,22 @@ private:
                 summary_.parts[ownerPart].unbundledSentWords -= tot;
                 summary_.parts[ownerPart].uniqueSentWords -= words;
                 summary_.parts[ownerPart].activeSentWordUnits -= actUnits;
+                if (bFlip != nullptr)
+                {
+                    for (uint32_t b = 0; b < nBuck_; ++b)
+                        summary_.parts[ownerPart].bucketActSentUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
+                }
                 while (rmask)
                 {
                     const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rmask));
                     rmask &= (rmask - 1u);
                     summary_.parts[rp].unbundledRecvWords -= words;
                     summary_.parts[rp].activeRecvWordUnits -= actUnits;
+                    if (bFlip != nullptr)
+                    {
+                        for (uint32_t b = 0; b < nBuck_; ++b)
+                            summary_.parts[rp].bucketActRecvUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
+                    }
                 }
             }
         }
@@ -574,6 +636,8 @@ private:
     const ModelData &m_;
     std::vector<uint32_t> assign_;
     uint32_t isolated_ = 0;
+    uint32_t nBuck_ = 0;
+    bool hasValBuckets_ = false;
     std::vector<uint8_t> pinnedAtom_;
 
     std::vector<uint32_t> atomDemOffsets_, atomDemIds_;
@@ -637,6 +701,10 @@ inline void writeSummaryJson(std::ostream &os,
     os << "  \"env0\": " << ps.env0 << ",\n";
     os << "  \"env1\": " << ps.env1 << ",\n";
     os << "  \"env_combined\": " << ps.envCombined << ",\n";
+    os << "  \"scalar_env_combined\": " << ps.scalarEnvCombined << ",\n";
+    os << "  \"bucket_env_mean\": " << ps.bucketEnvMean << ",\n";
+    os << "  \"workload_worst_norm_env\": " << ps.workloadWorstNormEnv << ",\n";
+    os << "  \"predicted_jensen_slack\": " << (ps.bucketEnvMean - ps.scalarEnvCombined) << ",\n";
     os << "  \"sum_all\": " << ps.sumAll << ",\n";
     os << "  \"objective\": " << ps.objective << ",\n";
     os << "  \"parts\": [\n";
@@ -722,7 +790,7 @@ int runSelfTest()
     inf.userAtoms = {{8}, {9}};
     m.inferredOwners.push_back(inf);
 
-    for (int pgoMode = 0; pgoMode < 3; ++pgoMode)
+    for (int pgoMode = 0; pgoMode < 4; ++pgoMode)
     {
         ModelData mTest = m;
         if (pgoMode >= 1)
@@ -732,10 +800,36 @@ int runSelfTest()
             mTest.pgoBankedRowOps = 0.5;
             mTest.valueFlipRateQ = {512, 64, 16};
         }
-        if (pgoMode == 2)
+        if (pgoMode >= 2)
         {
             mTest.pgoRecvCommScale = 0.22;
             mTest.pgoSendCommScale = 0.28;
+        }
+        if (pgoMode == 3)
+        {
+            mTest.pgoWorkloadCount = 2;
+            mTest.pgoBucketCount = 4;
+            mTest.pgoBucketWorkload = {0, 0, 1, 1};
+            mTest.pgoBucketWeights = {0.25, 0.25, 0.25, 0.25};
+            mTest.demandBucketExp0 = {
+                640, 640, 640, 640,
+                120000, 20000, 100000, 16000,
+                8000, 60000, 12000, 48000,
+                2000, 10000, 10000, 3600,
+            };
+            mTest.valueBucketFlipQ = {
+                900, 200, 700, 248,
+                32, 96, 96, 32,
+                16, 16, 16, 16,
+            };
+            for (auto &ci : mTest.condItems) ci.expWork = 0;
+            mTest.demandFixedExp1 = {0, 0, 0, 0};
+            for (uint32_t d = 0; d < 4; ++d)
+            {
+                uint64_t s = 0;
+                for (uint32_t b = 0; b < 4; ++b) s += mTest.demandBucketExp0[d * 4 + b];
+                mTest.demandFixedExp0[d] = s / 4;
+            }
         }
         const auto tmpFile = std::filesystem::temp_directory_path() /
             ("postcut_selftest_" + std::to_string(::getpid()) + "_" + std::to_string(pgoMode) + ".bin");
@@ -783,7 +877,10 @@ int runSelfTest()
                     a.unbundledSentWords != b.unbundledSentWords || a.unbundledRecvWords != b.unbundledRecvWords ||
                     a.bundledSentWords != b.bundledSentWords || a.bundledRecvWords != b.bundledRecvWords ||
                     a.uniqueSentWords != b.uniqueSentWords ||
-                    a.activeSentWordUnits != b.activeSentWordUnits || a.activeRecvWordUnits != b.activeRecvWordUnits)
+                    a.activeSentWordUnits != b.activeSentWordUnits || a.activeRecvWordUnits != b.activeRecvWordUnits ||
+                    a.bucketExp0 != b.bucketExp0 ||
+                    a.bucketActSentUnits != b.bucketActSentUnits ||
+                    a.bucketActRecvUnits != b.bucketActRecvUnits)
                 {
                     throw std::runtime_error("self-test partition metrics mismatch on part " + std::to_string(p));
                 }
@@ -799,8 +896,94 @@ int runSelfTest()
             ref.summary().parts, ref.summary().bundledTotalWords, 1, dualP, ref.summary().activeTotalWordUnits);
         const auto psFused = computePhaseScores(
             ref.summary().parts, ref.summary().bundledTotalWords, 1, fusedP, ref.summary().activeTotalWordUnits);
-        if (!(psFused.envCombined > 0.0 && psFused.envCombined <= psDual.env0 + psDual.env1 + 1e-6))
+        if (pgoMode < 3 && !(psFused.envCombined > 0.0 && psFused.envCombined <= psDual.env0 + psDual.env1 + 1e-6))
             throw std::runtime_error("self-test fusedBarrier envelope invariant failed");
+        if (pgoMode == 3 && !(psFused.bucketEnvMean + 1e-6 >= psFused.scalarEnvCombined))
+            throw std::runtime_error("self-test POSTCUT4 Jensen inequality invariant failed");
+    }
+
+    // Phase-complementary barrier-slack test:
+    // P0 isolated (atom 0); P1..P31 ordinary.
+    // P1 holds two Bucket-0 bursting cones (atoms 1, 2: (10000, 400) each -> scalar 5200 each -> 10400 total),
+    // P2 holds two Bucket-1 bursting cones (atoms 3, 4: (400, 10000) each -> scalar 5200 each -> 10400 total),
+    // P3..P31 each hold one steady cone (atoms 5..33: (10400, 10400) -> scalar 10400 total).
+    // Notice ALL 31 ordinary partitions start with IDENTICAL scalar mean load (10400), yet P1 spikes to 20000 in B0
+    // and P2 spikes to 20000 in B1! Phase-complementary POSTCUT4 refinement must swap one cone from P1 with one from P2,
+    // collapsing predicted_jensen_slack to ~0!
+    {
+        ModelData mc;
+        mc.atomCount = 34;
+        mc.atomSinkCount.assign(34, 1);
+        mc.atomBankedCount.assign(34, 0);
+        mc.atomDpicCalls.assign(34, 0);
+        mc.atomDpicOperandBits.assign(34, 0);
+        mc.atomDpicResultBits.assign(34, 0);
+        mc.atomHgrWeights.assign(34, {10, 10, 10, 10, 10, 10});
+        mc.ownerOffsets = {0};
+        mc.pieceOffsets = {0};
+        mc.valueReaderOffsets = {0};
+        mc.demandOffsets.push_back(0);
+        mc.pgoCalibrated = true;
+        mc.pgoGammaDpic = 0.0;
+        mc.pgoBankedRowOps = 0.0;
+        mc.pgoRecvCommScale = 1.0;
+        mc.pgoSendCommScale = 1.0;
+        mc.pgoWorkloadCount = 1;
+        mc.pgoBucketCount = 2;
+        mc.pgoBucketWorkload = {0, 0};
+        mc.pgoBucketWeights = {0.5, 0.5};
+
+        auto addCone = [&](uint32_t atom, uint32_t sf, uint32_t b0Units, uint32_t b1Units) {
+            mc.demandAtoms.push_back(atom);
+            mc.demandOffsets.push_back(static_cast<uint32_t>(mc.demandAtoms.size()));
+            mc.demandStaticFull.push_back(sf);
+            mc.demandFixedRaw0.push_back(sf);
+            mc.demandFixedRaw1.push_back(0);
+            mc.demandFixedLeg0.push_back(sf);
+            mc.demandFixedLeg1.push_back(0);
+            const uint32_t e0 = 64u * b0Units;
+            const uint32_t e1 = 64u * b1Units;
+            mc.demandBucketExp0.push_back(e0);
+            mc.demandBucketExp0.push_back(e1);
+            mc.demandFixedExp0.push_back((e0 + e1) / 2u);
+            mc.demandFixedExp1.push_back(0);
+        };
+        addCone(0, 100, 100, 100);     // isolated P0
+        addCone(1, 500, 10000, 400);   // P1 cone A (bursts in B0)
+        addCone(2, 500, 10000, 400);   // P1 cone B (bursts in B0)
+        addCone(3, 500, 400, 10000);   // P2 cone C (bursts in B1)
+        addCone(4, 500, 400, 10000);   // P2 cone D (bursts in B1)
+        for (uint32_t a = 5; a < 34; ++a)
+            addCone(a, 1000, 10400, 10400); // P3..P31 steady cones (identical scalar load 10400 + sf 1000!)
+
+        std::vector<uint32_t> initA(34, 0);
+        initA[0] = 0;
+        initA[1] = 1;
+        initA[2] = 1;
+        initA[3] = 2;
+        initA[4] = 2;
+        for (uint32_t a = 5; a < 34; ++a) initA[a] = a - 2; // 3..31
+
+        ObjectiveParams objC = defaultObjectiveParamsForModel(mc);
+        objC.fusedBarrier = true;
+        const auto sumBefore = evaluateFull(mc, initA, 1);
+        const auto psBefore = computePhaseScores(sumBefore.parts, 0, 1, objC, 0, 0);
+        const double slackBefore = psBefore.bucketEnvMean - psBefore.scalarEnvCombined;
+        if (!(slackBefore > 2000.0))
+            throw std::runtime_error("self-test anti-correlated fixture failed to produce positive initial Jensen slack");
+
+        // Swap cone 2 (P1 -> P2) and cone 4 (P2 -> P1) via IncrementalRefiner
+        IncrementalRefiner refC(mc, initA, 1);
+        const std::vector<uint32_t> move2{2}, move4{4};
+        refC.moveAtoms(move2, 1, 2);
+        const auto psMid = computePhaseScores(refC.summary().parts, 0, 1, objC, 0, 0);
+        if (!(psMid.objective < psBefore.objective))
+            throw std::runtime_error("self-test first complementary move did not strictly improve POSTCUT4 objective");
+        refC.moveAtoms(move4, 2, 1);
+        const auto psAfter = computePhaseScores(refC.summary().parts, 0, 1, objC, 0, 0);
+        const double slackAfter = psAfter.bucketEnvMean - psAfter.scalarEnvCombined;
+        if (!(psAfter.objective < psMid.objective && slackAfter < 1e-6))
+            throw std::runtime_error("self-test complementary swap did not collapse Jensen barrier slack to zero");
     }
     std::cout << "PASS postcut_refine self-test" << std::endl;
     return 0;
@@ -1058,9 +1241,134 @@ int main(int argc, char **argv)
             uint64_t probedMoves = 0;
 
             const uint32_t nDem = m.demandCount();
+            const bool bucketMode = (objParams.pgoLedger && objParams.fusedBarrier &&
+                                     objParams.pgoBucketCount >= 2 && objParams.pgoBucketCount <= kMaxPgoBuckets &&
+                                     m.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * objParams.pgoBucketCount);
+            const uint32_t nBuck = bucketMode ? objParams.pgoBucketCount : 0u;
+
+            // Compute exact per-partition, per-bucket Schur-convex barrier sensitivity g[p][b] = d(envCombined)/d(L[p,b])
+            std::array<std::array<double, kMaxPgoBuckets>, kMaxParts> bucketGrad{};
+            std::array<double, kMaxParts> partGradSum{};
+            std::array<uint8_t, kMaxParts> partTopInAnyBucket{};
+            auto refreshBucketGradients = [&]() {
+                if (!bucketMode) return;
+                for (auto &row : bucketGrad) row.fill(0.0);
+                partGradSum.fill(0.0);
+                partTopInAnyBucket.fill(0u);
+                const uint32_t ordN = kMaxParts - isolated;
+                if (ordN == 0) return;
+
+                double thetaWeightSum = 0.0;
+                std::array<double, kMaxParts> thetaPow{};
+                double tw = 1.0;
+                for (uint32_t r = 0; r < ordN; ++r)
+                {
+                    thetaPow[r] = tw;
+                    thetaWeightSum += tw;
+                    tw *= objParams.theta;
+                }
+                if (thetaWeightSum <= 0.0) return;
+
+                constexpr double kExpScale = 64.0;
+                constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
+                const auto &parts = ref.summary().parts;
+                std::array<double, kMaxParts> staticFloor{};
+                for (uint32_t p = isolated; p < kMaxParts; ++p)
+                {
+                    const auto &pm = parts[p];
+                    const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
+                    staticFloor[p] = objParams.alphaRaw * static_cast<double>(pm.staticFull)
+                                   + objParams.bankedRowOps * static_cast<double>(pm.banked)
+                                   + objParams.gammaDpic * dpicBits
+                                   + objParams.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
+                                   + objParams.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
+                                                                   + 0.20 * static_cast<double>(pm.unbundledRecvWords));
+                }
+
+                const uint32_t nWl = std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, objParams.pgoWorkloadCount));
+                std::array<std::array<uint32_t, kMaxParts>, kMaxPgoBuckets> ranks{};
+                std::array<double, kMaxPgoBuckets> wlW{}, wlEnv{}, wlMu{};
+                double muAll = 0.0;
+                std::array<std::pair<double, uint32_t>, kMaxParts> ordLoads{};
+                for (uint32_t b = 0; b < nBuck; ++b)
+                {
+                    const double wb = objParams.pgoBucketWeights[b];
+                    if (wb <= 0.0) continue;
+                    double bSum = 0.0;
+                    uint32_t k = 0;
+                    for (uint32_t p = isolated; p < kMaxParts; ++p)
+                    {
+                        const auto &pm = parts[p];
+                        const double lB = staticFloor[p]
+                                        + (1.0 - objParams.alphaRaw) * (static_cast<double>(pm.bucketExp0[b]) / kExpScale)
+                                        + objParams.pgoSendCommScale * (4.0 * static_cast<double>(pm.bucketActSentUnits[b]) / kFlipScale)
+                                        + objParams.pgoRecvCommScale * (10.0 * static_cast<double>(pm.bucketActRecvUnits[b]) / kFlipScale);
+                        ordLoads[k++] = {lB, p};
+                        bSum += lB;
+                    }
+                    std::sort(ordLoads.begin(), ordLoads.begin() + ordN, [](const auto &x, const auto &y) {
+                        if (x.first != y.first) return x.first > y.first;
+                        return x.second < y.second;
+                    });
+                    double envB = 0.0;
+                    for (uint32_t r = 0; r < ordN; ++r)
+                    {
+                        const uint32_t p = ordLoads[r].second;
+                        ranks[b][p] = r;
+                        envB += thetaPow[r] * ordLoads[r].first;
+                        if (r < 3 && wb >= (0.25 / static_cast<double>(nBuck)))
+                            partTopInAnyBucket[p] = 1u;
+                    }
+                    envB /= thetaWeightSum;
+                    const double muB = bSum / static_cast<double>(ordN);
+                    muAll += wb * muB;
+                    const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
+                    wlW[wl] += wb;
+                    wlEnv[wl] += wb * envB;
+                    wlMu[wl] += wb * muB;
+                }
+
+                uint32_t activeWls = 0;
+                uint32_t worstWl = 0;
+                double worstRatio = -1.0;
+                for (uint32_t wl = 0; wl < nWl; ++wl)
+                {
+                    if (wlW[wl] > 1e-9 && wlMu[wl] > 1e-6)
+                    {
+                        ++activeWls;
+                        const double ratio = (wlEnv[wl] / wlW[wl]) / (wlMu[wl] / wlW[wl]);
+                        if (ratio > worstRatio)
+                        {
+                            worstRatio = ratio;
+                            worstWl = wl;
+                        }
+                    }
+                }
+                const double mix = (activeWls >= 2) ? std::clamp(objParams.pgoWorkloadMinimaxMix, 0.0, 1.0) : 0.0;
+                for (uint32_t b = 0; b < nBuck; ++b)
+                {
+                    const double wb = objParams.pgoBucketWeights[b];
+                    if (wb <= 0.0) continue;
+                    const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
+                    double effWb = (1.0 - mix) * wb;
+                    if (mix > 0.0 && wl == worstWl && wlW[wl] > 1e-9 && wlMu[wl] > 1e-6)
+                    {
+                        const double wMu = wlMu[wl] / wlW[wl];
+                        effWb += mix * (muAll / wMu) * (wb / wlW[wl]);
+                    }
+                    for (uint32_t p = isolated; p < kMaxParts; ++p)
+                    {
+                        const double g = effWb * (thetaPow[ranks[b][p]] / thetaWeightSum);
+                        bucketGrad[p][b] = g;
+                        partGradSum[p] += g;
+                    }
+                }
+            };
+
             for (uint32_t pass = 0; pass < lim.maxPasses; ++pass)
             {
                 uint64_t passAccepted = 0;
+                refreshBucketGradients();
 
                 // Identify above-mean hot sources (> mu) and lower-quartile cool valleys (<= Q1)
                 std::vector<uint32_t> ordParts;
@@ -1077,23 +1385,38 @@ int main(int argc, char **argv)
                 const std::size_t quartileCount = std::max<std::size_t>(1, (ordParts.size() + 3) / 4);
                 const std::size_t octileCount = std::max<std::size_t>(1, (ordParts.size() + 7) / 8);
                 std::vector<uint8_t> isHot(kMaxParts, 0u);
-                for (uint32_t p : ordParts)
-                    if (curPs.load0[p] + curPs.load1[p] > curMean) isHot[p] = 1u;
-                if (objParams.fusedBarrier)
+                if (bucketMode)
                 {
-                    for (std::size_t i = 0; i < octileCount; ++i)
-                        isHot[ordParts[i]] = 1u;
+                    const double avgGrad = 1.0 / std::max<std::size_t>(1, ordParts.size());
+                    for (uint32_t p : ordParts)
+                    {
+                        if (partGradSum[p] >= 0.80 * avgGrad || partTopInAnyBucket[p] != 0 ||
+                            (curPs.load0[p] + curPs.load1[p]) > curMean)
+                        {
+                            isHot[p] = 1u;
+                        }
+                    }
                 }
                 else
                 {
-                    // Also ensure top octile on Phase 0 and Phase 1 individually are marked hot
-                    auto by0 = ordParts, by1 = ordParts;
-                    std::sort(by0.begin(), by0.end(), [&](uint32_t a, uint32_t b) { return curPs.load0[a] > curPs.load0[b]; });
-                    std::sort(by1.begin(), by1.end(), [&](uint32_t a, uint32_t b) { return curPs.load1[a] > curPs.load1[b]; });
-                    for (std::size_t i = 0; i < octileCount; ++i)
+                    for (uint32_t p : ordParts)
+                        if (curPs.load0[p] + curPs.load1[p] > curMean) isHot[p] = 1u;
+                    if (objParams.fusedBarrier)
                     {
-                        isHot[by0[i]] = 1u;
-                        isHot[by1[i]] = 1u;
+                        for (std::size_t i = 0; i < octileCount; ++i)
+                            isHot[ordParts[i]] = 1u;
+                    }
+                    else
+                    {
+                        // Also ensure top octile on Phase 0 and Phase 1 individually are marked hot
+                        auto by0 = ordParts, by1 = ordParts;
+                        std::sort(by0.begin(), by0.end(), [&](uint32_t a, uint32_t b) { return curPs.load0[a] > curPs.load0[b]; });
+                        std::sort(by1.begin(), by1.end(), [&](uint32_t a, uint32_t b) { return curPs.load1[a] > curPs.load1[b]; });
+                        for (std::size_t i = 0; i < octileCount; ++i)
+                        {
+                            isHot[by0[i]] = 1u;
+                            isHot[by1[i]] = 1u;
+                        }
                     }
                 }
                 std::vector<uint8_t> isValley(kMaxParts, 0u);
@@ -1104,6 +1427,20 @@ int main(int argc, char **argv)
                         const uint32_t vp = ordParts[ordParts.size() - 1 - i];
                         if (ref.summary().parts[vp].staticFull <= initQ3Static)
                             isValley[vp] = 1u;
+                    }
+                }
+                else if (bucketMode)
+                {
+                    // In POSTCUT4 bucketed barrier mode, any ordinary partition within the .text hugepage
+                    // ceiling (capStatic) and scalar ceiling can absorb phase-complementary bursts!
+                    const double bucketScalarCap = std::max(dstCeiling, 1.12 * curMean);
+                    for (uint32_t vp : ordParts)
+                    {
+                        if (ref.summary().parts[vp].staticFull <= capStatic &&
+                            (curPs.load0[vp] + curPs.load1[vp]) <= bucketScalarCap)
+                        {
+                            isValley[vp] = 1u;
+                        }
                     }
                 }
                 else
@@ -1140,6 +1477,9 @@ int main(int argc, char **argv)
                     for (uint32_t a : dspan)
                         if (m.atomDpicCalls[a] > 0) { hasDpic = true; break; }
                     if (!hasDpic && totExp < 64 * 16) continue; // skip tiny trivial demands (< 16 ops)
+                    const uint32_t *dBuckExp = bucketMode
+                                                   ? (m.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck)
+                                                   : nullptr;
                     for (uint32_t p = isolated; p < kMaxParts; ++p)
                     {
                         if (!isHot[p]) continue;
@@ -1160,16 +1500,27 @@ int main(int argc, char **argv)
                             }
                         }
                         if (anyPinned || slice.empty()) continue;
-                        const double effExp = static_cast<double>(totExp)
-                                            + 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
-                        // Prioritize shared cones (3.0x boost because coalescing deletes an entire duplicate cone!)
-                        // and weight by exact Schur-convex marginal d(envCombined)/d(load[p]) ~ theta^rank(p) under --fused-barrier.
-                        const double srcRankWeight = objParams.fusedBarrier
-                            ? std::pow(objParams.theta, static_cast<double>(rankCombined[p]))
-                            : 1.0;
-                        const double prio = (effExp / static_cast<double>(slice.size()))
-                                          * (isShared ? 3.0 : 1.0)
-                                          * srcRankWeight;
+                        double prio = 0.0;
+                        if (bucketMode && dBuckExp != nullptr)
+                        {
+                            const double dpicConst = 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
+                            double gradDot = 0.0;
+                            for (uint32_t b = 0; b < nBuck; ++b)
+                                gradDot += bucketGrad[p][b] * (static_cast<double>(dBuckExp[b]) + dpicConst);
+                            prio = (gradDot / static_cast<double>(slice.size())) * (isShared ? 3.0 : 1.0);
+                        }
+                        else
+                        {
+                            const double effExp = static_cast<double>(totExp)
+                                                + 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
+                            const double srcRankWeight = objParams.fusedBarrier
+                                ? std::pow(objParams.theta, static_cast<double>(rankCombined[p]))
+                                : 1.0;
+                            prio = (effExp / static_cast<double>(slice.size()))
+                                 * (isShared ? 3.0 : 1.0)
+                                 * srcRankWeight;
+                        }
+                        if (prio <= 0.0) continue;
                         cands.push_back({d, p, isShared, sliceDpicBits, prio, std::move(slice)});
                     }
                 }
@@ -1206,41 +1557,56 @@ int main(int argc, char **argv)
 
                     const double srcLoad = curPs.load0[c.src] + curPs.load1[c.src];
 
-                    // Build candidate destinations (up to 7: already-sharing cooler parts + connected cooler parts + coolest valleys)
+                    // Build candidate destinations (up to 7)
                     std::array<uint32_t, 8> dstList{};
                     uint32_t nDst = 0;
-                    auto addDst = [&](uint32_t t, bool allowCloseSharer = false) {
-                        if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
-                        if (isHot[t]) return;
-                        if (!allowCloseSharer && !isValley[t]) return;
-                        if (curPs.load0[t] + curPs.load1[t] >= srcLoad) return;
-                        for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
-                        dstList[nDst++] = t;
-                    };
-
-                    // 1) Partitions already sharing demand c.demand (zero extra cone replication!)
-                    if (c.sharedElsewhere)
+                    if (bucketMode)
                     {
-                        std::vector<std::pair<uint32_t, uint32_t>> sharers;
+                        const uint32_t *dBuckExp = m.demandBucketExp0.data() + static_cast<std::size_t>(c.demand) * nBuck;
+                        const double dpicConst = 64.0 * objParams.gammaDpic * static_cast<double>(c.sliceDpicBits);
+                        std::array<double, kMaxParts> compGain{};
+                        compGain.fill(-1e30);
                         for (uint32_t t = isolated; t < kMaxParts; ++t)
                         {
-                            if (t != c.src && ref.demOcc(c.demand, t) > 0)
-                                sharers.push_back({ref.demOcc(c.demand, t), t});
+                            if (t == c.src) continue;
+                            double gDiff = 0.0;
+                            for (uint32_t b = 0; b < nBuck; ++b)
+                            {
+                                gDiff += (bucketGrad[c.src][b] - bucketGrad[t][b]) *
+                                         (static_cast<double>(dBuckExp[b]) + dpicConst);
+                            }
+                            compGain[t] = gDiff;
                         }
-                        std::sort(sharers.begin(), sharers.end(), [&](const auto &x, const auto &y) {
-                            const double lx = curPs.load0[x.second] + curPs.load1[x.second];
-                            const double ly = curPs.load0[y.second] + curPs.load1[y.second];
-                            return lx < ly;
-                        });
-                        for (const auto &[cnt, t] : sharers)
-                        {
-                            addDst(t, true);
-                            if (nDst >= 4) break;
-                        }
-                    }
 
-                    // 2) Cooler partitions connected via state values (co-locating writer & reader!)
-                    {
+                        auto pushUniqueDst = [&](uint32_t t) {
+                            if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
+                            for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
+                            dstList[nDst++] = t;
+                        };
+
+                        // 1) Coalescing sharers (zero extra compute added to t!)
+                        if (c.sharedElsewhere)
+                        {
+                            std::vector<uint32_t> sharers;
+                            for (uint32_t t = isolated; t < kMaxParts; ++t)
+                            {
+                                if (t != c.src && ref.demOcc(c.demand, t) > 0 &&
+                                    ref.summary().parts[t].staticFull <= capStatic)
+                                {
+                                    sharers.push_back(t);
+                                }
+                            }
+                            std::sort(sharers.begin(), sharers.end(), [&](uint32_t x, uint32_t y) {
+                                return compGain[x] > compGain[y];
+                            });
+                            for (uint32_t t : sharers)
+                            {
+                                pushUniqueDst(t);
+                                if (nDst >= 3) break;
+                            }
+                        }
+
+                        // 2) State-connected phase-complementary partitions
                         std::array<uint32_t, kMaxParts> valConn{};
                         for (uint32_t a : c.atoms)
                         {
@@ -1256,27 +1622,109 @@ int main(int argc, char **argv)
                         }
                         std::vector<uint32_t> connParts;
                         for (uint32_t t = isolated; t < kMaxParts; ++t)
-                            if (t != c.src && valConn[t] > 0) connParts.push_back(t);
+                        {
+                            if (t != c.src && isValley[t] != 0 && valConn[t] > 0 && compGain[t] > 0.0)
+                                connParts.push_back(t);
+                        }
                         std::sort(connParts.begin(), connParts.end(), [&](uint32_t x, uint32_t y) {
-                            if (valConn[x] != valConn[y]) return valConn[x] > valConn[y];
-                            return (curPs.load0[x] + curPs.load1[x]) < (curPs.load0[y] + curPs.load1[y]);
+                            const double sx = compGain[x] * (1.0 + 0.15 * static_cast<double>(std::min<uint32_t>(valConn[x], 8u)));
+                            const double sy = compGain[y] * (1.0 + 0.15 * static_cast<double>(std::min<uint32_t>(valConn[y], 8u)));
+                            return sx > sy;
                         });
                         for (uint32_t t : connParts)
                         {
-                            addDst(t);
+                            pushUniqueDst(t);
                             if (nDst >= 5) break;
                         }
-                    }
 
-                    // 3) Coolest valley partitions overall
-                    for (auto it = ordParts.rbegin(); it != ordParts.rend() && nDst < 7; ++it)
-                        addDst(*it);
+                        // 3) Top phase-complementary destinations across all ordinary partitions
+                        std::vector<uint32_t> bestComp;
+                        for (uint32_t t = isolated; t < kMaxParts; ++t)
+                        {
+                            if (t != c.src && isValley[t] != 0 && compGain[t] > 0.0)
+                                bestComp.push_back(t);
+                        }
+                        std::sort(bestComp.begin(), bestComp.end(), [&](uint32_t x, uint32_t y) {
+                            return compGain[x] > compGain[y];
+                        });
+                        for (uint32_t t : bestComp)
+                        {
+                            pushUniqueDst(t);
+                            if (nDst >= 7) break;
+                        }
+                    }
+                    else
+                    {
+                        auto addDst = [&](uint32_t t, bool allowCloseSharer = false) {
+                            if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
+                            if (isHot[t]) return;
+                            if (!allowCloseSharer && !isValley[t]) return;
+                            if (curPs.load0[t] + curPs.load1[t] >= srcLoad) return;
+                            for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
+                            dstList[nDst++] = t;
+                        };
+
+                        // 1) Partitions already sharing demand c.demand (zero extra cone replication!)
+                        if (c.sharedElsewhere)
+                        {
+                            std::vector<std::pair<uint32_t, uint32_t>> sharers;
+                            for (uint32_t t = isolated; t < kMaxParts; ++t)
+                            {
+                                if (t != c.src && ref.demOcc(c.demand, t) > 0)
+                                    sharers.push_back({ref.demOcc(c.demand, t), t});
+                            }
+                            std::sort(sharers.begin(), sharers.end(), [&](const auto &x, const auto &y) {
+                                const double lx = curPs.load0[x.second] + curPs.load1[x.second];
+                                const double ly = curPs.load0[y.second] + curPs.load1[y.second];
+                                return lx < ly;
+                            });
+                            for (const auto &[cnt, t] : sharers)
+                            {
+                                addDst(t, true);
+                                if (nDst >= 4) break;
+                            }
+                        }
+
+                        // 2) Cooler partitions connected via state values (co-locating writer & reader!)
+                        {
+                            std::array<uint32_t, kMaxParts> valConn{};
+                            for (uint32_t a : c.atoms)
+                            {
+                                for (uint32_t v : ref.atomValues(a))
+                                {
+                                    const auto &ve = m.values[v];
+                                    if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                                        ++valConn[ref.assignment()[ve.writerAtom]];
+                                    const auto rspan = m.valueReaders(v);
+                                    if (rspan.size() <= 8)
+                                        for (uint32_t r : rspan) ++valConn[ref.assignment()[r]];
+                                }
+                            }
+                            std::vector<uint32_t> connParts;
+                            for (uint32_t t = isolated; t < kMaxParts; ++t)
+                                if (t != c.src && valConn[t] > 0) connParts.push_back(t);
+                            std::sort(connParts.begin(), connParts.end(), [&](uint32_t x, uint32_t y) {
+                                if (valConn[x] != valConn[y]) return valConn[x] > valConn[y];
+                                return (curPs.load0[x] + curPs.load1[x]) < (curPs.load0[y] + curPs.load1[y]);
+                            });
+                            for (uint32_t t : connParts)
+                            {
+                                addDst(t);
+                                if (nDst >= 5) break;
+                            }
+                        }
+
+                        // 3) Coolest valley partitions overall
+                        for (auto it = ordParts.rbegin(); it != ordParts.rend() && nDst < 7; ++it)
+                            addDst(*it);
+                    }
 
                     if (nDst == 0) continue;
 
                     uint32_t bestDst = UINT32_MAX;
                     PhaseScores bestPs = curPs;
                     bool bestWasCoalesce = false;
+                    const double bucketScalarCeiling = std::max(dstCeiling, 1.12 * curMean);
 
                     for (uint32_t k = 0; k < nDst; ++k)
                     {
@@ -1313,18 +1761,18 @@ int main(int argc, char **argv)
                                 sAfter.parts, sAfter.bundledTotalWords, isolated, objParams,
                                 sAfter.activeTotalWordUnits, sAfter.negCutPairs);
                             const double dstComb = candPs.load0[dst] + candPs.load1[dst];
-                            // Require strict improvement in objective and global Schur-convex peak envelope,
-                            // ensure dst never becomes the new peak on Phase 0 / Phase 1 / combined,
-                            // and bound dst by the endogenous baseline (mean + 1*sigma) ceiling!
-                            const bool envAndPeakOk = objParams.fusedBarrier
+                            const bool envAndPeakOk = bucketMode
                                 ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
-                                   dstComb < curPs.maxCombined &&
-                                   dstComb <= dstCeiling)
-                                : ((candPs.env0 + candPs.env1) <= (curPs.env0 + curPs.env1) + 1e-6 &&
-                                   candPs.load0[dst] < curPs.max0 &&
-                                   candPs.load1[dst] < curPs.max1 &&
-                                   dstComb < curPs.maxCombined &&
-                                   dstComb <= dstCeiling);
+                                   (isCoalesce || dstComb <= bucketScalarCeiling))
+                                : (objParams.fusedBarrier
+                                    ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
+                                       dstComb < curPs.maxCombined &&
+                                       dstComb <= dstCeiling)
+                                    : ((candPs.env0 + candPs.env1) <= (curPs.env0 + curPs.env1) + 1e-6 &&
+                                       candPs.load0[dst] < curPs.max0 &&
+                                       candPs.load1[dst] < curPs.max1 &&
+                                       dstComb < curPs.maxCombined &&
+                                       dstComb <= dstCeiling));
                             if (candPs.objective + 1e-3 < bestPs.objective && envAndPeakOk)
                             {
                                 bestPs = candPs;
@@ -1344,6 +1792,8 @@ int main(int argc, char **argv)
                         totalMovedAtoms += c.atoms.size();
                         if (bestWasCoalesce) ++coalescedMoves;
                         else ++valleyMoves;
+                        if (bucketMode && (passAccepted % 32u) == 0u)
+                            refreshBucketGradients();
                     }
                 }
 
@@ -1375,7 +1825,10 @@ int main(int argc, char **argv)
                     ea.unbundledRecvWords != ia.unbundledRecvWords ||
                     ea.bundledSentWords != ia.bundledSentWords || ea.bundledRecvWords != ia.bundledRecvWords ||
                     ea.uniqueSentWords != ia.uniqueSentWords ||
-                    ea.activeSentWordUnits != ia.activeSentWordUnits || ea.activeRecvWordUnits != ia.activeRecvWordUnits)
+                    ea.activeSentWordUnits != ia.activeSentWordUnits || ea.activeRecvWordUnits != ia.activeRecvWordUnits ||
+                    ea.bucketExp0 != ia.bucketExp0 ||
+                    ea.bucketActSentUnits != ia.bucketActSentUnits ||
+                    ea.bucketActRecvUnits != ia.bucketActRecvUnits)
                 {
                     throw std::runtime_error("incremental vs full partition mismatch on part " + std::to_string(p));
                 }

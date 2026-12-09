@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -24,7 +25,10 @@ inline constexpr char kMagicV2[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
                                       'O', 'S', 'T', 'C', 'U', 'T', '2', '\0'};
 inline constexpr char kMagicV3[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
                                       'O', 'S', 'T', 'C', 'U', 'T', '3', '\0'};
+inline constexpr char kMagicV4[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
+                                      'O', 'S', 'T', 'C', 'U', 'T', '4', '\0'};
 inline constexpr uint32_t kMaxParts = 32;
+inline constexpr uint32_t kMaxPgoBuckets = 32;
 inline constexpr uint32_t kFlipRateScale = 1024;
 
 struct CondItem
@@ -99,6 +103,14 @@ struct ModelData
     double pgoSendCommScale = 1.0; // calibrated multiplier on sender-publish comm cost (POSTCUT3)
     std::vector<uint16_t> valueFlipRateQ; // size == values.size(), quantized in 1/1024 units [1..1024]
 
+    // Optional POSTCUT4 steady-state multi-bucket / multi-workload extensions
+    uint32_t pgoWorkloadCount = 0;
+    uint32_t pgoBucketCount = 0;
+    std::vector<uint8_t> pgoBucketWorkload; // size == pgoBucketCount
+    std::vector<double> pgoBucketWeights;   // size == pgoBucketCount, sum == 1.0
+    std::vector<uint32_t> demandBucketExp0; // size == demandCount() * pgoBucketCount (scaled by 64)
+    std::vector<uint16_t> valueBucketFlipQ; // size == valueCount() * pgoBucketCount ([1..1024])
+
     uint32_t demandCount() const { return demandOffsets.empty() ? 0u : static_cast<uint32_t>(demandOffsets.size() - 1); }
     uint32_t ownerSetCount() const { return ownerOffsets.empty() ? 0u : static_cast<uint32_t>(ownerOffsets.size() - 1); }
     uint32_t pieceCount() const { return pieceOffsets.empty() ? 0u : static_cast<uint32_t>(pieceOffsets.size() - 1); }
@@ -170,8 +182,9 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
     std::filesystem::create_directories(path.parent_path());
     std::ofstream os(path, std::ios::binary | std::ios::trunc);
     if (!os) throw std::runtime_error("cannot open postcut model for write: " + path.string());
-    const bool useV3 = m.pgoCalibrated && (m.pgoRecvCommScale != 1.0 || m.pgoSendCommScale != 1.0);
-    os.write(useV3 ? kMagicV3 : (m.pgoCalibrated ? kMagicV2 : kMagic), sizeof(kMagic));
+    const bool useV4 = m.pgoCalibrated && (m.pgoBucketCount >= 2);
+    const bool useV3 = useV4 || (m.pgoCalibrated && (m.pgoRecvCommScale != 1.0 || m.pgoSendCommScale != 1.0));
+    os.write(useV4 ? kMagicV4 : (useV3 ? kMagicV3 : (m.pgoCalibrated ? kMagicV2 : kMagic)), sizeof(kMagic));
     detail_io::writePod(os, m.atomCount);
 
     detail_io::writeVec(os, m.atomSinkCount);
@@ -222,6 +235,15 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
             detail_io::writePod(os, m.pgoRecvCommScale);
             detail_io::writePod(os, m.pgoSendCommScale);
         }
+        if (useV4)
+        {
+            detail_io::writePod(os, m.pgoWorkloadCount);
+            detail_io::writePod(os, m.pgoBucketCount);
+            detail_io::writeVec(os, m.pgoBucketWorkload);
+            detail_io::writeVec(os, m.pgoBucketWeights);
+            detail_io::writeVec(os, m.demandBucketExp0);
+            detail_io::writeVec(os, m.valueBucketFlipQ);
+        }
     }
     if (!os) throw std::runtime_error("failed writing postcut model: " + path.string());
 }
@@ -235,11 +257,12 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
     const bool isV1 = is && (std::memcmp(magic, kMagic, sizeof(kMagic)) == 0);
     const bool isV2 = is && (std::memcmp(magic, kMagicV2, sizeof(kMagicV2)) == 0);
     const bool isV3 = is && (std::memcmp(magic, kMagicV3, sizeof(kMagicV3)) == 0);
-    if (!isV1 && !isV2 && !isV3)
+    const bool isV4 = is && (std::memcmp(magic, kMagicV4, sizeof(kMagicV4)) == 0);
+    if (!isV1 && !isV2 && !isV3 && !isV4)
         throw std::runtime_error("invalid postcut model magic: " + path.string());
 
     ModelData m;
-    m.pgoCalibrated = isV2 || isV3;
+    m.pgoCalibrated = isV2 || isV3 || isV4;
     m.atomCount = detail_io::readPod<uint32_t>(is);
 
     detail_io::readVec(is, m.atomSinkCount);
@@ -296,17 +319,39 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
         for (auto &ua : inf.userAtoms)
             detail_io::readVec(is, ua);
     }
-    if (isV2 || isV3)
+    if (isV2 || isV3 || isV4)
     {
         m.pgoGammaDpic = detail_io::readPod<double>(is);
         m.pgoBankedRowOps = detail_io::readPod<double>(is);
         detail_io::readVec(is, m.valueFlipRateQ);
         if (!m.valueFlipRateQ.empty() && m.valueFlipRateQ.size() != m.values.size())
-            throw std::runtime_error("POSTCUT2/3 valueFlipRateQ length mismatch");
-        if (isV3)
+            throw std::runtime_error("POSTCUT2/3/4 valueFlipRateQ length mismatch");
+        if (isV3 || isV4)
         {
             m.pgoRecvCommScale = detail_io::readPod<double>(is);
             m.pgoSendCommScale = detail_io::readPod<double>(is);
+        }
+        if (isV4)
+        {
+            m.pgoWorkloadCount = detail_io::readPod<uint32_t>(is);
+            m.pgoBucketCount = detail_io::readPod<uint32_t>(is);
+            if (m.pgoBucketCount < 2 || m.pgoBucketCount > kMaxPgoBuckets ||
+                m.pgoWorkloadCount == 0 || m.pgoWorkloadCount > m.pgoBucketCount)
+            {
+                throw std::runtime_error("invalid POSTCUT4 bucket dimensions: " + path.string());
+            }
+            detail_io::readVec(is, m.pgoBucketWorkload);
+            detail_io::readVec(is, m.pgoBucketWeights);
+            detail_io::readVec(is, m.demandBucketExp0);
+            detail_io::readVec(is, m.valueBucketFlipQ);
+            const std::size_t b = m.pgoBucketCount;
+            if (m.pgoBucketWorkload.size() != b ||
+                m.pgoBucketWeights.size() != b ||
+                m.demandBucketExp0.size() != static_cast<std::size_t>(m.demandCount()) * b ||
+                m.valueBucketFlipQ.size() != static_cast<std::size_t>(m.valueCount()) * b)
+            {
+                throw std::runtime_error("POSTCUT4 bucket vector size mismatch: " + path.string());
+            }
         }
     }
     return m;
@@ -354,6 +399,9 @@ struct PartMetrics
     uint64_t activeSentWordUnits = 0; // scaled by kFlipRateScale (1024), unique per sender
     uint64_t activeRecvWordUnits = 0; // scaled by kFlipRateScale (1024), per receiver
     std::array<uint64_t, 6> dilutedHgr{};
+    std::array<uint64_t, kMaxPgoBuckets> bucketExp0{};
+    std::array<uint64_t, kMaxPgoBuckets> bucketActSentUnits{};
+    std::array<uint64_t, kMaxPgoBuckets> bucketActRecvUnits{};
 };
 
 struct AssignmentSummary
@@ -427,6 +475,10 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
 
     // Demand masks (32-bit bitmask of partitions containing >= 1 atom of demand d)
     const uint32_t nDem = m.demandCount();
+    const uint32_t nBuck = (m.pgoCalibrated && m.pgoBucketCount >= 2 &&
+                            m.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * m.pgoBucketCount)
+                               ? m.pgoBucketCount
+                               : 0u;
     std::vector<uint32_t> demMask(nDem, 0u);
     for (uint32_t d = 0; d < nDem; ++d)
     {
@@ -439,6 +491,9 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
         const uint64_t fr0 = m.demandFixedRaw0[d], fr1 = m.demandFixedRaw1[d];
         const uint64_t fl0 = m.demandFixedLeg0[d], fl1 = m.demandFixedLeg1[d];
         const uint64_t sf = m.demandStaticFull[d];
+        const uint32_t *bExp = (nBuck >= 2)
+                                   ? (m.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck)
+                                   : nullptr;
         uint32_t tmp = mask;
         while (tmp)
         {
@@ -452,6 +507,11 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
             pm.leg0 += fl0;
             pm.leg1 += fl1;
             pm.staticFull += sf;
+            if (bExp != nullptr)
+            {
+                for (uint32_t b = 0; b < nBuck; ++b)
+                    pm.bucketExp0[b] += bExp[b];
+            }
         }
     }
 
@@ -489,12 +549,22 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
                 pm.exp0 += ci.expWork;
                 pm.raw0 += ci.rawWork;
                 pm.leg0 += ci.legWork;
+                if (nBuck >= 2 && ci.expWork > 0)
+                {
+                    for (uint32_t b = 0; b < nBuck; ++b)
+                        pm.bucketExp0[b] += ci.expWork;
+                }
             }
             if (fire1)
             {
                 pm.exp1 += ci.expWork;
                 pm.raw1 += ci.rawWork;
                 pm.leg1 += ci.legWork;
+                if (nBuck >= 2 && ci.expWork > 0)
+                {
+                    for (uint32_t b = 0; b < nBuck; ++b)
+                        pm.bucketExp0[b] += ci.expWork;
+                }
             }
         }
     }
@@ -532,6 +602,8 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
     }
 
     // Unbundled & bundled value word exposure
+    const bool hasValBuckets = (nBuck >= 2 &&
+                                m.valueBucketFlipQ.size() == static_cast<std::size_t>(m.valueCount()) * nBuck);
     std::unordered_map<uint64_t, uint64_t> transferBits;
     transferBits.reserve(16384);
     for (uint32_t v = 0; v < m.valueCount(); ++v)
@@ -550,10 +622,18 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
         const uint32_t deg = static_cast<uint32_t>(__builtin_popcount(rmask));
         const uint64_t flipQ = (v < m.valueFlipRateQ.size()) ? static_cast<uint64_t>(m.valueFlipRateQ[v]) : 256ULL;
         const uint64_t actUnits = words * flipQ;
+        const uint16_t *bFlip = hasValBuckets
+                                    ? (m.valueBucketFlipQ.data() + static_cast<std::size_t>(v) * nBuck)
+                                    : nullptr;
         out.unbundledTotalWords += words * deg;
         out.parts[ownerPart].unbundledSentWords += words * deg;
         out.parts[ownerPart].uniqueSentWords += words;
         out.parts[ownerPart].activeSentWordUnits += actUnits;
+        if (bFlip != nullptr)
+        {
+            for (uint32_t b = 0; b < nBuck; ++b)
+                out.parts[ownerPart].bucketActSentUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
+        }
         out.activeTotalWordUnits += actUnits * (1ULL + static_cast<uint64_t>(deg));
         while (rmask)
         {
@@ -561,6 +641,11 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
             rmask &= (rmask - 1u);
             out.parts[rp].unbundledRecvWords += words;
             out.parts[rp].activeRecvWordUnits += actUnits;
+            if (bFlip != nullptr)
+            {
+                for (uint32_t b = 0; b < nBuck; ++b)
+                    out.parts[rp].bucketActRecvUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
+            }
         }
     }
     for (const auto &[key, bits] : transferBits)
@@ -596,6 +681,11 @@ struct ObjectiveParams
     bool pgoLedger = false;       // use PGO-calibrated dynamic sender-unique / receiver-pull active word ledger
     double pgoRecvCommScale = 1.0;// calibrated multiplier on receiver-pull comm cost in PGO ledger
     double pgoSendCommScale = 1.0;// calibrated multiplier on sender-publish comm cost in PGO ledger
+    uint32_t pgoWorkloadCount = 0;
+    uint32_t pgoBucketCount = 0;
+    double pgoWorkloadMinimaxMix = 0.25; // weight on worst normalized workload barrier envelope when W >= 2
+    std::array<uint8_t, kMaxPgoBuckets> pgoBucketWorkload{};
+    std::array<double, kMaxPgoBuckets> pgoBucketWeights{};
 };
 
 inline ObjectiveParams defaultObjectiveParamsForModel(const ModelData &m)
@@ -605,11 +695,24 @@ inline ObjectiveParams defaultObjectiveParamsForModel(const ModelData &m)
     {
         p.pgoLedger = true;
         p.alphaRaw = 0.01;
-        p.etaSum = 0.008;
+        p.etaSum = (m.pgoBucketCount >= 2) ? 0.014 : 0.008;
+        p.theta = (m.pgoBucketCount >= 2) ? 0.65 : 0.72;
         p.gammaDpic = m.pgoGammaDpic;
         p.bankedRowOps = m.pgoBankedRowOps;
         p.pgoRecvCommScale = m.pgoRecvCommScale;
         p.pgoSendCommScale = m.pgoSendCommScale;
+        if (m.pgoBucketCount >= 2 && m.pgoBucketCount <= kMaxPgoBuckets &&
+            m.pgoBucketWeights.size() == m.pgoBucketCount &&
+            m.pgoBucketWorkload.size() == m.pgoBucketCount)
+        {
+            p.pgoWorkloadCount = std::max<uint32_t>(1u, m.pgoWorkloadCount);
+            p.pgoBucketCount = m.pgoBucketCount;
+            for (uint32_t b = 0; b < m.pgoBucketCount; ++b)
+            {
+                p.pgoBucketWorkload[b] = m.pgoBucketWorkload[b];
+                p.pgoBucketWeights[b] = m.pgoBucketWeights[b];
+            }
+        }
     }
     return p;
 }
@@ -624,6 +727,9 @@ struct PhaseScores
     double env0 = 0.0;
     double env1 = 0.0;
     double envCombined = 0.0;
+    double scalarEnvCombined = 0.0;
+    double bucketEnvMean = 0.0;
+    double workloadWorstNormEnv = 0.0;
     double sumAll = 0.0;
     double objective = 0.0;
     uint32_t maxPart0 = 0;
@@ -729,6 +835,107 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
         s.env1 /= wSum;
         s.envCombined /= wSum;
     }
+    s.scalarEnvCombined = s.envCombined;
+
+    // POSTCUT4 steady-state bucketed barrier envelope objective:
+    // Minimizes sum_b omega_b * env_b(L_{.,b}) + multi-workload normalized minimax,
+    // directly penalizing co-bursting partitions and rewarding phase-complementary co-location.
+    if (params.pgoLedger && params.fusedBarrier &&
+        params.pgoBucketCount >= 2 && params.pgoBucketCount <= kMaxPgoBuckets && ordN > 0 && wSum > 0.0)
+    {
+        constexpr double kExpScale = 64.0;
+        constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
+        const uint32_t nBuck = params.pgoBucketCount;
+        const uint32_t nWl = std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, params.pgoWorkloadCount));
+
+        std::array<double, kMaxParts> partStaticFloor{};
+        for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+        {
+            const auto &pm = parts[p];
+            const double sf = static_cast<double>(pm.staticFull);
+            const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
+            partStaticFloor[p] = params.alphaRaw * sf
+                               + params.bankedRowOps * static_cast<double>(pm.banked)
+                               + params.gammaDpic * dpicBits
+                               + params.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
+                               + params.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
+                                                            + 0.20 * static_cast<double>(pm.unbundledRecvWords));
+        }
+
+        double bEnvMean = 0.0;
+        double muAll = 0.0;
+        std::array<double, kMaxPgoBuckets> wlWeightSum{};
+        std::array<double, kMaxPgoBuckets> wlEnvSum{};
+        std::array<double, kMaxPgoBuckets> wlMeanSum{};
+        std::array<double, kMaxParts> sortedB{};
+
+        for (uint32_t b = 0; b < nBuck; ++b)
+        {
+            const double wb = params.pgoBucketWeights[b];
+            if (wb <= 0.0) continue;
+            double bSum = 0.0;
+            uint32_t k = 0;
+            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+            {
+                const auto &pm = parts[p];
+                const double eB = static_cast<double>(pm.bucketExp0[b]) / kExpScale;
+                const double sentB = static_cast<double>(pm.bucketActSentUnits[b]) / kFlipScale;
+                const double recvB = static_cast<double>(pm.bucketActRecvUnits[b]) / kFlipScale;
+                const double lB = partStaticFloor[p]
+                                + (1.0 - params.alphaRaw) * eB
+                                + params.pgoSendCommScale * (4.0 * sentB)
+                                + params.pgoRecvCommScale * (10.0 * recvB);
+                sortedB[k++] = lB;
+                bSum += lB;
+            }
+            std::sort(sortedB.begin(), sortedB.begin() + ordN, std::greater<double>());
+            double envB = 0.0;
+            double tw = 1.0;
+            for (uint32_t r = 0; r < ordN; ++r)
+            {
+                envB += tw * sortedB[r];
+                tw *= params.theta;
+            }
+            envB /= wSum;
+            const double muB = bSum / static_cast<double>(ordN);
+            bEnvMean += wb * envB;
+            muAll += wb * muB;
+            const uint32_t wl = std::min<uint32_t>(nWl - 1u, params.pgoBucketWorkload[b]);
+            wlWeightSum[wl] += wb;
+            wlEnvSum[wl] += wb * envB;
+            wlMeanSum[wl] += wb * muB;
+        }
+
+        s.bucketEnvMean = bEnvMean;
+        double worstRatio = 0.0;
+        uint32_t activeWls = 0;
+        for (uint32_t wl = 0; wl < nWl; ++wl)
+        {
+            if (wlWeightSum[wl] > 1e-9 && wlMeanSum[wl] > 1e-6)
+            {
+                ++activeWls;
+                const double wEnv = wlEnvSum[wl] / wlWeightSum[wl];
+                const double wMu = wlMeanSum[wl] / wlWeightSum[wl];
+                worstRatio = std::max(worstRatio, wEnv / wMu);
+            }
+        }
+        s.workloadWorstNormEnv = (activeWls >= 1 && muAll > 0.0) ? (muAll * worstRatio) : bEnvMean;
+        if (activeWls >= 2 && params.pgoWorkloadMinimaxMix > 0.0)
+        {
+            const double mix = std::clamp(params.pgoWorkloadMinimaxMix, 0.0, 1.0);
+            s.envCombined = (1.0 - mix) * bEnvMean + mix * s.workloadWorstNormEnv;
+        }
+        else
+        {
+            s.envCombined = bEnvMean;
+        }
+    }
+    else
+    {
+        s.bucketEnvMean = s.envCombined;
+        s.workloadWorstNormEnv = s.envCombined;
+    }
+
     const double primaryEnv = params.fusedBarrier ? s.envCombined : (s.env0 + s.env1);
     const double commPenalty = params.pgoLedger
         ? (0.15 * (static_cast<double>(activeTotalWordUnits) / static_cast<double>(kFlipRateScale))

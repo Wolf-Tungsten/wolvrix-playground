@@ -288,6 +288,8 @@ class Pipeline:
         self.pgo_extra_images = extra_imgs
         raw_env_floor = getattr(args, 'pgo_envelope_floor', None)
         self.pgo_envelope_floor = 0.70 if raw_env_floor is None else float(raw_env_floor)
+        raw_pgo_buckets = getattr(args, 'pgo_buckets', None)
+        self.pgo_buckets = 32 if raw_pgo_buckets is None else int(raw_pgo_buckets)
         if self.pgo_global_repartition and not self.pgo_calibrate:
             raise ValueError('--pgo-global-repartition requires --pgo-calibrate')
         if (self.pgo_profile is not None or self.pgo_from_stage is not None) and not self.pgo_calibrate:
@@ -304,6 +306,8 @@ class Pipeline:
             raise ValueError('--pgo-lambda must be between 0.0 and 1.0')
         if not (0.0 < self.pgo_envelope_floor <= 1.0):
             raise ValueError('--pgo-envelope-floor must be in (0.0, 1.0]')
+        if not (0 <= self.pgo_buckets <= 32):
+            raise ValueError('--pgo-buckets must be between 0 and 32')
         if self.pgo_p2_seeds < 1:
             raise ValueError('--pgo-p2-seeds must be >= 1')
         self._viable_seeds = []
@@ -744,6 +748,17 @@ class Pipeline:
             source_stage = self.out / 'stage1'
             self.emit(source_stage, stage1_labels)
         self.stage('instrument and run short PGO probe')
+        probe_images = [self.args.image.resolve(), *self.pgo_extra_images]
+        if self.pgo_buckets >= 2:
+            raw_per_w = max(2, min(32, self.pgo_buckets // max(1, len(probe_images))))
+            if raw_per_w >= 8:
+                per_w_buckets = max(8, (raw_per_w // 4) * 4)
+            elif raw_per_w >= 4:
+                per_w_buckets = 4
+            else:
+                per_w_buckets = 2
+        else:
+            per_w_buckets = 1
         probe_stage = self.out / 'pgo_probe'
         built = build_pgo_probe_stage(
             source_stage,
@@ -755,13 +770,13 @@ class Pipeline:
             harness_fn=self.harness,
             env=self.env,
             jobs=self.jobs,
+            num_buckets=per_w_buckets,
         )
         pgo_dir = self.out / 'pgo'
         pgo_dir.mkdir(parents=True, exist_ok=True)
         profile_path = pgo_dir / 'pgo_profile.bin'
         total_cycles = self.pgo_warmup_cycles + self.pgo_sample_cycles
         clean_emu = source_stage / 'harness/grhsim-compile/emu'
-        probe_images = [self.args.image.resolve(), *self.pgo_extra_images]
         raw_runs = []
         for idx, img_path in enumerate(probe_images):
             if not img_path.is_file():
@@ -1660,6 +1675,8 @@ class Pipeline:
                                                                     if self.pgo_calibrate else []),
                                                   pgo_envelope_floor=(self.pgo_envelope_floor
                                                                       if self.pgo_calibrate else None),
+                                                  pgo_buckets=(self.pgo_buckets
+                                                               if self.pgo_calibrate else None),
                                                   tmp_scratch=self.tmp_scratch,
                                                   compile_scratch_dir=(str(self.compile_scratch_dir)
                                                                        if self.compile_scratch_dir else None),
@@ -1801,6 +1818,8 @@ def main():
                         help='additional workload image(s) probed on the same Stage-1 probe binary and merged via conservative envelope')
     parser.add_argument('--pgo-envelope-floor', type=float, default=0.70,
                         help='conservative envelope floor in (0, 1] for multi-workload PGO merge: max(mean, floor * max) (default: 0.70)')
+    parser.add_argument('--pgo-buckets', type=int, default=32,
+                        help='total steady-state activity buckets for barrier-slack PGO calibration (0 or 1 disables bucketing; default: 32)')
     parser.add_argument('--pre-bank-accumulate', action=argparse.BooleanOptionalAction, default=None,
                         help='run accumulate_bank before initial 6-axis HGR extraction')
     parser.add_argument('--repcut-fuse-load-epoch', action=argparse.BooleanOptionalAction, default=None,
@@ -1941,6 +1960,8 @@ def main():
                                                 if pipeline.pgo_calibrate else []),
                               pgo_envelope_floor=(pipeline.pgo_envelope_floor
                                                   if pipeline.pgo_calibrate else None),
+                              pgo_buckets=(pipeline.pgo_buckets
+                                           if pipeline.pgo_calibrate else None),
                               tmp_scratch=pipeline.tmp_scratch,
                               compile_scratch_dir=(str(pipeline.compile_scratch_dir)
                                                    if pipeline.compile_scratch_dir else None),

@@ -233,7 +233,7 @@ def main():
     p.add_argument('--image', required=True, type=Path)
     p.add_argument('--nemu', required=True, type=Path)
     p.add_argument('--pairs', type=int, default=8)
-    p.add_argument('--cycles', type=int, default=100000)
+    p.add_argument('--cycles', type=int, default=200000)
     p.add_argument('--runtime-cpus',
                    help='override build-time CPU metadata with a 32-CPU runtime affinity set')
     args = p.parse_args()

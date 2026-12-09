@@ -337,6 +337,7 @@ XS_P22D_LAMBDA ?= 0.05
 XS_P22D_P2_SEEDS ?= 16
 XS_P22D_EXTRA_IMAGES ?= $(XS_ROOT)/ready-to-run/linux.bin
 XS_P22D_ENVELOPE_FLOOR ?= 0.70
+XS_P22D_BUCKETS ?= 32
 XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused-barrier \
 	--repcut-fuse-load-epoch --repcut-skip-empty-update --sparse-batch-dispatch \
 	--repcut-input-summary --mux1h-table-read --repcut-defer-negedge \
@@ -352,6 +353,7 @@ XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused
 	--pgo-lambda $(XS_P22D_LAMBDA) \
 	$(foreach img,$(XS_P22D_EXTRA_IMAGES),--pgo-extra-image $(abspath $(img))) \
 	--pgo-envelope-floor $(XS_P22D_ENVELOPE_FLOOR) \
+	--pgo-buckets $(XS_P22D_BUCKETS) \
 	--repcut-tsc-timing --repcut-emit-jobs $(XS_P22D_EMIT_JOBS) \
 	$(if $(strip $(XS_P22D_OBJCACHE)),--objcache $(abspath $(XS_P22D_OBJCACHE)))
 XS_P22D_ARGS ?=

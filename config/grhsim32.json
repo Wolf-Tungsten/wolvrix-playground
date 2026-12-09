@@ -3,7 +3,7 @@
   "partitions": 32,
   "solver_runs": 8,
   "epsilon": 0.05,
-  "cycles": 100000,
+  "cycles": 200000,
   "pairs": 8,
   "options": {
     "WOLVRIX_GRHSIM_BOOL_EAGER_LOGIC": "1",
