@@ -249,14 +249,35 @@ public:
 
         summary_ = evaluateFull(m_, assign_, isolated_);
 
+        negPairs_ = collectNegOwnerConsumerPairs(m_);
+        std::vector<uint32_t> degNeg(nAtoms, 0u);
+        for (const auto &[na, da] : negPairs_)
+        {
+            ++degNeg[na];
+            ++degNeg[da];
+        }
+        atomNegPairOffsets_.resize(nAtoms + 1, 0u);
+        for (uint32_t a = 0; a < nAtoms; ++a)
+            atomNegPairOffsets_[a + 1] = atomNegPairOffsets_[a] + degNeg[a];
+        atomNegPairIds_.resize(atomNegPairOffsets_[nAtoms]);
+        std::fill(degNeg.begin(), degNeg.end(), 0u);
+        for (uint32_t pi = 0; pi < static_cast<uint32_t>(negPairs_.size()); ++pi)
+        {
+            const auto [na, da] = negPairs_[pi];
+            atomNegPairIds_[atomNegPairOffsets_[na] + degNeg[na]++] = pi;
+            atomNegPairIds_[atomNegPairOffsets_[da] + degNeg[da]++] = pi;
+        }
+
         seenDem_.assign(nDem, 0u);
         seenOwn_.assign(nOwn, 0u);
         seenCond_.assign(nCond, 0u);
         seenVal_.assign(nVal, 0u);
+        seenNegPair_.assign(negPairs_.size(), 0u);
     }
 
     const std::vector<uint32_t> &assignment() const { return assign_; }
     const AssignmentSummary &summary() const { return summary_; }
+    const std::vector<std::pair<uint32_t, uint32_t>> &negPairs() const { return negPairs_; }
     bool isPinned(uint32_t a) const { return pinnedAtom_[a] != 0; }
     uint32_t demOcc(uint32_t d, uint32_t p) const { return demOcc_[static_cast<std::size_t>(d) * kMaxParts + p]; }
     uint64_t demandTotalExp(uint32_t d) const { return demandTotalExp_[d]; }
@@ -276,6 +297,7 @@ public:
             std::fill(seenOwn_.begin(), seenOwn_.end(), 0u);
             std::fill(seenCond_.begin(), seenCond_.end(), 0u);
             std::fill(seenVal_.begin(), seenVal_.end(), 0u);
+            std::fill(seenNegPair_.begin(), seenNegPair_.end(), 0u);
             stamp_ = 1u;
         }
 
@@ -283,10 +305,20 @@ public:
         tmpOwns_.clear();
         tmpConds_.clear();
         tmpVals_.clear();
+        tmpNegPairs_.clear();
 
         for (uint32_t a : atoms)
         {
             if (assign_[a] != src) throw std::logic_error("moveAtoms source mismatch");
+            for (uint32_t i = atomNegPairOffsets_[a]; i < atomNegPairOffsets_[a + 1]; ++i)
+            {
+                const uint32_t pi = atomNegPairIds_[i];
+                if (seenNegPair_[pi] != stamp_)
+                {
+                    seenNegPair_[pi] = stamp_;
+                    tmpNegPairs_.push_back(pi);
+                }
+            }
             for (uint32_t i = atomDemOffsets_[a]; i < atomDemOffsets_[a + 1]; ++i)
             {
                 const uint32_t d = atomDemIds_[i];
@@ -326,6 +358,11 @@ public:
         applyDemandsFixed(-1, src, dst);
         applyCondItems(-1, src, dst);
         applyValues(-1);
+        for (uint32_t pi : tmpNegPairs_)
+        {
+            const auto [na, da] = negPairs_[pi];
+            if (assign_[na] != assign_[da]) --summary_.negCutPairs;
+        }
 
         // 2. Update atom labels & occupancy counts
         auto &pSrc = summary_.parts[src];
@@ -389,6 +426,11 @@ public:
         applyDemandsFixed(+1, src, dst);
         applyCondItems(+1, src, dst);
         applyValues(+1);
+        for (uint32_t pi : tmpNegPairs_)
+        {
+            const auto [na, da] = negPairs_[pi];
+            if (assign_[na] != assign_[da]) ++summary_.negCutPairs;
+        }
     }
 
 private:
@@ -541,6 +583,8 @@ private:
     std::vector<uint32_t> demCondOffsets_, demCondIds_;
     std::vector<uint32_t> ownCondOffsets_, ownCondIds_;
     std::vector<uint32_t> atomValOffsets_, atomValIds_;
+    std::vector<std::pair<uint32_t, uint32_t>> negPairs_;
+    std::vector<uint32_t> atomNegPairOffsets_, atomNegPairIds_;
 
     std::vector<uint32_t> demOcc_;
     std::vector<uint32_t> ownOcc_;
@@ -552,8 +596,8 @@ private:
     AssignmentSummary summary_;
 
     uint32_t stamp_ = 0;
-    std::vector<uint32_t> seenDem_, seenOwn_, seenCond_, seenVal_;
-    std::vector<uint32_t> tmpDems_, tmpOwns_, tmpConds_, tmpVals_;
+    std::vector<uint32_t> seenDem_, seenOwn_, seenCond_, seenVal_, seenNegPair_;
+    std::vector<uint32_t> tmpDems_, tmpOwns_, tmpConds_, tmpVals_, tmpNegPairs_;
 };
 
 inline grhsim32::CutExposure computeBundledExposure(
@@ -578,6 +622,7 @@ inline void writeSummaryJson(std::ostream &os,
     os << "  \"isolated_count\": " << isolatedCount << ",\n";
     os << "  \"hgr_capacity_feasible\": " << (sum.hgrCapacityFeasible ? "true" : "false") << ",\n";
     os << "  \"piece_km1\": " << sum.pieceKm1 << ",\n";
+    os << "  \"neg_cut_pairs\": " << sum.negCutPairs << ",\n";
     os << "  \"unbundled_total_words\": " << sum.unbundledTotalWords << ",\n";
     os << "  \"bundled_total_words\": " << bundled.words << ",\n";
     os << "  \"bundled_max_sent_words\": " << *std::max_element(bundled.sent.begin(), bundled.sent.end()) << ",\n";
@@ -727,6 +772,8 @@ int runSelfTest()
                 exact.bundledTotalWords != ref.summary().bundledTotalWords ||
                 exact.activeTotalWordUnits != ref.summary().activeTotalWordUnits)
                 throw std::runtime_error("self-test total words mismatch");
+            if (exact.negCutPairs != ref.summary().negCutPairs)
+                throw std::runtime_error("self-test negCutPairs mismatch");
             for (uint32_t p = 0; p < kMaxParts; ++p)
             {
                 const auto &a = exact.parts[p];
@@ -794,7 +841,7 @@ int main(int argc, char **argv)
             const auto assign = readAssignmentFile(argv[5], m.atomCount);
             const auto sum = evaluateFull(m, assign, isolated);
             const auto bundled = computeBundledExposure(commEval, assign, maxBundleBits);
-            const auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits);
+            const auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
 
             // Print stateful DPI atoms for inspection
             for (uint32_t a = 0; a < m.atomCount; ++a)
@@ -856,7 +903,7 @@ int main(int argc, char **argv)
                 const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
                 auto sum = evaluateFull(m, assign, isolated);
                 auto bundled = computeBundledExposure(commEval, assign, maxBundleBits);
-                auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits);
+                auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
                 seeds.push_back({static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps});
             }
 
@@ -930,7 +977,7 @@ int main(int argc, char **argv)
             const auto beforeSum = ref.summary();
             const auto beforeBundled = computeBundledExposure(commEval, initAssign, maxBundleBits);
             const auto beforePs = computePhaseScores(
-                beforeSum.parts, beforeSum.bundledTotalWords, isolated, objParams, beforeSum.activeTotalWordUnits);
+                beforeSum.parts, beforeSum.bundledTotalWords, isolated, objParams, beforeSum.activeTotalWordUnits, beforeSum.negCutPairs);
 
             const uint64_t maxTotalCommWords = static_cast<uint64_t>(
                 std::llround(static_cast<double>(beforeSum.unbundledTotalWords) * (1.0 + lim.commSlackPct / 100.0)));
@@ -971,10 +1018,41 @@ int main(int argc, char **argv)
             const double initStd = std::sqrt(initVarAcc / std::max<uint32_t>(1u, ordCount));
             const double dstCeiling = initMean + initStd;
 
-            PhaseScores curPs = computePhaseScores(
-                ref.summary().parts, ref.summary().bundledTotalWords, isolated, objParams, ref.summary().activeTotalWordUnits);
+            // Pre-pass (fused-barrier PGO): repair any cut (non-replicable negedge latch -> consumer)
+            // atom pairs so single_eval_fused is never broken by a cross-partition mid-cycle spin-wait.
             uint64_t totalAcceptedMoves = 0;
             uint64_t totalMovedAtoms = 0;
+            if (objParams.pgoLedger && objParams.fusedBarrier && ref.summary().negCutPairs > 0)
+            {
+                std::unordered_map<uint32_t, std::vector<uint32_t>> negConsumers;
+                for (const auto &[na, da] : ref.negPairs())
+                    negConsumers[na].push_back(da);
+                for (const auto &[na, consumers] : negConsumers)
+                {
+                    if (ref.isPinned(na)) continue;
+                    const uint32_t srcP = ref.assignment()[na];
+                    if (srcP < isolated) continue;
+                    uint32_t targetP = UINT32_MAX;
+                    bool uniqueTarget = true;
+                    for (uint32_t da : consumers)
+                    {
+                        const uint32_t cp = ref.assignment()[da];
+                        if (targetP == UINT32_MAX) targetP = cp;
+                        else if (targetP != cp) { uniqueTarget = false; break; }
+                    }
+                    if (uniqueTarget && targetP != UINT32_MAX && targetP >= isolated && targetP != srcP)
+                    {
+                        const std::vector<uint32_t> one{na};
+                        ref.moveAtoms(one, srcP, targetP);
+                        ++totalAcceptedMoves;
+                        ++totalMovedAtoms;
+                    }
+                }
+            }
+
+            PhaseScores curPs = computePhaseScores(
+                ref.summary().parts, ref.summary().bundledTotalWords, isolated, objParams,
+                ref.summary().activeTotalWordUnits, ref.summary().negCutPairs);
             uint64_t coalescedMoves = 0;
             uint64_t valleyMoves = 0;
             uint64_t probedMoves = 0;
@@ -1205,6 +1283,7 @@ int main(int argc, char **argv)
                         const uint32_t dst = dstList[k];
                         // Stateful DPI calls cannot be deduplicated across partitions; never treat DPI slices as coalescing!
                         const bool isCoalesce = (ref.demOcc(c.demand, dst) > 0) && (c.sliceDpicBits == 0);
+                        const uint64_t curNegCutPairs = ref.summary().negCutPairs;
                         ++probedMoves;
                         ref.moveAtoms(c.atoms, c.src, dst);
 
@@ -1214,9 +1293,12 @@ int main(int argc, char **argv)
                         const uint64_t moveStaticCap = (isCoalesce || m.pgoCalibrated) ? capStatic : initQ3Static;
                         const bool activeCommOk =
                             !m.pgoCalibrated || (sAfter.activeTotalWordUnits <= maxActiveCommWordUnits);
+                        const bool negCutOk =
+                            !(objParams.pgoLedger && objParams.fusedBarrier) || (sAfter.negCutPairs <= curNegCutPairs);
                         const bool withinCaps =
                             (isCoalesce || isValley[dst] != 0) &&
                             activeCommOk &&
+                            negCutOk &&
                             (sAfter.unbundledTotalWords <= maxTotalCommWords) &&
                             (sAfter.bundledTotalWords <= maxBundledCommWords) &&
                             (pSrcA.unbundledSentWords <= capSent) &&
@@ -1228,7 +1310,8 @@ int main(int argc, char **argv)
                         if (withinCaps)
                         {
                             const auto candPs = computePhaseScores(
-                                sAfter.parts, sAfter.bundledTotalWords, isolated, objParams, sAfter.activeTotalWordUnits);
+                                sAfter.parts, sAfter.bundledTotalWords, isolated, objParams,
+                                sAfter.activeTotalWordUnits, sAfter.negCutPairs);
                             const double dstComb = candPs.load0[dst] + candPs.load1[dst];
                             // Require strict improvement in objective and global Schur-convex peak envelope,
                             // ensure dst never becomes the new peak on Phase 0 / Phase 1 / combined,
@@ -1280,8 +1363,9 @@ int main(int argc, char **argv)
             const auto afterExact = evaluateFull(m, ref.assignment(), isolated);
             if (afterExact.unbundledTotalWords != ref.summary().unbundledTotalWords ||
                 afterExact.bundledTotalWords != ref.summary().bundledTotalWords ||
-                afterExact.activeTotalWordUnits != ref.summary().activeTotalWordUnits)
-                throw std::runtime_error("incremental vs full total words mismatch");
+                afterExact.activeTotalWordUnits != ref.summary().activeTotalWordUnits ||
+                afterExact.negCutPairs != ref.summary().negCutPairs)
+                throw std::runtime_error("incremental vs full total words/negCutPairs mismatch");
             for (uint32_t p = 0; p < kMaxParts; ++p)
             {
                 const auto &ea = afterExact.parts[p];
@@ -1299,7 +1383,8 @@ int main(int argc, char **argv)
 
             const auto afterBundled = computeBundledExposure(commEval, ref.assignment(), maxBundleBits);
             const auto afterPs = computePhaseScores(
-                afterExact.parts, afterExact.bundledTotalWords, isolated, objParams, afterExact.activeTotalWordUnits);
+                afterExact.parts, afterExact.bundledTotalWords, isolated, objParams,
+                afterExact.activeTotalWordUnits, afterExact.negCutPairs);
 
             uint64_t changedAtoms = 0;
             std::array<uint8_t, kMaxParts> touchedParts{};

@@ -309,7 +309,7 @@ def _parse_and_instrument_partition(package_dir: Path, part: int):
     }
 
 
-def _instrument_common_cpp(common_text: str) -> str:
+def _instrument_common_cpp(common_text: str, num_parts: int = 32) -> str:
     text = '#include "grhsim_pgo_probe_state.hpp"\n' + common_text
 
     # 1. Hook run_single_step_() right before stepBegin
@@ -353,8 +353,8 @@ def _instrument_common_cpp(common_text: str) -> str:
         raise ValueError("cannot uniquely locate report_step_timing_() in destructor")
     dtor_hook = (
         "  {\n"
-        "    double evalMs[32]{}, inMs[32]{}, updMs[32]{};\n"
-        "    for (std::size_t p = 0; p < 32; ++p) {\n"
+        f"    double evalMs[{num_parts}]{{}}, inMs[{num_parts}]{{}}, updMs[{num_parts}]{{}};\n"
+        f"    for (std::size_t p = 0; p < {num_parts}; ++p) {{\n"
         "      const auto st = collect_part_timing_stats_(p);\n"
         "      evalMs[p] = static_cast<double>(st.eval_ns) / 1.0e6;\n"
         "      inMs[p] = static_cast<double>(st.input_apply_ns) / 1.0e6;\n"
@@ -623,7 +623,8 @@ def build_pgo_probe_stage(
     state_cpp_path.write_text(state_cpp_text)
     to_compile.append(("grhsim_pgo_probe_state.o", state_cpp_path))
 
-    common_patched = _instrument_common_cpp((pkg_src / "wolvi_repcut_grhsim_sim_common.cpp").read_text())
+    common_patched = _instrument_common_cpp(
+        (pkg_src / "wolvi_repcut_grhsim_sim_common.cpp").read_text(), num_parts=num_parts)
     common_cpp_path = src_work / "wolvi_repcut_grhsim_sim_common.cpp"
     common_cpp_path.write_text(common_patched)
     to_compile.append(("wolvi_repcut_grhsim_sim_common.o", common_cpp_path))
@@ -791,14 +792,14 @@ def subtract_part_timings(
     )
 
 
-def convert_raw_counts_to_pgo_profile(
+def _parse_raw_counts_dump(
     raw_path: Path,
     manifest: dict,
-    out_profile_path: Path,
     *,
     clean_part_timings: tuple[list[float], list[float], list[float]] | None = None,
+    label: str | None = None,
 ) -> dict:
-    """Join raw probe counter dump with IR symbol-hash manifest into GRHSIM_PGOP_V1/V2 binary profile."""
+    """Parse one raw probe counter dump and join it with the symbol-hash manifest."""
     data = raw_path.read_bytes()
     off = 0
     raw_magic = data[:16]
@@ -816,16 +817,18 @@ def convert_raw_counts_to_pgo_profile(
 
     num_parts = manifest["num_parts"]
     assert num_parts == 32
-    eval_ms = list(struct.unpack_from("<32d", data, off)); off += 256
-    in_ms = list(struct.unpack_from("<32d", data, off)); off += 256
-    upd_ms = list(struct.unpack_from("<32d", data, off)); off += 256
+    probe_eval_ms = list(struct.unpack_from("<32d", data, off)); off += 256
+    probe_in_ms = list(struct.unpack_from("<32d", data, off)); off += 256
+    probe_upd_ms = list(struct.unpack_from("<32d", data, off)); off += 256
     tsc_per_ms = 1.0e6
     if raw_v2:
         (tsc_per_ms,) = struct.unpack_from("<d", data, off); off += 8
         if tsc_per_ms <= 0.0:
             tsc_per_ms = 1.0e6
 
-    probe_eval_ms = list(eval_ms)
+    eval_ms = list(probe_eval_ms)
+    in_ms = list(probe_in_ms)
+    upd_ms = list(probe_upd_ms)
     has_clean_part_timing = False
     if clean_part_timings is not None:
         c_eval, c_in, c_upd = clean_part_timings
@@ -927,37 +930,167 @@ def convert_raw_counts_to_pgo_profile(
     if off != len(data):
         raise ValueError(f"trailing bytes in raw PGO dump: {off} != {len(data)}")
 
-    # Merge commit_obs (direct commit enable observations) and compute_obs
-    all_keys = sorted(set(compute_obs.keys()) | set(commit_obs.keys()))
+    return {
+        "label": label or raw_path.stem,
+        "warmup_cycles": warmup_cycles,
+        "sampled_cycles": sampled_cycles,
+        "raw_v2": raw_v2,
+        "tsc_per_ms": tsc_per_ms,
+        "has_clean_part_timing": has_clean_part_timing,
+        "eval_ms": eval_ms,
+        "in_ms": in_ms,
+        "upd_ms": upd_ms,
+        "probe_eval_ms": probe_eval_ms,
+        "probe_in_ms": probe_in_ms,
+        "probe_upd_ms": probe_upd_ms,
+        "compute_obs": compute_obs,
+        "commit_obs": commit_obs,
+        "val_slice_obs": val_slice_obs,
+        "dpi_obs": dpi_obs,
+    }
+
+
+def _envelope_blend(vals: list[float], envelope_floor: float) -> float:
+    if len(vals) == 1:
+        return vals[0]
+    mean_v = sum(vals) / len(vals)
+    max_v = max(vals)
+    return max(mean_v, envelope_floor * max_v)
+
+
+def merge_raw_counts_to_pgo_profile(
+    raw_runs: list[dict],
+    manifest: dict,
+    out_profile_path: Path,
+    *,
+    envelope_floor: float = 0.70,
+) -> dict:
+    """Merge 1+ raw probe dumps via conservative envelope max(mean, floor * max) into GRHSIM_PGOP_V1/V2."""
+    if not raw_runs:
+        raise ValueError("at least one raw PGO run is required")
+    if not (0.0 < envelope_floor <= 1.0):
+        raise ValueError(f"envelope_floor must be in (0.0, 1.0], got {envelope_floor}")
+
+    parsed = [
+        _parse_raw_counts_dump(
+            Path(run["raw_path"]),
+            manifest,
+            clean_part_timings=run.get("clean_part_timings"),
+            label=run.get("label"),
+        )
+        for run in raw_runs
+    ]
+
+    ref_cycles = parsed[0]["sampled_cycles"]
+    warmup_cycles = parsed[0]["warmup_cycles"]
+    num_parts = manifest["num_parts"]
+    scales = [float(ref_cycles) / float(r["sampled_cycles"]) for r in parsed]
+
+    # Use clean uninstrumented -O3 timings only if every workload provides them
+    # so we never mix -O3 and -O1 scales inside the same envelope blend.
+    has_clean_part_timing = all(r["has_clean_part_timing"] for r in parsed)
+    eval_key = "eval_ms" if has_clean_part_timing else "probe_eval_ms"
+    in_key = "in_ms" if has_clean_part_timing else "probe_in_ms"
+    upd_key = "upd_ms" if has_clean_part_timing else "probe_upd_ms"
+
+    eval_ms = [
+        _envelope_blend([r[eval_key][p] * s for r, s in zip(parsed, scales)], envelope_floor)
+        for p in range(num_parts)
+    ]
+    in_ms = [
+        _envelope_blend([r[in_key][p] * s for r, s in zip(parsed, scales)], envelope_floor)
+        for p in range(num_parts)
+    ]
+    upd_ms = [
+        _envelope_blend([r[upd_key][p] * s for r, s in zip(parsed, scales)], envelope_floor)
+        for p in range(num_parts)
+    ]
+    probe_eval_ms = [
+        _envelope_blend([r["probe_eval_ms"][p] * s for r, s in zip(parsed, scales)], envelope_floor)
+        for p in range(num_parts)
+    ]
+
+    all_compute_keys = set()
+    all_commit_keys = set()
+    all_val_keys = set()
+    all_dpi_keys = set()
+    for r in parsed:
+        all_compute_keys.update(r["compute_obs"].keys())
+        all_commit_keys.update(r["commit_obs"].keys())
+        all_val_keys.update(r["val_slice_obs"].keys())
+        all_dpi_keys.update(r["dpi_obs"].keys())
+
+    all_keys = sorted(all_compute_keys | all_commit_keys)
     op_buf = bytearray(len(all_keys) * MAPPED_OP_STRUCT.size)
     for idx, h in enumerate(all_keys):
-        if h in commit_obs:
-            mn, mx, cnt, sm, sum_sq, sq_cnt = commit_obs[h]
-            is_commit = 1
-        else:
-            mn, mx, cnt, sm, sum_sq, sq_cnt = compute_obs[h]
-            is_commit = 0
+        is_commit = 1 if h in all_commit_keys else 0
+        obs_key = "commit_obs" if is_commit else "compute_obs"
+        mn_vals: list[float] = []
+        mx_vals: list[float] = []
+        sm_vals: list[float] = []
+        cnt = 1
+        sum_sq = 0
+        sq_cnt = 0
+        for r, s in zip(parsed, scales):
+            rec = r[obs_key].get(h)
+            if rec is None:
+                mn_vals.append(0.0)
+                mx_vals.append(0.0)
+                sm_vals.append(0.0)
+            else:
+                mn_vals.append(rec[0] * s)
+                mx_vals.append(rec[1] * s)
+                sm_vals.append(rec[3] * s)
+                cnt = max(cnt, rec[2])
+                if sq_cnt == 0 and rec[5] > 0:
+                    sum_sq = rec[4]
+                    sq_cnt = rec[5]
+        mn = min(0xFFFFFFFF, max(0, int(round(_envelope_blend(mn_vals, envelope_floor)))))
+        mx = min(0xFFFFFFFF, max(mn, int(round(_envelope_blend(mx_vals, envelope_floor)))))
+        sm = min(0xFFFFFFFF, max(mn, int(round(_envelope_blend(sm_vals, envelope_floor)))))
         mean_sq = min(65535, int(round(sum_sq / sq_cnt))) if sq_cnt > 0 else 0
         MAPPED_OP_STRUCT.pack_into(op_buf, idx * MAPPED_OP_STRUCT.size, h, mn, mx, is_commit, cnt, mean_sq, sm)
 
-    val_keys = sorted(val_slice_obs.keys())
+    val_keys = sorted(all_val_keys)
     val_buf = bytearray(len(val_keys) * MAPPED_VAL_STRUCT.size)
     for idx, vh in enumerate(val_keys):
-        MAPPED_VAL_STRUCT.pack_into(val_buf, idx * MAPPED_VAL_STRUCT.size, vh, val_slice_obs[vh], 0)
+        vf_vals = [float(r["val_slice_obs"].get(vh, 0)) * s for r, s in zip(parsed, scales)]
+        vf = min(0xFFFFFFFF, max(0, int(round(_envelope_blend(vf_vals, envelope_floor)))))
+        MAPPED_VAL_STRUCT.pack_into(val_buf, idx * MAPPED_VAL_STRUCT.size, vh, vf, 0)
 
-    dpi_keys = sorted(dpi_obs.keys())
+    dpi_keys = sorted(all_dpi_keys)
     dpi_buf = bytearray(len(dpi_keys) * MAPPED_DPI_STRUCT.size)
+    merged_dpi_summary: list[tuple[float, float, str]] = []
+    active_dpi_sites = 0
+    total_dpi_ms = 0.0
     for idx, h in enumerate(dpi_keys):
-        sum_c, cnt, sum_ms = dpi_obs[h]
-        mean_c = min(0xFFFFFFFF, int(round(sum_c / max(1, cnt))))
-        mean_ms = sum_ms / max(1, cnt)
+        c_vals: list[float] = []
+        ms_vals: list[float] = []
+        cnt = 1
+        for r, s in zip(parsed, scales):
+            rec = r["dpi_obs"].get(h)
+            if rec is None:
+                c_vals.append(0.0)
+                ms_vals.append(0.0)
+            else:
+                r_cnt = max(1, rec[1])
+                cnt = max(cnt, r_cnt)
+                c_vals.append((rec[0] / r_cnt) * s)
+                ms_vals.append((rec[2] / r_cnt) * s)
+        mean_c_f = _envelope_blend(c_vals, envelope_floor)
+        mean_ms = _envelope_blend(ms_vals, envelope_floor)
+        mean_c = min(0xFFFFFFFF, max(0, int(round(mean_c_f))))
         MAPPED_DPI_STRUCT.pack_into(dpi_buf, idx * MAPPED_DPI_STRUCT.size, h, mean_c, cnt, 0, 0, mean_ms)
+        total_dpi_ms += mean_ms
+        if mean_c > 0:
+            active_dpi_sites += 1
+            merged_dpi_summary.append((mean_ms, mean_c_f, hex(h)))
 
     write_v2 = has_clean_part_timing or bool(dpi_keys)
     out_profile_path.parent.mkdir(parents=True, exist_ok=True)
     with out_profile_path.open("wb") as out:
         out.write(PGO_PROFILE_MAGIC_V2 if write_v2 else PGO_PROFILE_MAGIC)
-        out.write(struct.pack("<QQ", warmup_cycles, sampled_cycles))
+        out.write(struct.pack("<QQ", warmup_cycles, ref_cycles))
         out.write(struct.pack("<32d", *eval_ms))
         out.write(struct.pack("<32d", *in_ms))
         out.write(struct.pack("<32d", *upd_ms))
@@ -970,22 +1103,33 @@ def convert_raw_counts_to_pgo_profile(
             out.write(struct.pack("<Q", len(dpi_keys)))
             out.write(dpi_buf)
 
-    top_dpi = sorted(
-        [(v[2] / max(1, v[1]), v[0] / max(1, v[1]), hex(k)) for k, v in dpi_obs.items() if v[0] > 0],
-        reverse=True,
-    )[:12]
+    top_dpi = sorted(merged_dpi_summary, reverse=True)[:12]
+    workload_summaries = [
+        {
+            "label": r["label"],
+            "warmup_cycles": r["warmup_cycles"],
+            "sampled_cycles": r["sampled_cycles"],
+            "has_clean_part_timing": r["has_clean_part_timing"],
+            "part_eval_ms_sum": round(sum(r[eval_key]), 4),
+            "total_dpi_ms": round(sum(v[2] / max(1, v[1]) for v in r["dpi_obs"].values()), 4),
+        }
+        for r in parsed
+    ]
     summary = {
+        "num_workloads": len(parsed),
+        "envelope_floor": envelope_floor,
+        "workloads": workload_summaries,
         "warmup_cycles": warmup_cycles,
-        "sampled_cycles": sampled_cycles,
+        "sampled_cycles": ref_cycles,
         "has_clean_part_timing": has_clean_part_timing,
-        "tsc_per_ms": round(tsc_per_ms, 2),
-        "mapped_compute_ops": len(compute_obs),
-        "mapped_commit_write_ops": len(commit_obs),
+        "tsc_per_ms": round(sum(r["tsc_per_ms"] for r in parsed) / len(parsed), 2),
+        "mapped_compute_ops": len(all_compute_keys),
+        "mapped_commit_write_ops": len(all_commit_keys),
         "mapped_total_ops": len(all_keys),
         "mapped_cut_val_slices": len(val_keys),
         "mapped_dpi_sites": len(dpi_keys),
-        "active_dpi_sites": sum(1 for v in dpi_obs.values() if v[0] > 0),
-        "total_dpi_ms": round(sum(v[2] / max(1, v[1]) for v in dpi_obs.values()), 4),
+        "active_dpi_sites": active_dpi_sites,
+        "total_dpi_ms": round(total_dpi_ms, 4),
         "top_dpi_sites": [
             {"op_hash": h, "calls": round(c, 1), "total_ms": round(ms, 4)}
             for ms, c, h in top_dpi
@@ -996,3 +1140,19 @@ def convert_raw_counts_to_pgo_profile(
         "part_update_push_ms": list(upd_ms),
     }
     return summary
+
+
+def convert_raw_counts_to_pgo_profile(
+    raw_path: Path,
+    manifest: dict,
+    out_profile_path: Path,
+    *,
+    clean_part_timings: tuple[list[float], list[float], list[float]] | None = None,
+) -> dict:
+    """Join raw probe counter dump with IR symbol-hash manifest into GRHSIM_PGOP_V1/V2 binary profile."""
+    return merge_raw_counts_to_pgo_profile(
+        [{"raw_path": raw_path, "clean_part_timings": clean_part_timings}],
+        manifest,
+        out_profile_path,
+        envelope_floor=1.0,
+    )

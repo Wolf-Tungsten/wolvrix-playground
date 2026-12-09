@@ -363,10 +363,34 @@ struct AssignmentSummary
     uint64_t unbundledTotalWords = 0;
     uint64_t bundledTotalWords = 0;
     uint64_t activeTotalWordUnits = 0; // scaled by kFlipRateScale (1024)
+    uint64_t negCutPairs = 0;          // cut (non-replicable negedge owner -> consumer) atom pairs
     bool hgrCapacityFeasible = true;
     std::array<uint64_t, 6> hgrCapacities{};
     std::array<uint64_t, 6> hgrOrdMax{};
 };
+
+inline std::vector<std::pair<uint32_t, uint32_t>> collectNegOwnerConsumerPairs(const ModelData &m)
+{
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    for (const auto &ci : m.condItems)
+    {
+        if (ci.negOwnerSet == 0u) continue;
+        const auto negAtoms = m.ownerSpan(ci.negOwnerSet);
+        const auto demAtoms = m.demandSpan(ci.demandId);
+        for (uint32_t na : negAtoms)
+        {
+            if (na >= m.atomCount) continue;
+            for (uint32_t da : demAtoms)
+            {
+                if (da >= m.atomCount || da == na) continue;
+                pairs.emplace_back(na, da);
+            }
+        }
+    }
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    return pairs;
+}
 
 inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32_t> assign, uint32_t isolatedCount)
 {
@@ -555,6 +579,8 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
             out.parts[rp].bundledRecvWords += bWords;
         }
     }
+    for (const auto &[na, da] : collectNegOwnerConsumerPairs(m))
+        if (assign[na] != assign[da]) ++out.negCutPairs;
     return out;
 }
 
@@ -609,7 +635,8 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
                                       uint64_t totalCommWords,
                                       uint32_t isolatedCount,
                                       const ObjectiveParams &params,
-                                      uint64_t activeTotalWordUnits = 0)
+                                      uint64_t activeTotalWordUnits = 0,
+                                      uint64_t negCutPairs = 0)
 {
     PhaseScores s;
     const uint32_t ordN = kMaxParts - isolatedCount;
@@ -667,7 +694,9 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
                + params.pgoSendCommScale * (4.0 * actSentWords + 0.20 * static_cast<double>(pm.uniqueSentWords));
             l1 = (1.0 - params.alphaRaw) * (totE * (1.0 - frac0))
                + params.alphaRaw * (sf * (1.0 - frac0))
-               + params.pgoRecvCommScale * (10.0 * actRecvWords + 0.60 * static_cast<double>(pm.unbundledRecvWords));
+               + params.pgoRecvCommScale * (10.0 * actRecvWords
+                                            + 1.8 * static_cast<double>(pm.bundledRecvWords)
+                                            + 0.20 * static_cast<double>(pm.unbundledRecvWords));
         }
 
         s.load0[p] = l0;
@@ -705,7 +734,12 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
         ? (0.15 * (static_cast<double>(activeTotalWordUnits) / static_cast<double>(kFlipRateScale))
            + 0.04 * static_cast<double>(totalCommWords))
         : static_cast<double>(totalCommWords);
-    s.objective = primaryEnv + params.etaSum * s.sumAll + params.commWeight * commPenalty;
+    // In fused-barrier PGO mode, cutting any non-replicable negedge latch/state owner away from
+    // its consumer destroys single_eval_fused on both partitions and injects a mid-cycle spin-wait.
+    const double negCutPenalty = (params.pgoLedger && params.fusedBarrier)
+        ? (25000.0 * static_cast<double>(negCutPairs))
+        : 0.0;
+    s.objective = primaryEnv + params.etaSum * s.sumAll + params.commWeight * commPenalty + negCutPenalty;
     return s;
 }
 

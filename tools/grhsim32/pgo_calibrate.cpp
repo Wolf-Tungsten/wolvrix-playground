@@ -153,9 +153,39 @@ struct CalibrateOptions
     double bankedRowOps = 0.5;
     bool autoGammaDpic = true;
     double fixedGammaDpic = 1.4;
-    double gammaEmp = 0.35; // bounded Stage-1 empirical hardware-efficiency transfer weight [0.0, 1.0]
-    bool autoCommScale = true; // empirically calibrate pgoRecvCommScale & pgoSendCommScale from Stage-1 input_apply/update_push ms
+    double gammaEmp = 0.75; // bounded Stage-1 empirical CPI transfer weight [0.0, 1.0] (auto-damped to 0 on noisy hosts via noiseTrust)
+    bool autoCommScale = true; // empirically calibrate pgoRecvCommScale & pgoSendCommScale via joint bounded ridge regression
 };
+
+bool solve3x3(std::array<std::array<double, 3>, 3> A, std::array<double, 3> b, std::array<double, 3> &out)
+{
+    for (int col = 0; col < 3; ++col)
+    {
+        int piv = col;
+        for (int r = col + 1; r < 3; ++r)
+            if (std::abs(A[r][col]) > std::abs(A[piv][col])) piv = r;
+        if (std::abs(A[piv][col]) < 1e-18) return false;
+        if (piv != col)
+        {
+            std::swap(A[col], A[piv]);
+            std::swap(b[col], b[piv]);
+        }
+        for (int r = col + 1; r < 3; ++r)
+        {
+            const double f = A[r][col] / A[col][col];
+            for (int c = col; c < 3; ++c) A[r][c] -= f * A[col][c];
+            b[r] -= f * b[col];
+        }
+    }
+    for (int r = 2; r >= 0; --r)
+    {
+        double s = b[r];
+        for (int c = r + 1; c < 3; ++c) s -= A[r][c] * out[c];
+        out[r] = s / A[r][r];
+        if (!std::isfinite(out[r])) return false;
+    }
+    return true;
+}
 
 struct CalibrateStats
 {
@@ -177,6 +207,8 @@ struct CalibrateStats
     bool usedDirectDpiTiming = false;
     bool usedCleanPartTiming = false;
     bool usedCalibratedCommScale = false;
+    bool usedRidgeCommRegression = false;
+    double baseRtlPearsonR = 0.0;
     double dpiTotalMs = 0.0;
     double dpiTotalWorkAdded = 0.0;
     double dpiKappaUnitsPerMs = 0.0;
@@ -581,76 +613,186 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     std::vector<uint64_t> dpiDemandExp(out.demandCount(), 0ULL);
     stats.usedCleanPartTiming = prof.hasCleanPartTiming;
 
+    // Precompute per-partition timed DPI milliseconds and Stage-1 phase timing sums
+    std::array<double, kMaxParts> partDpiMs{};
+    partDpiMs.fill(0.0);
+    double totalUniqueDpiMs = 0.0;
+    if (!pureStaticTest && !dpiTimeMsByHash.empty() && stats.opsDpicTotal > 0)
+    {
+        for (const auto &rec : opTable.ops)
+        {
+            const auto cls = static_cast<OpPgoClass>(rec.flags & 0x07u);
+            if (cls != OpPgoClass::kDpicCall) continue;
+            const auto it = dpiTimeMsByHash.find(rec.opSymHash);
+            if (it == dpiTimeMsByHash.end() || it->second <= 0.0) continue;
+            const double ms = it->second;
+            totalUniqueDpiMs += ms;
+            uint32_t mask = 0u;
+            for (uint32_t a : out.demandSpan(rec.demandId))
+                mask |= (1u << stage1Assign[a]);
+            while (mask)
+            {
+                const uint32_t p = static_cast<uint32_t>(__builtin_ctz(mask));
+                mask &= (mask - 1u);
+                partDpiMs[p] += ms;
+            }
+        }
+    }
+
+    double sumEvalMs = 0.0;
+    double sumIaMs = 0.0;
+    double sumUpMs = 0.0;
+    for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+    {
+        sumEvalMs += prof.partEvalMs[p];
+        sumIaMs += prof.partInputApplyMs[p];
+        sumUpMs += prof.partUpdatePushMs[p];
+    }
+
+    ObjectiveParams zeroDpiCompParams = defaultObjectiveParamsForModel(out);
+    zeroDpiCompParams.gammaDpic = 0.0;
+    if (opts.autoCommScale)
+    {
+        zeroDpiCompParams.pgoRecvCommScale = 0.0;
+        zeroDpiCompParams.pgoSendCommScale = 0.0;
+    }
+    const auto zeroDpiCompScores = computePhaseScores(
+        pgoSum.parts, bundled.words, isolatedCount, zeroDpiCompParams, pgoSum.activeTotalWordUnits);
+
+    // 4a. Joint bounded non-negative ridge regression of Stage-1 total non-DPI time
+    //     (rtl_eval_ms + input_apply_ms + update_push_ms) onto [rtlComp, rawRecvComm, rawSendComm].
+    //     Captures BOTH explicit input_apply/update_push cost AND indirect eval-side L2/L3 cache-line
+    //     coherency / dirty-wakeup cost, while yielding pure-compute kappaScaleFactor for direct DPI.
+    constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
+    std::vector<double> baseX0, baseYRtl;
+    double sumX0 = 0.0, sumX1 = 0.0, sumX2 = 0.0, sumYRtl = 0.0;
+    uint32_t validOrdParts = 0;
+    for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+    {
+        if (prof.partEvalMs[p] <= 0.0) continue;
+        const auto &pm = pgoSum.parts[p];
+        const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
+        const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
+        const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
+        const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
+                        + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+        const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
+        const double yRtl = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]);
+        baseX0.push_back(x0);
+        baseYRtl.push_back(yRtl);
+        sumX0 += x0;
+        sumX1 += x1;
+        sumX2 += x2;
+        sumYRtl += yRtl;
+        ++validOrdParts;
+    }
+    const double rBase = (baseX0.size() >= 3) ? pearsonCorr(baseX0, baseYRtl) : 1.0;
+    stats.baseRtlPearsonR = rBase;
+    double kappaPureScaleFactor = 1.0;
+
+    if (!pureStaticTest && opts.autoCommScale && sumEvalMs > 1e-6 && (sumIaMs > 1e-6 || sumUpMs > 1e-6) &&
+        sumX0 > 1.0 && sumYRtl > 1e-3)
+    {
+        const double prRecv = (sumIaMs > 1e-6 && sumX1 > 1.0)
+            ? std::clamp((sumIaMs / sumEvalMs) * (sumX0 / sumX1), 0.10, 1.00)
+            : 1.0;
+        const double prSend = (sumUpMs > 1e-6 && sumX2 > 1.0)
+            ? std::clamp((sumUpMs / sumEvalMs) * (sumX0 / sumX2), 0.10, 1.50)
+            : 1.0;
+
+        bool solvedRidge = false;
+        if (validOrdParts >= 8 && sumX1 > 1.0 && sumX2 > 1.0)
+        {
+            const double kappa0 = sumX0 / sumYRtl;
+            // Stronger ridge shrinkage when host contention degrades Stage-1 RTL timing correlation
+            // (clean hosts yield rBase ~ 0.82-0.90; heavily contended hosts drop below 0.70).
+            const double alphaRidge = (rBase >= 0.72) ? 0.08 : 0.50;
+            std::array<std::array<double, 3>, 3> A{};
+            std::array<double, 3> rhs{};
+            double ss1 = 0.0, ss2 = 0.0;
+            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+            {
+                if (prof.partEvalMs[p] <= 0.0) continue;
+                const auto &pm = pgoSum.parts[p];
+                const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
+                const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
+                const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
+                const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
+                        + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
+                const double yU = (std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]) +
+                                   prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) * kappa0;
+                const double xv[3] = {x0, x1, x2};
+                for (int r = 0; r < 3; ++r)
+                {
+                    rhs[r] += xv[r] * yU;
+                    for (int c = 0; c < 3; ++c) A[r][c] += xv[r] * xv[c];
+                }
+                ss1 += x1 * x1;
+                ss2 += x2 * x2;
+            }
+            A[1][1] += alphaRidge * ss1;
+            rhs[1] += alphaRidge * ss1 * prRecv;
+            A[2][2] += alphaRidge * ss2;
+            rhs[2] += alphaRidge * ss2 * prSend;
+
+            std::array<double, 3> beta{};
+            if (solve3x3(A, rhs, beta) && beta[0] > 0.30)
+            {
+                const double b0Clamped = std::clamp(beta[0], 0.55, 1.25);
+                kappaPureScaleFactor = 1.0 / b0Clamped;
+                out.pgoRecvCommScale = std::clamp(beta[1] / beta[0], std::max(0.15, prRecv), 1.00);
+                out.pgoSendCommScale = std::clamp(beta[2] / beta[0], std::max(0.20, prSend), 2.25);
+                stats.usedCalibratedCommScale = true;
+                stats.usedRidgeCommRegression = true;
+                solvedRidge = true;
+            }
+        }
+        if (!solvedRidge)
+        {
+            if (sumIaMs > 1e-6 && sumX1 > 1.0)
+            {
+                out.pgoRecvCommScale = prRecv;
+                stats.usedCalibratedCommScale = true;
+            }
+            if (sumUpMs > 1e-6 && sumX2 > 1.0)
+            {
+                out.pgoSendCommScale = prSend;
+                stats.usedCalibratedCommScale = true;
+            }
+        }
+    }
+    stats.fittedRecvCommScale = out.pgoRecvCommScale;
+    stats.fittedSendCommScale = out.pgoSendCommScale;
+
+    // 4b. Direct per-site DPI calibration (using pure-compute kappaPure) or fallback bit-width gammaDpic
     if (opts.autoGammaDpic)
     {
-        ObjectiveParams zeroDpiParams = defaultObjectiveParamsForModel(out);
-        zeroDpiParams.gammaDpic = 0.0;
-        // Measure pure eval compute units against partEvalMs (exclude receiver-pull / sender-push comm,
-        // which are timed separately in partInputApplyMs / partUpdatePushMs).
-        if (opts.autoCommScale)
-        {
-            zeroDpiParams.pgoRecvCommScale = 0.0;
-            zeroDpiParams.pgoSendCommScale = 0.0;
-        }
-        const auto zeroDpiScores = computePhaseScores(pgoSum.parts, bundled.words, isolatedCount, zeroDpiParams, pgoSum.activeTotalWordUnits);
-
         bool appliedDirectDpi = false;
-        if (!pureStaticTest && !dpiTimeMsByHash.empty() && stats.opsDpicTotal > 0)
+        if (!pureStaticTest && totalUniqueDpiMs > 0.0 && sumYRtl > 1e-3 && sumX0 > 1.0)
         {
-            std::array<double, kMaxParts> partDpiMs{};
-            partDpiMs.fill(0.0);
-            double totalUniqueDpiMs = 0.0;
+            const double probeBias = prof.hasCleanPartTiming ? 1.0 : 1.25;
+            const double kappaClean = probeBias * (sumX0 / sumYRtl) * kappaPureScaleFactor;
+            const double invOneMinusAlpha = 1.0 / std::max(0.5, 1.0 - zeroDpiCompParams.alphaRaw);
             for (const auto &rec : opTable.ops)
             {
                 const auto cls = static_cast<OpPgoClass>(rec.flags & 0x07u);
                 if (cls != OpPgoClass::kDpicCall) continue;
                 const auto it = dpiTimeMsByHash.find(rec.opSymHash);
                 if (it == dpiTimeMsByHash.end() || it->second <= 0.0) continue;
-                const double ms = it->second;
-                totalUniqueDpiMs += ms;
-                uint32_t mask = 0u;
-                for (uint32_t a : out.demandSpan(rec.demandId))
-                    mask |= (1u << stage1Assign[a]);
-                while (mask)
-                {
-                    const uint32_t p = static_cast<uint32_t>(__builtin_ctz(mask));
-                    mask &= (mask - 1u);
-                    partDpiMs[p] += ms;
-                }
+                const double wDpi = kappaClean * it->second;
+                const uint64_t addExp = std::max<uint64_t>(
+                    1ULL, static_cast<uint64_t>(std::llround(64.0 * wDpi * invOneMinusAlpha)));
+                out.demandFixedExp0[rec.demandId] += addExp;
+                dpiDemandExp[rec.demandId] += addExp;
+                ++stats.opsDpicTimed;
+                stats.dpiTotalWorkAdded += wDpi;
             }
-            double sumWRtl = 0.0, sumTRtl = 0.0;
-            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
-            {
-                if (prof.partEvalMs[p] <= 0.0) continue;
-                const double rtlMs = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]);
-                sumWRtl += (zeroDpiScores.load0[p] + zeroDpiScores.load1[p]);
-                sumTRtl += rtlMs;
-            }
-            if (totalUniqueDpiMs > 0.0 && sumTRtl > 1e-3 && sumWRtl > 1.0)
-            {
-                const double probeBias = prof.hasCleanPartTiming ? 1.0 : 1.25;
-                const double kappaClean = probeBias * (sumWRtl / sumTRtl);
-                const double invOneMinusAlpha = 1.0 / std::max(0.5, 1.0 - zeroDpiParams.alphaRaw);
-                for (const auto &rec : opTable.ops)
-                {
-                    const auto cls = static_cast<OpPgoClass>(rec.flags & 0x07u);
-                    if (cls != OpPgoClass::kDpicCall) continue;
-                    const auto it = dpiTimeMsByHash.find(rec.opSymHash);
-                    if (it == dpiTimeMsByHash.end() || it->second <= 0.0) continue;
-                    const double wDpi = kappaClean * it->second;
-                    const uint64_t addExp = std::max<uint64_t>(
-                        1ULL, static_cast<uint64_t>(std::llround(64.0 * wDpi * invOneMinusAlpha)));
-                    out.demandFixedExp0[rec.demandId] += addExp;
-                    dpiDemandExp[rec.demandId] += addExp;
-                    ++stats.opsDpicTimed;
-                    stats.dpiTotalWorkAdded += wDpi;
-                }
-                out.pgoGammaDpic = 0.0;
-                stats.usedDirectDpiTiming = true;
-                stats.dpiTotalMs = totalUniqueDpiMs;
-                stats.dpiKappaUnitsPerMs = kappaClean;
-                appliedDirectDpi = true;
-            }
+            out.pgoGammaDpic = 0.0;
+            stats.usedDirectDpiTiming = true;
+            stats.dpiTotalMs = totalUniqueDpiMs;
+            stats.dpiKappaUnitsPerMs = kappaClean;
+            appliedDirectDpi = true;
         }
 
         if (!appliedDirectDpi)
@@ -663,7 +805,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 const double ms = prof.partEvalMs[p];
                 if (dBits <= 64ULL && ms > 0.0)
                 {
-                    noDpiWorkSum += (zeroDpiScores.load0[p] + zeroDpiScores.load1[p]);
+                    noDpiWorkSum += (zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p]);
                     noDpiMsSum += ms;
                 }
             }
@@ -675,7 +817,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     const uint64_t dBits = pgoSum.parts[p].dpicOperandBits + pgoSum.parts[p].dpicResultBits;
                     if (dBits > 64ULL && prof.partEvalMs[p] > 0.0)
                     {
-                        const double baseLoad = zeroDpiScores.load0[p] + zeroDpiScores.load1[p];
+                        const double baseLoad = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
                         dpiExcessWorkSum += std::max(0.0, kappa * prof.partEvalMs[p] - baseLoad);
                         dpiBitsSum += static_cast<double>(dBits);
                     }
@@ -690,49 +832,42 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     }
     stats.fittedGammaDpic = out.pgoGammaDpic;
 
-    // 4b. Bounded Stage-1 empirical hardware-efficiency transfer (captures branch/I-cache/memory
-    // CPI differences across RTL cones strictly from Stage-1 partEvalMs, shrunk toward 1.0).
-    // Preserves direct rdtsc()-timed DPI work exact while scaling only the RTL portion.
-    // Compare partEvalMs against pure eval compute units (zero comm pollution when autoCommScale is active).
-    double sumEvalMs = 0.0;
-    double sumIaMs = 0.0;
-    double sumUpMs = 0.0;
-    for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
-    {
-        sumEvalMs += prof.partEvalMs[p];
-        sumIaMs += prof.partInputApplyMs[p];
-        sumUpMs += prof.partUpdatePushMs[p];
-    }
-    if (!pureStaticTest && opts.gammaEmp > 0.0 && sumEvalMs > 1e-6)
+    // 4c. Bounded Stage-1 empirical hardware-efficiency transfer (captures residual non-comm
+    //     CPI differences across RTL cones after comm regression, with noisy-host damping).
+    const double noiseTrust = (validOrdParts >= 8) ? std::clamp((rBase - 0.60) / 0.20, 0.0, 1.0) : 1.0;
+    const double effGammaEmp = std::clamp(opts.gammaEmp, 0.0, 1.0) * noiseTrust;
+    if (!pureStaticTest && effGammaEmp > 1e-6 && sumEvalMs > 1e-6)
     {
         const auto pgoSumWithDpi = stats.usedDirectDpiTiming
             ? evaluateFull(out, stage1Assign, isolatedCount)
             : pgoSum;
-        auto baseObj = defaultObjectiveParamsForModel(out);
-        if (opts.autoCommScale)
-        {
-            baseObj.pgoRecvCommScale = 0.0;
-            baseObj.pgoSendCommScale = 0.0;
-        }
-        const auto baseScores = computePhaseScores(pgoSumWithDpi.parts, bundled.words, isolatedCount, baseObj, pgoSumWithDpi.activeTotalWordUnits);
+        const auto baseObj = defaultObjectiveParamsForModel(out);
+        const auto baseScores = computePhaseScores(
+            pgoSumWithDpi.parts, bundled.words, isolatedCount, baseObj, pgoSumWithDpi.activeTotalWordUnits);
         const double ordN = static_cast<double>(std::max<uint32_t>(1u, kMaxParts - isolatedCount));
         double sumBasePred = 0.0;
+        double sumTargetMs = 0.0;
         for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+        {
             sumBasePred += (baseScores.load0[p] + baseScores.load1[p]);
-        const double meanMs = sumEvalMs / ordN;
+            sumTargetMs += prof.partEvalMs[p] +
+                (stats.usedCalibratedCommScale ? (prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) : 0.0);
+        }
+        const double meanMs = sumTargetMs / ordN;
         const double meanPred = sumBasePred / ordN;
         if (meanMs > 1e-6 && meanPred > 1.0)
         {
             std::array<double, kMaxParts> partRho{};
             partRho.fill(1.0);
-            const double gEmp = std::clamp(opts.gammaEmp, 0.0, 1.0);
             for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
             {
                 const double pr = baseScores.load0[p] + baseScores.load1[p];
-                if (pr > 1.0 && prof.partEvalMs[p] > 0.0)
+                const double tMs = prof.partEvalMs[p] +
+                    (stats.usedCalibratedCommScale ? (prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) : 0.0);
+                if (pr > 1.0 && tMs > 0.0)
                 {
-                    const double rawRho = (prof.partEvalMs[p] / meanMs) / (pr / meanPred);
-                    partRho[p] = std::clamp((1.0 - gEmp) * 1.0 + gEmp * rawRho, 0.70, 1.45);
+                    const double rawRho = (tMs / meanMs) / (pr / meanPred);
+                    partRho[p] = std::clamp((1.0 - effGammaEmp) * 1.0 + effGammaEmp * rawRho, 0.65, 1.50);
                 }
             }
             for (uint32_t d = 0; d < out.demandCount(); ++d)
@@ -754,49 +889,6 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     }
 
     const auto finalPgoSum = evaluateFull(out, stage1Assign, isolatedCount);
-
-    // 4c. Empirically calibrate receiver-pull and sender-publish communication weights from Stage-1
-    // partInputApplyMs / partUpdatePushMs relative to partEvalMs so all phases share one physical
-    // time scale (units/ms) and receiver-pull over-weighting cannot distort compute load balance.
-    if (!pureStaticTest && opts.autoCommScale && sumEvalMs > 1e-6 && (sumIaMs > 1e-6 || sumUpMs > 1e-6))
-    {
-        auto evalCompObj = defaultObjectiveParamsForModel(out);
-        evalCompObj.pgoRecvCommScale = 0.0;
-        evalCompObj.pgoSendCommScale = 0.0;
-        const auto evalCompScores = computePhaseScores(
-            finalPgoSum.parts, bundled.words, isolatedCount, evalCompObj, finalPgoSum.activeTotalWordUnits);
-        double sumEvalComp = 0.0;
-        double sumRawRecv = 0.0;
-        double sumRawSend = 0.0;
-        constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
-        for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
-        {
-            const auto &pm = finalPgoSum.parts[p];
-            sumEvalComp += (evalCompScores.load0[p] + evalCompScores.load1[p]);
-            const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
-            const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
-            sumRawRecv += 10.0 * actRecv + 0.60 * static_cast<double>(pm.unbundledRecvWords);
-            sumRawSend += 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
-        }
-        if (sumEvalComp > 1.0)
-        {
-            if (sumIaMs > 1e-6 && sumRawRecv > 1.0)
-            {
-                const double hatRecv = (sumIaMs / sumEvalMs) * (sumEvalComp / sumRawRecv);
-                out.pgoRecvCommScale = std::clamp(hatRecv, 0.10, 1.50);
-                stats.usedCalibratedCommScale = true;
-            }
-            if (sumUpMs > 1e-6 && sumRawSend > 1.0)
-            {
-                const double hatSend = (sumUpMs / sumEvalMs) * (sumEvalComp / sumRawSend);
-                out.pgoSendCommScale = std::clamp(hatSend, 0.10, 1.50);
-                stats.usedCalibratedCommScale = true;
-            }
-        }
-    }
-    stats.fittedRecvCommScale = out.pgoRecvCommScale;
-    stats.fittedSendCommScale = out.pgoSendCommScale;
-
     const auto pgoObj = defaultObjectiveParamsForModel(out);
     const auto pgoScores = computePhaseScores(finalPgoSum.parts, bundled.words, isolatedCount, pgoObj, finalPgoSum.activeTotalWordUnits);
 
@@ -859,6 +951,8 @@ void writeCalibrationReport(const std::filesystem::path &reportPath,
     os << "  \"pgo_recv_comm_scale\": " << pgoModel.pgoRecvCommScale << ",\n";
     os << "  \"pgo_send_comm_scale\": " << pgoModel.pgoSendCommScale << ",\n";
     os << "  \"used_calibrated_comm_scale\": " << (stats.usedCalibratedCommScale ? "true" : "false") << ",\n";
+    os << "  \"used_ridge_comm_regression\": " << (stats.usedRidgeCommRegression ? "true" : "false") << ",\n";
+    os << "  \"base_rtl_pearson_r\": " << stats.baseRtlPearsonR << ",\n";
     os << "  \"used_direct_dpi_timing\": " << (stats.usedDirectDpiTiming ? "true" : "false") << ",\n";
     os << "  \"used_clean_part_timing\": " << (stats.usedCleanPartTiming ? "true" : "false") << ",\n";
     os << "  \"ops_dpic_total\": " << stats.opsDpicTotal << ",\n";
@@ -1292,6 +1386,10 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         const uint32_t wInt = static_cast<uint32_t>(std::clamp<int64_t>(std::llround(w), 1LL, 65535LL));
         valueEdges.emplace_back(std::move(pins), wInt);
     }
+    // Keep non-replicable negedge latch/state owners co-located with their consumers so fused
+    // single-eval partitions never incur a mid-cycle cross-partition negedge spin-wait barrier.
+    for (const auto &[na, da] : collectNegOwnerConsumerPairs(m))
+        valueEdges.emplace_back(std::vector<uint32_t>{na, da}, 50000u);
 
     std::vector<uint32_t> pieceEdgeWeights(m.pieceCount(), 0u);
     std::size_t pieceMultiCount = 0;
@@ -1843,6 +1941,130 @@ int runSelfTest()
             std::filesystem::remove_all(tmpDir);
             throw std::runtime_error("self-test failed: reweight-hgr did not preserve POSTCUT3 comm scales");
         }
+
+        // Test 7: 16-partition joint 3x3 bounded ridge regression recovers indirect eval-side comm cost
+        ModelData mR;
+        mR.atomCount = 17; // atom 0 isolated (P0), atoms 1..16 in P1..P16
+        mR.atomSinkCount.assign(17, 4);
+        mR.atomBankedCount.assign(17, 0);
+        mR.atomDpicCalls.assign(17, 0);
+        mR.atomDpicOperandBits.assign(17, 0);
+        mR.atomDpicResultBits.assign(17, 0);
+        mR.atomHgrWeights.assign(17, {100, 100, 100, 100, 100, 100});
+        mR.ownerOffsets = {0};
+        mR.pieceOffsets = {0};
+
+        OpTableData tabR;
+        tabR.atomCount = 17;
+        tabR.demandCount = 16;
+        tabR.condItemCount = 0;
+        tabR.valueCount = 16;
+
+        mR.demandOffsets.push_back(0);
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            mR.demandAtoms.push_back(i + 1);
+            mR.demandOffsets.push_back(i + 1);
+            mR.demandStaticFull.push_back(500);
+            mR.demandFixedRaw0.push_back(500);
+            mR.demandFixedRaw1.push_back(0);
+            mR.demandFixedLeg0.push_back(250);
+            mR.demandFixedLeg1.push_back(0);
+
+            OpTableRecord rec{};
+            rec.opSymHash = fnv1a64("_ridge_op_" + std::to_string(i));
+            rec.demandId = i;
+            rec.condItemIdx = -1;
+            rec.bodyWork = 100;
+            rec.staticPrior = 0.5f;
+            rec.fixedMask = 1u;
+            rec.flags = static_cast<uint8_t>(OpPgoClass::kCompute);
+            rec.staticExpWork = static_cast<uint32_t>(evalOpExpWork(rec, 0.5, 0.0, 0.0));
+            tabR.ops.push_back(rec);
+            mR.demandFixedExp0.push_back(rec.staticExpWork);
+            mR.demandFixedExp1.push_back(0);
+        }
+
+        // Create 16 cross-partition values with varied widths so actRecv and actSent vary independently of compute
+        // while keeping realistic compute-to-comm ratio (~3:1) so baseline RTL correlation is healthy (>0.80).
+        mR.valueReaderOffsets.push_back(0);
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            const uint32_t wAtom = i + 1;
+            const uint32_t rAtom = ((i + 5) % 16) + 1;
+            const uint64_t width = 64ULL * (2ULL + ((i * 7ULL) % 16ULL));
+            mR.values.push_back({1000 + i, wAtom, wolvrix::lib::transform::kRepcutNoAtom, width});
+            mR.valueReaderAtoms.push_back(rAtom);
+            mR.valueReaderOffsets.push_back(i + 1);
+
+            ValueTableRecord vr{};
+            vr.valSymHash = fnv1a64("_ridge_val_" + std::to_string(i));
+            vr.writerOpRec = i;
+            vr.readerOffset = 0;
+            vr.readerCount = 0;
+            vr.staticTau = 0.5f;
+            tabR.values.push_back(vr);
+        }
+
+        std::vector<uint32_t> assignR(17, 0);
+        for (uint32_t i = 0; i < 17; ++i) assignR[i] = i;
+
+        PgoProfileData profR;
+        profR.warmupCycles = 1000;
+        profR.sampledCycles = 4000;
+        profR.hasCleanPartTiming = true;
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            const uint32_t fires = 1000u + 200u * i;
+            profR.opSamples.push_back(MappedOpSample{
+                .opSymHash = tabR.ops[i].opSymHash,
+                .minFires = fires,
+                .maxFires = fires,
+                .isCommitEn = 0,
+                .copyCount = 1,
+                .emittedStmtQ4 = static_cast<uint16_t>((160 + 80 * (i % 5)) * 16),
+                .sumFires = fires,
+            });
+            profR.valSliceSamples.push_back(MappedValSliceSample{
+                .valSymHash = tabR.values[i].valSymHash,
+                .minFires = 2000u,
+            });
+        }
+        // Synthesize ground-truth timings where explicit ia/up are small (~0.15x) but eval_ms also carries
+        // strong indirect comm cost: total true scale recv=0.65, send=1.50!
+        CalibrateOptions probeOpts{};
+        probeOpts.autoCommScale = false;
+        probeOpts.gammaEmp = 0.0;
+        const auto mRBase = calibratePostcutModel(mR, tabR, profR, assignR, 1, 256, probeOpts);
+        const auto sRBase = evaluateFull(mRBase, assignR, 1);
+        auto compObjR = defaultObjectiveParamsForModel(mRBase);
+        compObjR.pgoRecvCommScale = 0.0;
+        compObjR.pgoSendCommScale = 0.0;
+        const auto compScR = computePhaseScores(sRBase.parts, 16, 1, compObjR, sRBase.activeTotalWordUnits);
+        constexpr double kTrueKappa = 25.0;
+        for (uint32_t p = 1; p <= 16; ++p)
+        {
+            const auto &pm = sRBase.parts[p];
+            const double compU = compScR.load0[p] + compScR.load1[p];
+            const double rawR = 10.0 * (static_cast<double>(pm.activeRecvWordUnits) / 1024.0) +
+                                0.60 * static_cast<double>(pm.unbundledRecvWords);
+            const double rawS = 4.0 * (static_cast<double>(pm.activeSentWordUnits) / 1024.0) +
+                                0.20 * static_cast<double>(pm.uniqueSentWords);
+            profR.partInputApplyMs[p] = (0.15 * rawR) / kTrueKappa;
+            profR.partUpdatePushMs[p] = (0.20 * rawS) / kTrueKappa;
+            profR.partEvalMs[p] = (compU + 0.50 * rawR + 1.30 * rawS) / kTrueKappa;
+        }
+        CalibrateStats stRidge{};
+        CalibrateOptions ridgeOpts{};
+        ridgeOpts.gammaEmp = 0.0;
+        const auto mRidge = calibratePostcutModel(mR, tabR, profR, assignR, 1, 256, ridgeOpts, &stRidge);
+        if (!stRidge.usedRidgeCommRegression ||
+            !(mRidge.pgoRecvCommScale > 0.35 && mRidge.pgoRecvCommScale < 0.90) ||
+            !(mRidge.pgoSendCommScale > 0.90 && mRidge.pgoSendCommScale < 2.00))
+        {
+            std::filesystem::remove_all(tmpDir);
+            throw std::runtime_error("self-test failed: 3x3 ridge regression did not recover indirect eval-side comm scales");
+        }
     }
     std::filesystem::remove_all(tmpDir);
 
@@ -2000,6 +2222,7 @@ int main(int argc, char **argv)
                   << " gamma_dpic=" << pgoModel.pgoGammaDpic
                   << " recv_comm_scale=" << pgoModel.pgoRecvCommScale
                   << " send_comm_scale=" << pgoModel.pgoSendCommScale
+                  << " ridge_comm=" << (stats.usedRidgeCommRegression ? 1 : 0)
                   << " spearman_rho=" << stats.staticSpearmanRho << "->" << stats.pgoSpearmanRho
                   << " pearson_r=" << stats.staticPearsonR << "->" << stats.pgoPearsonR
                   << std::endl;

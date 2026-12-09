@@ -276,10 +276,24 @@ class Pipeline:
         self.pgo_lambda = 0.05 if raw_lambda is None else float(raw_lambda)
         raw_p2_seeds = getattr(args, 'pgo_p2_seeds', None)
         self.pgo_p2_seeds = int(self.config['solver_runs']) if raw_p2_seeds is None else int(raw_p2_seeds)
+        raw_extra_imgs = getattr(args, 'pgo_extra_image', None) or ()
+        primary_img = self.args.image.resolve()
+        extra_imgs = []
+        seen_imgs = {primary_img}
+        for raw_img in raw_extra_imgs:
+            resolved_img = Path(raw_img).resolve()
+            if resolved_img not in seen_imgs:
+                seen_imgs.add(resolved_img)
+                extra_imgs.append(resolved_img)
+        self.pgo_extra_images = extra_imgs
+        raw_env_floor = getattr(args, 'pgo_envelope_floor', None)
+        self.pgo_envelope_floor = 0.70 if raw_env_floor is None else float(raw_env_floor)
         if self.pgo_global_repartition and not self.pgo_calibrate:
             raise ValueError('--pgo-global-repartition requires --pgo-calibrate')
         if (self.pgo_profile is not None or self.pgo_from_stage is not None) and not self.pgo_calibrate:
             raise ValueError('--pgo-profile and --pgo-from-stage require --pgo-calibrate')
+        if self.pgo_extra_images and not self.pgo_calibrate:
+            raise ValueError('--pgo-extra-image requires --pgo-calibrate')
         if self.pgo_profile is not None and self.pgo_from_stage is not None:
             raise ValueError('--pgo-profile and --pgo-from-stage are mutually exclusive')
         if self.pgo_calibrate and not self.postcut_refine:
@@ -288,6 +302,8 @@ class Pipeline:
             raise ValueError('--pgo-warmup-cycles must be >= 0 and --pgo-sample-cycles must be >= 1')
         if not (0.0 <= self.pgo_lambda <= 1.0):
             raise ValueError('--pgo-lambda must be between 0.0 and 1.0')
+        if not (0.0 < self.pgo_envelope_floor <= 1.0):
+            raise ValueError('--pgo-envelope-floor must be in (0.0, 1.0]')
         if self.pgo_p2_seeds < 1:
             raise ValueError('--pgo-p2-seeds must be >= 1')
         self._viable_seeds = []
@@ -433,14 +449,15 @@ class Pipeline:
         command = ['taskset', '-c', ','.join(map(str, self.runtime)), *command]
         return command
 
-    def _runtime_command(self, binary, cycles, timing_path=None, trace=None):
+    def _runtime_command(self, binary, cycles, timing_path=None, trace=None, image=None):
         env = self._runtime_env(timing_path=timing_path, trace=trace)
         command = self._runtime_prefix()
         if self.performance:
             command += ['env', 'LD_PRELOAD=' + env['LD_PRELOAD'],
                         'REPCUT_CODEPAGE_MODE=' + env['REPCUT_CODEPAGE_MODE']]
+        image_path = (Path(image) if image is not None else self.args.image).resolve()
         command += [
-            str(binary), '-i', str(self.args.image.resolve()), '--diff', str(self.args.nemu.resolve()),
+            str(binary), '-i', str(image_path), '--diff', str(self.args.nemu.resolve()),
             '-b', '0', '-e', '0', '-C', str(cycles)]
         if self.performance:
             # Keep preload/code-page variables after taskset/numactl/setarch;
@@ -717,7 +734,7 @@ class Pipeline:
     def collect_pgo_profile(self, stage1_labels: Path) -> Path:
         from grhsim32_pgo_probe import (
             build_pgo_probe_stage,
-            convert_raw_counts_to_pgo_profile,
+            merge_raw_counts_to_pgo_profile,
             parse_part_timing_from_jsonl_or_log,
             subtract_part_timings,
         )
@@ -741,43 +758,58 @@ class Pipeline:
         )
         pgo_dir = self.out / 'pgo'
         pgo_dir.mkdir(parents=True, exist_ok=True)
-        raw_dump = pgo_dir / 'pgo_raw_counts.bin'
         profile_path = pgo_dir / 'pgo_profile.bin'
         total_cycles = self.pgo_warmup_cycles + self.pgo_sample_cycles
-        cmd, run_env = self._runtime_command(built['emu'], total_cycles, timing_path=pgo_dir / 'probe.timing.jsonl')
-        run_env = dict(
-            run_env,
-            XS_REPCUT_STEP_TIMING='1',
-            WOLVRIX_PGO_RAW_OUT=str(raw_dump),
-            WOLVRIX_PGO_WARMUP_CYCLES=str(self.pgo_warmup_cycles),
-            WOLVRIX_PGO_SAMPLE_CYCLES=str(self.pgo_sample_cycles),
-        )
-        self.run_command(cmd, pgo_dir / 'probe.log', env=run_env)
-
-        # Also measure exact uninstrumented -O3 steady-state partition timings T(warmup+sample) - T(warmup)
-        # using the already-built clean Stage-1 emu (~1.2 s total, zero extra compilation).
-        clean_part_timings = None
         clean_emu = source_stage / 'harness/grhsim-compile/emu'
-        if clean_emu.is_file():
-            c_end_t = pgo_dir / 'clean_end.timing.jsonl'
-            c_end_log = pgo_dir / 'clean_end.log'
-            cmd_end, env_end = self._runtime_command(clean_emu, total_cycles, timing_path=c_end_t)
-            self.run_command(cmd_end, c_end_log, env=dict(env_end, XS_REPCUT_STEP_TIMING='1'))
-            t_end = parse_part_timing_from_jsonl_or_log(c_end_t, c_end_log)
-            if t_end is not None:
-                if self.pgo_warmup_cycles > 0:
-                    c_beg_t = pgo_dir / 'clean_warmup.timing.jsonl'
-                    c_beg_log = pgo_dir / 'clean_warmup.log'
-                    cmd_beg, env_beg = self._runtime_command(clean_emu, self.pgo_warmup_cycles, timing_path=c_beg_t)
-                    self.run_command(cmd_beg, c_beg_log, env=dict(env_beg, XS_REPCUT_STEP_TIMING='1'))
-                    t_beg = parse_part_timing_from_jsonl_or_log(c_beg_t, c_beg_log)
-                    if t_beg is not None:
-                        clean_part_timings = subtract_part_timings(t_end, t_beg)
-                else:
-                    clean_part_timings = t_end
+        probe_images = [self.args.image.resolve(), *self.pgo_extra_images]
+        raw_runs = []
+        for idx, img_path in enumerate(probe_images):
+            if not img_path.is_file():
+                raise FileNotFoundError(f'PGO probe image not found: {img_path}')
+            slug = re.sub(r'[^A-Za-z0-9_.-]+', '_', img_path.stem).strip('_') or f'img{idx}'
+            suffix = '' if idx == 0 else f'_w{idx}_{slug}'
+            raw_dump = pgo_dir / f'pgo_raw_counts{suffix}.bin'
+            cmd, run_env = self._runtime_command(
+                built['emu'], total_cycles, timing_path=pgo_dir / f'probe{suffix}.timing.jsonl', image=img_path)
+            run_env = dict(
+                run_env,
+                XS_REPCUT_STEP_TIMING='1',
+                WOLVRIX_PGO_RAW_OUT=str(raw_dump),
+                WOLVRIX_PGO_WARMUP_CYCLES=str(self.pgo_warmup_cycles),
+                WOLVRIX_PGO_SAMPLE_CYCLES=str(self.pgo_sample_cycles),
+            )
+            self.run_command(cmd, pgo_dir / f'probe{suffix}.log', env=run_env)
 
-        summary = convert_raw_counts_to_pgo_profile(
-            raw_dump, built['manifest'], profile_path, clean_part_timings=clean_part_timings)
+            # Also measure exact uninstrumented -O3 steady-state partition timings T(warmup+sample) - T(warmup)
+            # using the already-built clean Stage-1 emu (~1.2 s total per workload, zero extra compilation).
+            clean_part_timings = None
+            if clean_emu.is_file():
+                c_end_t = pgo_dir / f'clean_end{suffix}.timing.jsonl'
+                c_end_log = pgo_dir / f'clean_end{suffix}.log'
+                cmd_end, env_end = self._runtime_command(clean_emu, total_cycles, timing_path=c_end_t, image=img_path)
+                self.run_command(cmd_end, c_end_log, env=dict(env_end, XS_REPCUT_STEP_TIMING='1'))
+                t_end = parse_part_timing_from_jsonl_or_log(c_end_t, c_end_log)
+                if t_end is not None:
+                    if self.pgo_warmup_cycles > 0:
+                        c_beg_t = pgo_dir / f'clean_warmup{suffix}.timing.jsonl'
+                        c_beg_log = pgo_dir / f'clean_warmup{suffix}.log'
+                        cmd_beg, env_beg = self._runtime_command(
+                            clean_emu, self.pgo_warmup_cycles, timing_path=c_beg_t, image=img_path)
+                        self.run_command(cmd_beg, c_beg_log, env=dict(env_beg, XS_REPCUT_STEP_TIMING='1'))
+                        t_beg = parse_part_timing_from_jsonl_or_log(c_beg_t, c_beg_log)
+                        if t_beg is not None:
+                            clean_part_timings = subtract_part_timings(t_end, t_beg)
+                    else:
+                        clean_part_timings = t_end
+
+            raw_runs.append({
+                'label': img_path.stem,
+                'raw_path': raw_dump,
+                'clean_part_timings': clean_part_timings,
+            })
+
+        summary = merge_raw_counts_to_pgo_profile(
+            raw_runs, built['manifest'], profile_path, envelope_floor=self.pgo_envelope_floor)
         save(pgo_dir / 'probe-summary.json', summary)
         return profile_path
 
@@ -1624,6 +1656,10 @@ class Pipeline:
                                                   pgo_warmup_cycles=self.pgo_warmup_cycles if self.pgo_calibrate else None,
                                                   pgo_sample_cycles=self.pgo_sample_cycles if self.pgo_calibrate else None,
                                                   pgo_lambda=self.pgo_lambda if self.pgo_calibrate else None,
+                                                  pgo_extra_images=([str(p) for p in self.pgo_extra_images]
+                                                                    if self.pgo_calibrate else []),
+                                                  pgo_envelope_floor=(self.pgo_envelope_floor
+                                                                      if self.pgo_calibrate else None),
                                                   tmp_scratch=self.tmp_scratch,
                                                   compile_scratch_dir=(str(self.compile_scratch_dir)
                                                                        if self.compile_scratch_dir else None),
@@ -1761,6 +1797,10 @@ def main():
                         help='shrinkage weight toward static prior in [0, 1] during PGO calibration (default: 0.05)')
     parser.add_argument('--pgo-p2-seeds', type=int, default=None,
                         help='number of Phase P2 Mt-KaHyPar solver seeds when --pgo-global-repartition is active (default: config solver_runs)')
+    parser.add_argument('--pgo-extra-image', action='append', type=Path, default=None,
+                        help='additional workload image(s) probed on the same Stage-1 probe binary and merged via conservative envelope')
+    parser.add_argument('--pgo-envelope-floor', type=float, default=0.70,
+                        help='conservative envelope floor in (0, 1] for multi-workload PGO merge: max(mean, floor * max) (default: 0.70)')
     parser.add_argument('--pre-bank-accumulate', action=argparse.BooleanOptionalAction, default=None,
                         help='run accumulate_bank before initial 6-axis HGR extraction')
     parser.add_argument('--repcut-fuse-load-epoch', action=argparse.BooleanOptionalAction, default=None,
@@ -1897,6 +1937,10 @@ def main():
                               pgo_warmup_cycles=pipeline.pgo_warmup_cycles if pipeline.pgo_calibrate else None,
                               pgo_sample_cycles=pipeline.pgo_sample_cycles if pipeline.pgo_calibrate else None,
                               pgo_lambda=pipeline.pgo_lambda if pipeline.pgo_calibrate else None,
+                              pgo_extra_images=([str(p) for p in pipeline.pgo_extra_images]
+                                                if pipeline.pgo_calibrate else []),
+                              pgo_envelope_floor=(pipeline.pgo_envelope_floor
+                                                  if pipeline.pgo_calibrate else None),
                               tmp_scratch=pipeline.tmp_scratch,
                               compile_scratch_dir=(str(pipeline.compile_scratch_dir)
                                                    if pipeline.compile_scratch_dir else None),

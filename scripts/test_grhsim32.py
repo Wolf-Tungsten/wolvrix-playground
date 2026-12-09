@@ -963,6 +963,9 @@ class CleanFlowTests(unittest.TestCase):
         self.assertEqual(p22d['pgo_warmup_cycles'], 16000)
         self.assertEqual(p22d['pgo_sample_cycles'], 84000)
         self.assertAlmostEqual(p22d['pgo_lambda'], 0.05)
+        self.assertEqual(len(p22d['pgo_extra_images']), 1)
+        self.assertTrue(p22d['pgo_extra_images'][0].endswith('/ready-to-run/linux.bin'))
+        self.assertAlmostEqual(p22d['pgo_envelope_floor'], 0.70)
         self.assertTrue(p22d['output'].endswith('/build/xs/grhsim32-p22d'))
         self.assertTrue(p22d['objcache'].endswith('/build/xs/grhsim32-p22d-objcache'))
         opts = p22d['config']['options']
@@ -1027,9 +1030,13 @@ class CleanFlowTests(unittest.TestCase):
         seeds_plan = json.loads(subprocess.check_output(
             ['make', '--no-print-directory', 'grhsim32_p22d_plan',
              'XS_P22D_P2_SEEDS=12',
+             'XS_P22D_EXTRA_IMAGES=',
+             'XS_P22D_ENVELOPE_FLOOR=0.80',
              'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
             cwd=flow.ROOT, text=True))
         self.assertEqual(seeds_plan['pgo_p2_seeds'], 12)
+        self.assertEqual(seeds_plan['pgo_extra_images'], [])
+        self.assertAlmostEqual(seeds_plan['pgo_envelope_floor'], 0.80)
 
         build_dry = subprocess.check_output(
             ['make', '--no-print-directory', '-n', 'xs_grhsim_p22d_build',
@@ -1251,6 +1258,87 @@ class CleanFlowTests(unittest.TestCase):
             self.assertAlmostEqual(summary_v2['part_eval_ms'][0], 40.0, places=4)
             self.assertTrue(prof_v2_path.read_bytes().startswith(probe.PGO_PROFILE_MAGIC_V2))
 
+            # Test multi-workload conservative-envelope merge (different sampled_cycles + 0.70 floor)
+            raw_v2_b = root / 'raw_v2_linux.bin'
+            with raw_v2_b.open('wb') as fp:
+                fp.write(probe.PGO_RAW_MAGIC_V2)
+                fp.write(struct.pack('<QQ', 1000, 2000))  # half the cycles -> scaled 2x to ref 4000
+                fp.write(struct.pack('<32d', *[float(i + 1) * 0.5 for i in range(32)]))
+                fp.write(struct.pack('<32d', *[0.05 for _ in range(32)]))
+                fp.write(struct.pack('<32d', *[0.1 for _ in range(32)]))
+                fp.write(struct.pack('<d', 2.0e6))
+                for entry in manifest['parts']:
+                    nb = entry['num_compute_bits']
+                    ng = entry['num_commit_guards']
+                    nd = entry['num_dpi_sites']
+                    c_arr = [0] * nb
+                    g_arr = [0] * ng
+                    dc_arr = [0] * nd
+                    dt_arr = [0] * nd
+                    if entry['part'] == 0:
+                        c_arr[0] = 500   # scaled to 1000 vs run A 3500 -> max(2250, 0.70*3500=2450) = 2450
+                        c_arr[1] = 1500  # scaled to 3000 vs run A 25   -> max(1512.5, 0.70*3000=2100) = 2100
+                        g_arr[0] = 1000  # scaled to 2000 vs run A 1800 -> max(1900, 0.70*2000=1400) = 1900
+                        dc_arr[0] = 2000 # scaled to 4000 vs run A 4000 -> 4000
+                        dt_arr[0] = 20_000_000  # 10ms scaled 2x -> 20ms vs 15ms -> mean 17.5ms
+                    fp.write(struct.pack('<I', nb))
+                    fp.write(struct.pack(f'<{nb}I', *c_arr))
+                    fp.write(struct.pack('<I', ng))
+                    fp.write(struct.pack(f'<{ng}I', *g_arr))
+                    fp.write(struct.pack('<I', nd))
+                    fp.write(struct.pack(f'<{nd}I', *dc_arr))
+                    fp.write(struct.pack(f'<{nd}Q', *dt_arr))
+            clean_b = ([50.0] + [10.0] * 31, [1.0] * 32, [0.5] * 32)  # scaled 2x -> eval[0]=100 vs 40 -> max(70, 70)=70
+            prof_merge = root / 'profile_merged.bin'
+            summary_merge = probe.merge_raw_counts_to_pgo_profile(
+                [
+                    {'label': 'coremark', 'raw_path': raw_v2_path, 'clean_part_timings': clean_delta},
+                    {'label': 'linux', 'raw_path': raw_v2_b, 'clean_part_timings': clean_b},
+                ],
+                manifest,
+                prof_merge,
+                envelope_floor=0.70,
+            )
+            self.assertEqual(summary_merge['num_workloads'], 2)
+            self.assertTrue(summary_merge['has_clean_part_timing'])
+            self.assertAlmostEqual(summary_merge['part_eval_ms'][0], 70.0, places=4)
+            self.assertAlmostEqual(summary_merge['total_dpi_ms'], 17.5, places=4)
+            # Parse binary op entries to verify exact envelope fire counts
+            mbytes = prof_merge.read_bytes()
+            moff = 16 + 16 + 3 * 256
+            (n_ops,) = struct.unpack_from('<Q', mbytes, moff); moff += 8
+            op_map = {}
+            for _ in range(n_ops):
+                h, mn, mx, is_c, cnt, sq, sm = probe.MAPPED_OP_STRUCT.unpack_from(mbytes, moff)
+                moff += probe.MAPPED_OP_STRUCT.size
+                op_map[h] = (mn, mx, is_c, cnt, sq, sm)
+            self.assertEqual(op_map[probe.fnv1a64('_op_10')][0], 2450)
+            self.assertEqual(op_map[probe.fnv1a64('_op_20')][0], 2100)
+            self.assertEqual(op_map[probe.fnv1a64('_op_30')][0], 1900)
+            # Mixed clean/probe timing must not mix -O3 and -O1 scales
+            prof_mixed = root / 'profile_mixed.bin'
+            summary_mixed = probe.merge_raw_counts_to_pgo_profile(
+                [
+                    {'label': 'coremark', 'raw_path': raw_v2_path, 'clean_part_timings': clean_delta},
+                    {'label': 'linux', 'raw_path': raw_v2_b, 'clean_part_timings': None},
+                ],
+                manifest,
+                prof_mixed,
+                envelope_floor=0.70,
+            )
+            self.assertFalse(summary_mixed['has_clean_part_timing'])
+            # CLI validations for multi-workload PGO arguments
+            bad_extra = arguments(root / 'bad_extra')
+            bad_extra.pgo_extra_image = [root / 'extra.bin']
+            with self.assertRaisesRegex(ValueError, '--pgo-extra-image requires --pgo-calibrate'):
+                flow.Pipeline(bad_extra)
+            bad_floor = arguments(root / 'bad_floor')
+            bad_floor.postcut_refine = True
+            bad_floor.pgo_calibrate = True
+            bad_floor.pgo_envelope_floor = 0.0
+            with self.assertRaisesRegex(ValueError, '--pgo-envelope-floor'):
+                flow.Pipeline(bad_floor)
+
     @unittest.skipUnless((flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_pgo_calibrate').exists()
                          and (flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar').exists(),
                          'native PGO tools and solver have not been built')
@@ -1354,7 +1442,15 @@ class CleanFlowTests(unittest.TestCase):
                                  ('-std=c++20', '-O3', '-march=native'))
             gc.model_flags.cache_clear()
 
-            # 2. AVX-512 miscompile (e.g. LLVM 19.1.x on Zen 4) selects -mno-avx512f.
+            # 2. AVX-512VL-only miscompile (e.g. LLVM 23.1.7 swap->vpbroadcastq) selects -mno-avx512vl.
+            with patch.object(gc.platform, 'machine', return_value='x86_64'), \
+                    patch.object(gc, '_passes_backend_probes',
+                                 side_effect=lambda _c, f, _d: '-mno-avx512vl' in f):
+                self.assertEqual(gc.model_flags('/fake/llvm23-avx512vl'),
+                                 ('-std=c++20', '-O3', '-march=native', '-mno-avx512vl'))
+            gc.model_flags.cache_clear()
+
+            # 3. AVX-512F miscompile (e.g. LLVM 19.1.x on Zen 4) selects -mno-avx512f.
             with patch.object(gc.platform, 'machine', return_value='x86_64'), \
                     patch.object(gc, '_passes_backend_probes',
                                  side_effect=lambda _c, f, _d: '-mno-avx512f' in f):
@@ -1362,7 +1458,7 @@ class CleanFlowTests(unittest.TestCase):
                                  ('-std=c++20', '-O3', '-march=native', '-mno-avx512f'))
             gc.model_flags.cache_clear()
 
-            # 3. AVX2 gather miscompile (e.g. LLVM 19.1.x on Skylake) falls back to -fno-slp-vectorize.
+            # 4. AVX2 gather miscompile (e.g. LLVM 19.1.x on Skylake) falls back to -fno-slp-vectorize.
             with patch.object(gc.platform, 'machine', return_value='x86_64'), \
                     patch.object(gc, '_passes_backend_probes',
                                  side_effect=lambda _c, f, _d: '-fno-slp-vectorize' in f):
@@ -1370,7 +1466,7 @@ class CleanFlowTests(unittest.TestCase):
                                  ('-std=c++20', '-O3', '-march=native', '-fno-slp-vectorize'))
             gc.model_flags.cache_clear()
 
-            # 4. Real host /usr/bin/clang++ (if present) must pass all probes under returned flags.
+            # 5. Real host /usr/bin/clang++ (if present) must pass all probes under returned flags.
             clang = Path('/usr/bin/clang++')
             if clang.is_file():
                 flags = gc.model_flags(str(clang))
