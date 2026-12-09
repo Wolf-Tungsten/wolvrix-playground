@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the P22D Verilog frontend and describe the remaining GrhSIM stages."""
+"""Build and run the P22D GrhSIM XiangShan simulator."""
 from __future__ import annotations
 
 import argparse
@@ -35,13 +35,6 @@ NATIVE_BUILD = ROOT / 'ptmp/grhsim32/native-tools'
 CHECKPOINT_NAME = 'memory.grhb'
 MODEL_SELECTORS = ('bpu_model', 'rob_wb_meta_model', 'ssit_valid_model',
                    'dispatch_model', 'diff_rat_model')
-# TODO(M3-M5): enable downstream execution once the tools support Wolvrix IR.
-POST_FRONTEND_MIGRATED = False
-
-
-def require_migrated_stage(stage):
-    if not POST_FRONTEND_MIGRATED:
-        raise SystemExit(f'{stage}: stage not yet migrated (use --frontend-only to write {CHECKPOINT_NAME})')
 
 
 def rtl_model(value):
@@ -59,6 +52,60 @@ def save(path, value):
 
 def read(path):
     return json.loads(path.read_text())
+
+
+def firrtl_binding_args(bindings):
+    if bindings is None:
+        return []
+    if not isinstance(bindings, list):
+        raise ValueError('external_bindings must be a list')
+
+    def fields(value, allowed):
+        if not isinstance(value, dict) or value.keys() - set(allowed):
+            raise ValueError(f'expected FIRRTL binding fields {", ".join(allowed)}')
+
+    def string(value):
+        if not isinstance(value, str):
+            raise ValueError('FIRRTL binding names and string values must be strings')
+        return value
+
+    args = []
+    for binding in bindings:
+        fields(binding, ('source_unit', 'module', 'implementation', 'ports'))
+        implementation = binding.get('implementation')
+        fields(implementation, ('language', 'source_unit', 'name', 'parameters'))
+        args += [
+            '--firrtl-binding', string(binding.get('source_unit', '')), string(binding.get('module')),
+            string(implementation.get('language', 'systemverilog')), string(implementation.get('source_unit', '')),
+            string(implementation.get('name')),
+        ]
+        ports = binding.get('ports', {})
+        if not isinstance(ports, dict):
+            raise ValueError('FIRRTL binding ports must be a mapping')
+        for source, target in ports.items():
+            args += ['--firrtl-bind-port', string(source), string(target)]
+        parameters = implementation.get('parameters', {})
+        if not isinstance(parameters, dict):
+            raise ValueError('FIRRTL binding parameters must be a mapping')
+        for name, value in parameters.items():
+            args += ['--firrtl-bind-parameter', string(name)]
+            if isinstance(value, str):
+                args += ['string', value]
+            elif isinstance(value, float):
+                args += ['real', repr(value)]
+            else:
+                fields(value, ('kind', 'width', 'signed', 'bits', 'text'))
+                kind = value.get('kind', 'integer')
+                if kind == 'raw_string':
+                    args += [kind, string(value.get('text'))]
+                elif kind == 'integer':
+                    width, signed = value.get('width'), value.get('signed', False)
+                    if type(width) is not int or type(signed) is not bool:
+                        raise ValueError('FIRRTL integer parameter requires integer width and boolean signed')
+                    args += [kind, str(width), '1' if signed else '0', string(value.get('bits'))]
+                else:
+                    raise ValueError(f'unknown FIRRTL binding parameter kind: {kind!r}')
+    return args
 
 
 def compiler():
@@ -266,6 +313,7 @@ class Pipeline:
         pre_bank_override = getattr(args, 'pre_bank_accumulate', None)
         self.pre_bank_accumulate = bool(self.config.get('pre_bank_accumulate', False)
                                         if pre_bank_override is None else pre_bank_override)
+        self.allow_known_compute_upper_bounds = getattr(args, 'allow_known_compute_upper_bounds', False)
         self.pgo_calibrate = bool(getattr(args, 'pgo_calibrate', None) or False)
         self.pgo_global_repartition = bool(getattr(args, 'pgo_global_repartition', None) or False)
         raw_pgo_profile = getattr(args, 'pgo_profile', None)
@@ -366,7 +414,7 @@ class Pipeline:
         self.out = (args.output or ROOT / 'ptmp/xs' / default_out).resolve()
         self.jobs = args.jobs or len(os.sched_getaffinity(0))
         self.cpus = sorted(os.sched_getaffinity(0))
-        if self.performance and (POST_FRONTEND_MIGRATED or getattr(args, 'dry_run', False)):
+        if self.performance:
             self.runtime = cpu_list(args.runtime_cpus) if args.runtime_cpus else runtime_cpus(self.cpus)
             if len(self.runtime) != 32:
                 raise ValueError('runtime CPUs must name 32 distinct CPUs')
@@ -383,9 +431,15 @@ class Pipeline:
         if not all((self.cxx, self.cc, self.ar, self.objcopy)):
             raise ValueError('a C/C++20 compiler, ar and objcopy must be installed')
         self.frontend_only = getattr(args, 'frontend_only', False)
+        self.initial_graph_only = getattr(args, 'initial_graph_only', False)
+        self.stage1_only = getattr(args, 'stage1_only', False)
         self.resume = getattr(args, 'resume', False)
         self.stage_deadline = getattr(args, 'stage_deadline', None)
         self.frontend_tool = getattr(args, 'frontend_tool', None)
+        manifest = getattr(args, 'firrtl_manifest', None)
+        self.firrtl_manifest = manifest.resolve() if manifest else None
+        self.firrtl_input = self.firrtl_manifest is not None or (
+            (self.resume or getattr(args, 'run_only', False)) and (self.out / 'firrtl-sources.json').is_file())
         self.build = Path(os.environ.get('GRHSIM32_NATIVE_BUILD') or NATIVE_BUILD).resolve()
         self.bin = self.build / 'bin'
         self.frontend = self.frontend_tool.absolute() if self.frontend_tool else self.bin / 'grhsim32_frontend'
@@ -468,11 +522,15 @@ class Pipeline:
 
     def use_prebuilt_tools(self):
         reuse = self.args.prebuilt_tools.resolve()
-        self.bin = reuse / 'native-tools/bin'
+        self.build = reuse / 'native-tools'
+        self.bin = self.build / 'bin'
         self.solver = reuse / 'solver-build/mt-kahypar/application/MtKaHyPar'
         self.solver_config = reuse / 'solver-source/config/default_preset.ini'
-        for path in (self.solver, *(self.bin / f'grhsim32_{tool}' for tool in
-                                    ('initial_graph', 'partition', 'score', 'postcut_refine', 'pgo_calibrate'))):
+        tools = ['initial_graph', 'partition', 'score', 'postcut_refine', 'pgo_calibrate']
+        if not self.resume and self.frontend_tool is None:
+            tools.append('frontend')
+            self.frontend = self.bin / 'grhsim32_frontend'
+        for path in (self.solver, *(self.bin / f'grhsim32_{tool}' for tool in tools)):
             if not path.is_file() or not os.access(path, os.X_OK):
                 raise ValueError(f'prebuilt executable is unavailable: {path}')
         if not self.solver_config.is_file():
@@ -481,8 +539,10 @@ class Pipeline:
 
     def build_frontend(self):
         self.stage('build native frontend from source')
+        target = 'grhsim32_frontend_tools' if self.frontend_only or self.initial_graph_only else 'grhsim32_tools'
         self.run_command(['make', '--no-print-directory', 'build_grhsim32_frontend',
                           f'GRHSIM32_NATIVE_BUILD={self.build}', f'GRHSIM32_NATIVE_JOBS={self.jobs}',
+                          f'GRHSIM32_NATIVE_TARGET={target}',
                           f'CC={self.cc}', f'CXX={self.cxx}', 'SKIP_WOLF_ENV_CHECK=1'],
                          self.out / 'logs/tools-build.log')
 
@@ -506,16 +566,83 @@ class Pipeline:
                              self.out / 'logs/solver-patch.log')
             patch_marker.touch()
         solver_build = source.parent / 'solver-build-host'
-        self.run_command(['cmake', '-S', source, '-B', solver_build, '--preset=default',
-                          '-DKAHYPAR_DOWNLOAD_TBB=ON', '-DKAHYPAR_DOWNLOAD_BOOST=OFF',
-                          '-DKAHYPAR_DISABLE_HWLOC=ON', '-DLLD_BIN=OFF', f'-DCMAKE_CXX_COMPILER={self.host_cxx}',
-                          f'-DCMAKE_C_COMPILER={self.host_cc}'], self.out / 'logs/solver-configure.log')
-        self.run_command(['cmake', '--build', solver_build, '--target', 'MtKaHyPar', '-j', self.jobs],
+        self.run_command(['make', '--no-print-directory', 'build_grhsim32_solver',
+                          f'GRHSIM32_SOLVER_SOURCE={source}', f'GRHSIM32_SOLVER_BUILD={solver_build}',
+                          f'GRHSIM32_NATIVE_JOBS={self.jobs}', f'CC={self.host_cc}', f'CXX={self.host_cxx}',
+                          'SKIP_WOLF_ENV_CHECK=1'],
                          self.out / 'logs/solver-build.log')
         self.solver = solver_build / 'mt-kahypar/application/MtKaHyPar'
         self.solver_config = source / 'config/default_preset.ini'
 
+    def frontend_command(self):
+        command = [self.frontend, self.memory_checkpoint(), self.config['top']]
+        if self.save_raw_json:
+            command += ['--save-raw-json', self.out / 'raw.json']
+        if not self.firrtl_input:
+            memory = self.config['memory']
+            target_file = self.out / 'memory.txt'
+            target_file.write_text(''.join(name + '\n' for name in memory['targets']))
+            command += ['--mem-to-reg', target_file, memory['row_limit']]
+        return command
+
+    def read_firrtl_manifest(self):
+        from xs_firrtl_inputs import normalize_manifest
+        return normalize_manifest(self.firrtl_manifest, top=self.config['top'])
+
+    def check_firrtl_manifest(self, source_record):
+        if self.firrtl_manifest is not None:
+            if not source_record.is_file() or read(source_record) != self.read_firrtl_manifest():
+                raise ValueError('FIRRTL manifest differs from the existing checkpoint')
+
+    def firrtl_inputs(self):
+        self.stage('prepare mixed FIRRTL inputs')
+        self.generated = (self.args.generated or self.xs / 'build/generated-src').resolve()
+        manifest = self.read_firrtl_manifest()
+        options = manifest['firrtl_options']
+        command = self.frontend_command()
+        command += ['--firrtl-input-root', manifest['input_root']]
+        for source in manifest['sources']:
+            unit = source.get('unit', '')
+            if not isinstance(unit, str):
+                raise ValueError('FIRRTL source unit must be a string')
+            command += ['--firrtl-source', source['language'], unit, source['path']]
+        scalars = {
+            'expected_version': '--firrtl-version',
+            'lower_threads': '--firrtl-lower-threads',
+            'init_policy': '--firrtl-init-policy',
+            'invalid_policy': '--firrtl-invalid-policy',
+        }
+        lists = {
+            'enabled_layers': '--firrtl-enabled-layer',
+            'annotation_files': '--firrtl-annotation-file',
+            'resource_roots': '--firrtl-resource-root',
+        }
+        unknown_options = sorted(options.keys() - scalars.keys() - lists.keys() - {'node_annotations'})
+        if unknown_options:
+            raise ValueError(f'unknown FIRRTL manifest options: {", ".join(unknown_options)}')
+        if 'expected_version' in options and not isinstance(options['expected_version'], str):
+            raise ValueError('expected_version must be a string')
+        for key, flag in scalars.items():
+            if key in options:
+                command += [flag, options[key]]
+        for key, flag in lists.items():
+            values = options.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                raise ValueError(f'{key} must be a list of strings')
+            for value in values:
+                command += [flag, value]
+        if not options.get('node_annotations', True):
+            command.append('--firrtl-no-node-annotations')
+        command += firrtl_binding_args(manifest.get('external_bindings', []))
+        save(self.out / 'firrtl-sources.json', manifest)
+        (self.out / 'firrtl-generated-dir.txt').write_text(f'{self.generated}\n')
+        self.stage('read and lower FIRRTL')
+        self.run_command([*command, '--', *manifest.get('slang_args', [])], self.out / 'logs/frontend.log')
+
     def inputs(self):
+        if self.firrtl_input:
+            self.firrtl_inputs()
+            return
         self.stage('prepare Verilog inputs')
         self.generated = (self.args.generated or self.xs / 'build/generated-src').resolve()
         rtl = self.args.rtl.resolve() if self.args.rtl else None
@@ -543,23 +670,18 @@ class Pipeline:
         extra = shlex.split(self.args.read_args.read_text()) if self.args.read_args else [
             '-I', str(rtl), '-I', str(self.generated),
             '-I', str(self.xs / 'difftest/src/test/vsrc/common'), '-D', 'DIFFTEST']
-        memory = self.out / 'memory.txt'
-        memory.write_text(''.join(name + '\n' for name in self.config['memory']['targets']))
         self.stage('read, lower Verilog and convert configured memories')
-        frontend_command = [self.frontend, self.memory_checkpoint(), self.config['top']]
-        if self.save_raw_json:
-            frontend_command += ['--save-raw-json', self.out / 'raw.json']
-        frontend_command += ['--mem-to-reg', memory, self.config['memory']['row_limit'],
-                             '--', '-f', filelist, *extra]
-        self.run_command(frontend_command, self.out / 'logs/frontend.log')
+        self.run_command([*self.frontend_command(), '--', '-f', filelist, *extra],
+                         self.out / 'logs/frontend.log')
 
     def memory_checkpoint(self):
         return self.out / CHECKPOINT_NAME
 
-    def solve(self):
-        from repcut_grhsim_isolated_initial import read_weights, reduce_graph, select_oversized, restore_labels
+    def extract_initial_graph(self):
         folder = self.out / 'initial_graph'
         graph_command = [self.bin / 'grhsim32_initial_graph', self.memory_checkpoint(), folder, 'clock']
+        if self.allow_known_compute_upper_bounds:
+            graph_command.append('--allow-known-compute-upper-bounds')
         if self.pre_bank_accumulate:
             graph_command.append('--pre-bank-accumulate')
         if self.postcut_refine:
@@ -577,8 +699,16 @@ class Pipeline:
             self.build_stage('extract fresh six-axis graph from current RTL')
             self.keep_incomplete(folder)
             self.run_command(graph_command, self.out / 'logs/initial-graph.log')
+            if self.pgo_calibrate:
+                (folder / '.pgo-origins').touch()
             if self.resume:
                 graph_ready.touch()
+        return folder
+
+    def solve(self):
+        from repcut_grhsim_isolated_initial import read_weights, reduce_graph, select_oversized, restore_labels
+        folder = self.extract_initial_graph()
+        eps_fraction = Fraction(str(self.config['epsilon']))
         graph = folder / 'initial.hgr'
         reduced = folder / 'reduced.hgr'
         isolation_meta = folder / 'isolation.json'
@@ -662,7 +792,7 @@ class Pipeline:
         if not feasible:
             save(self.out / 'solves/result.json', results)
             raise RuntimeError('none of the eight solves met the six-dimensional capacity constraint')
-        self._viable_seeds = viable
+        self._viable_seeds = feasible
         self._isolated_atoms = isolated
         self._solve_attempts = results
         if self.postcut_refine:
@@ -674,13 +804,13 @@ class Pipeline:
             postcut_extra = ['--fused-barrier'] if self.postcut_fused_barrier else []
             self.run_command([self.bin / 'grhsim32_postcut_refine', 'select-seed',
                               folder / 'postcut_model.bin', len(isolated), cap, postcut_sel,
-                              *postcut_extra, *[row['assignment'] for row in viable]],
+                              *postcut_extra, *[row['assignment'] for row in feasible]],
                              self.out / 'logs/postcut-select.log')
             sel_data = read(postcut_sel)
             for idx, entry in enumerate(sel_data['seeds']):
-                viable[idx]['postcut_objective'] = entry['summary']['objective']
-                viable[idx]['bundled_total_words'] = entry['summary']['bundled_total_words']
-            selected = viable[sel_data['selected_materialized_index']]
+                feasible[idx]['postcut_objective'] = entry['summary']['objective']
+                feasible[idx]['bundled_total_words'] = entry['summary']['bundled_total_words']
+            selected = feasible[sel_data['selected_materialized_index']]
             chosen_path = Path(selected['assignment'])
             if self.postcut_local_refine:
                 refined_dir = self.out / 'postcut-refined'
@@ -715,6 +845,18 @@ class Pipeline:
         if self.pgo_from_stage is not None:
             source_stage = self.pgo_from_stage
         else:
+            folder = self.out / 'initial_graph'
+            origins = folder / '.pgo-origins'
+            if not origins.is_file():
+                self.build_stage('export frozen PGO operation identities')
+                pending = folder / 'postcut_op_table.bin.pending'
+                command = [self.bin / 'grhsim32_initial_graph', self.memory_checkpoint(), folder, 'clock',
+                           '--export-op-table-only', pending]
+                if self.pre_bank_accumulate:
+                    command.append('--pre-bank-accumulate')
+                self.run_command(command, self.out / 'logs/pgo-op-table.log')
+                pending.replace(folder / 'postcut_op_table.bin')
+                origins.touch()
             source_stage = self.out / 'stage1'
             self.emit(source_stage, stage1_labels)
         probe_stage = self.out / 'pgo_probe'
@@ -864,13 +1006,17 @@ class Pipeline:
                     s_dir = Path(row['assignment']).parent
                     ref_a = s_dir / 'refined_assignment.txt'
                     ref_r = s_dir / 'refine-report.json'
-                    self.run_command(
-                        [self.bin / 'grhsim32_postcut_refine', 'refine',
-                         p2_model, len(p2_isolated), cap,
-                         row['assignment'], ref_a, ref_r,
-                         *postcut_extra],
-                        s_dir / 'refine.log',
-                    )
+                    ready = s_dir / '.refined'
+                    if not (self.resume and ready.is_file() and ref_a.is_file() and ref_r.is_file()):
+                        self.run_command(
+                            [self.bin / 'grhsim32_postcut_refine', 'refine',
+                             p2_model, len(p2_isolated), cap,
+                             row['assignment'], ref_a, ref_r,
+                             *postcut_extra],
+                            s_dir / 'refine.log',
+                        )
+                        if self.resume:
+                            ready.touch()
                     return dict(row, refined_assignment=str(ref_a), refine_report=str(ref_r))
 
                 with ThreadPoolExecutor(max_workers=min(len(p2_viable), max(1, self.jobs))) as pool:
@@ -879,20 +1025,36 @@ class Pipeline:
             else:
                 cand_paths = [row['assignment'] for row in p2_viable]
 
+            def select_p2(paths, report, log):
+                self.run_command(
+                    [self.bin / 'grhsim32_postcut_refine', 'select-seed',
+                     p2_model, len(p2_isolated), cap, report,
+                     *postcut_extra, *paths],
+                    self.out / 'logs' / log,
+                )
+                return read(report)
+
             p2_sel = pgo_dir / 'p2-seed-selection.json'
-            self.run_command(
-                [self.bin / 'grhsim32_postcut_refine', 'select-seed',
-                 p2_model, len(p2_isolated), cap, p2_sel,
-                 *postcut_extra, *cand_paths],
-                self.out / 'logs/pgo-p2-postcut-select.log',
-            )
-            sel_data = read(p2_sel)
+            sel_data = select_p2(cand_paths, p2_sel, 'pgo-p2-postcut-select.log')
+            kept_refinement = self.postcut_local_refine
+            best = sel_data['selected_materialized_index']
+            if kept_refinement and not sel_data['seeds'][best]['summary']['hgr_capacity_feasible']:
+                # Local moves optimize the postcut objective and can exceed
+                # the same six-axis capacities used by the P2 solver.
+                p2_sel.replace(pgo_dir / 'p2-refined-seed-selection.json')
+                self.stage('select a capacity-feasible PGO solver assignment')
+                sel_data = select_p2([row['assignment'] for row in p2_viable],
+                                     p2_sel, 'pgo-p2-raw-select.log')
+                kept_refinement = False
+                best = sel_data['selected_materialized_index']
+            if not sel_data['seeds'][best]['summary']['hgr_capacity_feasible']:
+                raise RuntimeError('no PGO-reweighted solver assignment met the six-dimensional capacity constraint')
             for idx, entry in enumerate(sel_data['seeds']):
                 p2_viable[idx]['pgo_postcut_objective'] = entry['summary']['objective']
                 p2_viable[idx]['pgo_bundled_total_words'] = entry['summary']['bundled_total_words']
-            selected = p2_viable[sel_data['selected_materialized_index']]
+            selected = p2_viable[best]
             chosen_path = Path(selected['assignment'])
-            if self.postcut_local_refine:
+            if kept_refinement:
                 refined_dir = self.out / 'pgo-p2-postcut-refined'
                 refined_dir.mkdir(parents=True, exist_ok=True)
                 refined_assign = refined_dir / 'assignment.txt'
@@ -908,7 +1070,7 @@ class Pipeline:
                 isolated=p2_isolated,
                 stage1_isolated=self._isolated_atoms,
                 p2_attempts=p2_results,
-                postcut_refined=self.postcut_local_refine,
+                postcut_refined=kept_refinement,
                 postcut_fused_barrier=self.postcut_fused_barrier,
                 pgo_calibrated=True,
                 pgo_global_repartition=True,
@@ -965,7 +1127,9 @@ class Pipeline:
 
     def emit(self, stage, labels):
         emitted = stage / '.emitted'
-        if not (self.resume and emitted.is_file()):
+        pgo_origins = stage.name == 'stage1' and self.pgo_calibrate
+        origins = stage / '.pgo-origins'
+        if not (self.resume and emitted.is_file() and (not pgo_origins or origins.is_file())):
             self.build_stage('replay and generate ' + stage.name)
             self.keep_incomplete(stage)
             stage.mkdir()
@@ -978,9 +1142,13 @@ class Pipeline:
                     raise ValueError('max_boundary_bundle_bits must be between 0 and 2147483647')
                 replay.append(str(cap))
             replay += ['--emit-package', stage / 'package']
+            if pgo_origins:
+                replay.append('--pgo-origins')
             if not self.save_partitioned_json:
                 replay.append('--no-store-json')
             self.run_command(replay, stage / 'replay.log')
+            if pgo_origins:
+                origins.touch()
             if self.resume:
                 emitted.touch()
         if not (self.resume and (stage / '.linked').is_file()):
@@ -1227,6 +1395,9 @@ class Pipeline:
         mocked_run = 'run_command' in self.__dict__
 
         with _managed_compile_scratch(scratch_parent) as scratch:
+            make_package = ['make', '--no-print-directory', '--silent', '-f', NATIVE / 'package.mk',
+                            f'CXX={self.cxx}', f'AR={self.ar}', f'MODEL_PACKAGE={package}',
+                            'MODEL_CXXFLAGS=' + shlex.join(flags)]
             if total_tasks > 0:
                 pq = queue.PriorityQueue()
                 seq_lock = threading.Lock()
@@ -1280,8 +1451,8 @@ class Pipeline:
                                 # local VFS page cache rather than NFS metadata RPCs.
                                 pch_path = scratch / (hdr + '.pch')
                                 self._run_compile_command(
-                                    [self.cxx, *flags, '-pthread', '-Wno-pragma-once-outside-header',
-                                     '-I', package, '-x', 'c++-header', package / hdr, '-o', pch_path],
+                                    [*make_package, 'pch', f'MODEL_SOURCE={package / hdr}',
+                                     f'MODEL_OUTPUT={pch_path}'],
                                     (objects / hdr).with_suffix('.hpp.pch.log'))
                                 for idx in sorted(active_pch_headers[hdr], key=lambda i: (-src_sizes[i], i)):
                                     pq.put((1, -src_sizes[idx], next_seq(), 'cpp', (idx, pch_path)))
@@ -1290,11 +1461,11 @@ class Pipeline:
                                 name = names[idx]
                                 stage_obj = objects / Path(name).with_suffix('.o')
                                 cache_entry = cache_entries[idx]
-                                pch_args = ['-include-pch', pch_path] if pch_path is not None else []
+                                obj_command = [*make_package, 'object', f'MODEL_SOURCE={package / name}',
+                                               f'MODEL_PCH={pch_path or ""}']
                                 if mocked_run:
                                     self._run_compile_command(
-                                        [self.cxx, *flags, '-pthread', '-I', package, *pch_args,
-                                         '-c', package / name, '-o', stage_obj],
+                                        [*obj_command, f'MODEL_OUTPUT={stage_obj}'],
                                         stage_obj.with_suffix('.log'))
                                     align_object(stage_obj, self.objcopy)
                                     if cache_entry is not None and stage_obj.exists():
@@ -1310,8 +1481,7 @@ class Pipeline:
                                     scratch_obj = scratch / Path(name).with_suffix('.o')
                                     scratch_obj.parent.mkdir(parents=True, exist_ok=True)
                                     self._run_compile_command(
-                                        [self.cxx, *flags, '-pthread', '-I', package, *pch_args,
-                                         '-c', package / name, '-o', scratch_obj],
+                                        [*obj_command, f'MODEL_OUTPUT={scratch_obj}'],
                                         stage_obj.with_suffix('.log'))
                                     align_object(scratch_obj, self.objcopy)
                                     if cache_entry is not None:
@@ -1358,12 +1528,13 @@ class Pipeline:
                                                          pch_built=len(active_pch_headers)))
             response = stage / 'objects.rsp'
             response.write_text(''.join('"' + str(obj) + '"\n' for obj in compiled))
+            archive_command = [*make_package, 'archive', f'MODEL_RESPONSE={response}']
             if mocked_run:
-                self._run_compile_command([self.ar, 'rcs', package / 'libgrhsim_SimTop.a', '@' + str(response)],
+                self._run_compile_command([*archive_command, f'MODEL_OUTPUT={package / "libgrhsim_SimTop.a"}'],
                                           stage / 'archive.log')
             else:
                 scratch_ar = scratch / 'libgrhsim_SimTop.a'
-                self._run_compile_command([self.ar, 'rcs', scratch_ar, '@' + str(response)],
+                self._run_compile_command([*archive_command, f'MODEL_OUTPUT={scratch_ar}'],
                                           stage / 'archive.log')
                 shutil.copyfile(scratch_ar, package / 'libgrhsim_SimTop.a')
         if self.resume:
@@ -1411,9 +1582,9 @@ class Pipeline:
                                          host_median_s=statistics.median(r['host_s'] for r in runs)))
         return runs
 
-    def functional_smoke(self, stage, folder):
+    def functional_smoke(self, stage, folder, cycles=100):
         self.stage('functional smoke: ' + stage.name)
-        run = self.simulate(stage, folder, 'smoke', 100)
+        run = self.simulate(stage, folder, 'smoke', cycles)
         save(folder / 'summary.json', dict(mode='functional-smoke', runs=[run],
                                            walltime_median_s=run['elapsed_s'],
                                            host_median_s=run['host_s']))
@@ -1542,7 +1713,7 @@ class Pipeline:
                 self.numa = int(path.parent.name[4:]); break
 
     def run_existing(self):
-        require_migrated_stage('emu run')
+        self.check_firrtl_manifest(self.out / 'firrtl-sources.json')
         result = read(self.out / 'result.json')
         built_config = read(self.out / 'configuration.json')
         for selector in MODEL_SELECTORS:
@@ -1584,8 +1755,8 @@ class Pipeline:
     def configuration(self):
         return dict(config=self.config, xs_config=self.xs_config,
                                                   xiangshan_source=str(self.xs), compiler=self.cxx, jobs=self.jobs,
-                                                  model_flags=(list(model_flags(self.cxx))
-                                                               if POST_FRONTEND_MIGRATED else None),
+                                                  model_flags=list(model_flags(self.cxx)),
+                                                  source_language='firrtl' if self.firrtl_input else 'sv',
                                                   performance=self.performance, bpu_model=self.bpu_model,
                                                   rob_wb_meta_model=self.rob_wb_meta_model, ssit_valid_model=self.ssit_valid_model,
                                                   dispatch_model=self.dispatch_model,
@@ -1593,6 +1764,7 @@ class Pipeline:
                                                   runtime_cpus=self.runtime,
                                                   codepages=self.args.codepages if self.performance else None,
                                                   pre_bank_accumulate=self.pre_bank_accumulate,
+                                                  allow_known_compute_upper_bounds=self.allow_known_compute_upper_bounds,
                                                   postcut_refine=self.postcut_refine,
                                                   postcut_local_refine=self.postcut_local_refine if self.postcut_refine else False,
                                                   postcut_fused_barrier=self.postcut_fused_barrier if self.postcut_refine else False,
@@ -1605,27 +1777,38 @@ class Pipeline:
                                                   compile_scratch_dir=(str(self.compile_scratch_dir)
                                                                        if self.compile_scratch_dir else None),
                                                   model_option_overrides=self.model_option_overrides,
-                                                  migration=('automatic' if self.performance
-                                                             and not self.communication_aware
-                                                             and not self.postcut_refine else 'disabled'),
+                                                  migration='disabled',
                                                   runtime_placement='managed' if self.performance else 'inherited')
 
     def write_configuration(self):
         save(self.out / 'configuration.json', self.configuration())
 
     def resume_frontend(self):
-        if not self.memory_checkpoint().is_file() or not (self.out / 'input.f').is_file():
-            raise ValueError(f'--resume requires a completed {CHECKPOINT_NAME} and input.f')
+        source_record = self.out / ('firrtl-sources.json' if self.firrtl_input else 'input.f')
+        if not self.memory_checkpoint().is_file() or not source_record.is_file():
+            raise ValueError(f'--resume requires a completed {CHECKPOINT_NAME} and {source_record.name}')
+        self.check_firrtl_manifest(source_record)
         previous = read(self.out / 'configuration.json')
+        previous.setdefault('source_language', 'sv')
         current = self.configuration()
         operational_options = {'jobs', 'tmp_scratch', 'compile_scratch_dir'}
+        if previous.get('model_flags') is None:
+            previous['model_flags'] = current['model_flags']
+        if ('allow_known_compute_upper_bounds' not in previous
+                or not (self.out / 'initial_graph/.complete').is_file()):
+            previous['allow_known_compute_upper_bounds'] = self.allow_known_compute_upper_bounds
         changed = sorted(key for key in previous.keys() | current.keys()
                          if key not in operational_options and previous.get(key) != current.get(key))
         if changed:
             raise ValueError(f'configuration differs from the existing checkpoint: {", ".join(changed)}')
-        self.generated = (self.args.generated or self.xs / 'build/generated-src').resolve()
+        saved_headers = self.out / 'firrtl-generated-dir.txt'
+        explicit_headers = self.args.generated
+        if self.firrtl_input and saved_headers.is_file() and explicit_headers is None:
+            explicit_headers = Path(saved_headers.read_text().rstrip('\n'))
+        self.generated = (explicit_headers or self.xs / 'build/generated-src').resolve()
         if not (self.generated / 'DifftestMacros.svh').is_file():
             raise ValueError(f'DiffTest generated headers are unavailable: {self.generated}')
+        self.write_configuration()
         self.stage(f'reuse frontend checkpoint {self.memory_checkpoint()}')
 
     def resume_labels(self):
@@ -1635,12 +1818,13 @@ class Pipeline:
         selection = read(selection_path)
         self._isolated_atoms = selection.get('stage1_isolated', selection['isolated'])
         self._solve_attempts = selection['attempts']
-        self._viable_seeds = [row for row in self._solve_attempts if row['status'] == 'pass']
+        self._viable_seeds = [
+            row for row in self._solve_attempts
+            if row['status'] == 'pass' and row.get('capacity_feasible', True)
+        ]
         return Path(selection.get('retained_assignment') or selection['selected']['assignment'])
 
     def run(self):
-        if self.resume:
-            require_migrated_stage('initial graph resume')
         scratch = ROOT / 'ptmp/grhsim32'
         scratch.mkdir(parents=True, exist_ok=True)
         self.lock = (scratch / '.lock').open('a')
@@ -1667,7 +1851,9 @@ class Pipeline:
             self.out.mkdir(parents=True)
             self.write_configuration()
         if not self.resume:
-            if self.frontend_tool:
+            if self.args.prebuilt_tools:
+                self.use_prebuilt_tools()
+            elif self.frontend_tool:
                 self.stage(f'use prebuilt frontend {self.frontend}')
             else:
                 self.build_frontend()
@@ -1677,9 +1863,19 @@ class Pipeline:
         if self.frontend_only:
             self.stage('frontend checkpoint ready')
             return
-        require_migrated_stage('initial graph')
+        if self.initial_graph_only:
+            if not self.args.prebuilt_tools:
+                self.build_stage('build native initial graph extractor')
+                self.run_command(['make', '--no-print-directory', 'build_grhsim32_frontend',
+                                  f'GRHSIM32_NATIVE_BUILD={self.build}', f'GRHSIM32_NATIVE_JOBS={self.jobs}',
+                                  f'CC={self.cc}', f'CXX={self.cxx}', 'SKIP_WOLF_ENV_CHECK=1',
+                                  'GRHSIM32_NATIVE_TARGET=grhsim32_initial_graph'],
+                                 self.out / 'logs/initial-graph-build.log')
+            self.extract_initial_graph()
+            self.stage('initial graph ready')
+            return
         self.configure_runtime()
-        if not self.resume:
+        if not self.args.prebuilt_tools:
             self.build_solver()
         labels = self.resume_labels() if self.resume else self.solve()
         if self.structure_only:
@@ -1688,6 +1884,12 @@ class Pipeline:
                 hgr=str(self.out / 'initial_graph/initial.hgr'),
                 selected_seed=read(self.out / 'selection.json')['selected']['seed']))
             self.stage('structure gate ready')
+            return
+        if self.stage1_only:
+            stage1 = self.out / 'stage1'
+            self.emit(stage1, labels)
+            self.functional_smoke(stage1, stage1 / 'runs', min(16000, self.config['cycles']))
+            self.stage('Stage 1 DiffTest ready')
             return
         selection = read(self.out / 'selection.json') if self.resume else {}
         if self.pgo_calibrate and self.pgo_profile is None and not selection.get('pgo_calibrated'):
@@ -1704,17 +1906,11 @@ class Pipeline:
                      dict(accepted=False, disabled=True, reason='build-only experiment arm'))
                 retained = initial
             else:
-                measured = self.measure(initial, initial / 'runs', self.config['pairs'])
-                if self.communication_aware or self.postcut_refine:
-                    retained = initial
-                    reason = ('partition calibrated via PGO'
-                              if self.pgo_calibrate else 'partition selected solely from static IR')
-                    save(self.out / 'migration/result.json', dict(accepted=False, disabled=True,
-                         reason=reason))
-                else:
-                    retained = self.search(initial, measured)
-                if retained != initial:
-                    self.measure(retained, retained / 'runs', self.config['pairs'])
+                self.measure(initial, initial / 'runs', self.config['pairs'])
+                retained = initial
+                reason = ('partition calibrated via PGO' if self.pgo_calibrate
+                          else 'automatic migration is unavailable for Wolvrix IR')
+                save(self.out / 'migration/result.json', dict(accepted=False, disabled=True, reason=reason))
         else:
             retained = initial
             self.functional_smoke(initial, initial / 'runs')
@@ -1851,6 +2047,8 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--rtl', type=Path,
                         help='explicit existing RTL input; otherwise generate RTL in this build output')
+    parser.add_argument('--firrtl-manifest', type=Path,
+                        help='prepared XiangShan mixed FIRRTL source manifest')
     parser.add_argument('--generated', type=Path, help='generated DiffTest headers (default: XiangShan build/generated-src)')
     parser.add_argument('--filelist', type=Path)
     parser.add_argument('--read-args', type=Path)
@@ -1865,7 +2063,14 @@ def main():
                         help='build and smoke-test the selected performance arm without automatic timing or migration')
     parser.add_argument('--structure-only', action='store_true',
                         help='stop after the fresh HGR and eight-seed assignment are ready')
-    parser.add_argument('--frontend-only', action='store_true', help=f'stop after writing {CHECKPOINT_NAME}')
+    early_stage = parser.add_mutually_exclusive_group()
+    early_stage.add_argument('--frontend-only', action='store_true', help=f'stop after writing {CHECKPOINT_NAME}')
+    early_stage.add_argument('--initial-graph-only', action='store_true',
+                             help='stop after extracting the six-axis initial hypergraph')
+    early_stage.add_argument('--stage1-only', action='store_true',
+                             help='stop after Stage 1 compilation and DiffTest, before PGO')
+    parser.add_argument('--allow-known-compute-upper-bounds', action='store_true',
+                        help='allow the shared equality-decode upper bound during initial graph extraction')
     parser.add_argument('--frontend-tool', type=Path,
                         help='use an existing grhsim32_frontend executable with --frontend-only')
     parser.add_argument('--resume', action='store_true',
@@ -1878,23 +2083,31 @@ def main():
     parser.add_argument('--dry-run', action='store_true', help='show stages and resolved machine settings only')
     parser.add_argument('--run-only', action='store_true', help='measure the emu produced by the last clean build')
     args = parser.parse_args()
+    if args.firrtl_manifest and (args.rtl or args.filelist or args.read_args):
+        parser.error('--firrtl-manifest is incompatible with --rtl, --filelist and --read-args')
     if args.frontend_tool and not args.frontend_only:
         parser.error('--frontend-tool requires --frontend-only')
     if args.frontend_only and (args.run_only or args.structure_only or args.build_only or args.performance):
         parser.error('--frontend-only is incompatible with --run-only, --structure-only, --build-only and --performance')
+    if args.initial_graph_only and (args.run_only or args.structure_only or args.build_only or args.performance):
+        parser.error('--initial-graph-only is incompatible with --run-only, --structure-only, --build-only and --performance')
+    if args.stage1_only and (args.run_only or args.structure_only or args.build_only
+                            or args.pgo_profile or args.pgo_from_stage):
+        parser.error('--stage1-only is incompatible with --run-only, --structure-only, --build-only, --pgo-profile and --pgo-from-stage')
     if args.resume:
-        if (args.clean or args.frontend_only or args.run_only or args.structure_only or args.build_only
+        if (args.clean or args.frontend_only or args.initial_graph_only or args.run_only or args.structure_only or args.build_only
                 or args.performance or args.pgo_profile or args.pgo_from_stage or args.replay_seed_portfolio
                 or not args.prebuilt_tools or args.output is None):
             parser.error('--resume requires an existing --output and --prebuilt-tools in all-RTL production mode')
-    elif args.prebuilt_tools or args.stage_deadline is not None:
-        parser.error('--prebuilt-tools and --stage-deadline require --resume')
-    if POST_FRONTEND_MIGRATED and not args.run_only and args.performance:
+    elif args.stage_deadline is not None:
+        parser.error('--stage-deadline requires --resume')
+    if not args.run_only and args.performance:
         enable_generation_cpus()
     pipeline = Pipeline(args)
     if args.dry_run:
         stages = (['prebuilt-native-tools-and-solver', 'resume-frontend-checkpoint'] if args.resume
-                  else ['native-tools', 'solver-source', 'verilog', 'mem-to-reg'])
+                  else (['prebuilt-native-tools-and-solver'] if args.prebuilt_tools
+                        else ['native-tools', 'solver-source']) + ['verilog', 'mem-to-reg'])
         if pipeline.pre_bank_accumulate:
             stages.append('pre-bank-accumulate')
         stages.append('fresh-six-axis-HGR')
@@ -1903,7 +2116,7 @@ def main():
             stages.append('postcut-fused-seed-selection' if pipeline.postcut_fused_barrier else 'postcut-materialized-seed-selection')
             if pipeline.postcut_local_refine:
                 stages.append('postcut-fused-local-refine' if pipeline.postcut_fused_barrier else 'postcut-local-refine')
-            if pipeline.pgo_calibrate:
+            if pipeline.pgo_calibrate and not pipeline.stage1_only:
                 if pipeline.pgo_profile is None and not pipeline.structure_only:
                     stages.append('pgo-stage1-probe')
                 if pipeline.pgo_profile is not None or not pipeline.structure_only:
@@ -1920,25 +2133,30 @@ def main():
                             stages.append('pgo-postcut-local-refine')
         else:
             stages.append('static-communication-selection' if pipeline.communication_aware else 'min-km1-selection')
-        if not pipeline.structure_only:
+        if pipeline.stage1_only:
+            stages += ['stage1-replay', 'stage1-emit', 'stage1-compile', 'stage1-difftest']
+        elif not pipeline.structure_only:
             stages += ['replay', 'full-preset-emit', 'compile']
             if args.performance and not pipeline.build_only:
                 stages.append('final-functional-walltime')
-                if not pipeline.communication_aware and not pipeline.postcut_refine:
-                    stages.append('automatic-migration')
             else:
                 stages.append('functional-smoke')
             stages.append('final-emu')
         if args.frontend_only:
             stages = ['prebuilt-frontend' if args.frontend_tool else 'build-frontend', 'verilog', 'frontend-checkpoint']
+        if args.initial_graph_only:
+            stages = ['build-frontend', 'verilog', 'frontend-checkpoint', 'build-initial-graph', 'fresh-six-axis-HGR']
+        if pipeline.firrtl_input:
+            stages = ['firrtl' if stage == 'verilog' else stage for stage in stages if stage != 'mem-to-reg']
         print(json.dumps(dict(stages=stages,
-                              first_unmigrated_stage=(None if args.frontend_only or POST_FRONTEND_MIGRATED
-                                                      else 'initial graph'),
+                              first_unmigrated_stage=None,
                               output=str(pipeline.out), compiler=pipeline.cxx, jobs=pipeline.jobs,
+                              source_language='firrtl' if pipeline.firrtl_input else 'sv',
                               performance=args.performance, bpu_model=pipeline.bpu_model, rob_wb_meta_model=pipeline.rob_wb_meta_model,
                               ssit_valid_model=pipeline.ssit_valid_model, dispatch_model=pipeline.dispatch_model,
                               diff_rat_model=pipeline.diff_rat_model,
                               pre_bank_accumulate=pipeline.pre_bank_accumulate,
+                              allow_known_compute_upper_bounds=pipeline.allow_known_compute_upper_bounds,
                               postcut_refine=pipeline.postcut_refine,
                               postcut_local_refine=pipeline.postcut_local_refine if pipeline.postcut_refine else False,
                               postcut_fused_barrier=pipeline.postcut_fused_barrier if pipeline.postcut_refine else False,

@@ -2774,7 +2774,7 @@ xs_sv_hier_json: xs_sv_inputs $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 GRHSIM32_NATIVE_BUILD ?= $(REPO_ROOT)/ptmp/grhsim32/native-tools
 GRHSIM32_NATIVE_JOBS ?= $(XS_VM_BUILD_JOBS)
 GRHSIM32_NATIVE_CMAKE_ARGS ?=
-GRHSIM32_NATIVE_TARGET ?= grhsim32_tools
+GRHSIM32_NATIVE_TARGET ?= grhsim32_frontend_tools
 
 .PHONY: build_grhsim32_frontend
 build_grhsim32_frontend:
@@ -2785,6 +2785,24 @@ build_grhsim32_frontend:
 		$(GRHSIM32_NATIVE_CMAKE_ARGS)
 	TMPDIR="$(abspath $(GRHSIM32_NATIVE_BUILD))/tmp" $(CMAKE) \
 		--build "$(abspath $(GRHSIM32_NATIVE_BUILD))" --target "$(GRHSIM32_NATIVE_TARGET)" -j "$(GRHSIM32_NATIVE_JOBS)"
+
+GRHSIM32_SOLVER_SOURCE ?= $(REPO_ROOT)/ptmp/grhsim32/deps/mt-kahypar
+GRHSIM32_SOLVER_BUILD ?= $(REPO_ROOT)/ptmp/grhsim32/deps/solver-build-host
+.PHONY: build_grhsim32_solver
+build_grhsim32_solver:
+	@mkdir -p "$(abspath $(GRHSIM32_SOLVER_BUILD))/tmp"
+	TMPDIR="$(abspath $(GRHSIM32_SOLVER_BUILD))/tmp" $(CMAKE) \
+		-S "$(abspath $(GRHSIM32_SOLVER_SOURCE))" -B "$(abspath $(GRHSIM32_SOLVER_BUILD))" --preset=default \
+		-DKAHYPAR_DOWNLOAD_TBB=ON -DKAHYPAR_DOWNLOAD_BOOST=OFF -DKAHYPAR_DISABLE_HWLOC=ON -DLLD_BIN=OFF \
+		-DCMAKE_C_COMPILER="$(CC)" -DCMAKE_CXX_COMPILER="$(CXX)"
+	TMPDIR="$(abspath $(GRHSIM32_SOLVER_BUILD))/tmp" $(CMAKE) \
+		--build "$(abspath $(GRHSIM32_SOLVER_BUILD))" --target MtKaHyPar -j "$(GRHSIM32_NATIVE_JOBS)"
+
+.PHONY: test_grhsim32_native_tools
+test_grhsim32_native_tools:
+	$(MAKE) --no-print-directory build_grhsim32_frontend GRHSIM32_NATIVE_TARGET=grhsim32_analysis_tests
+	TMPDIR="$(abspath $(GRHSIM32_NATIVE_BUILD))/tmp" ctest --test-dir "$(abspath $(GRHSIM32_NATIVE_BUILD))" \
+		--output-on-failure --no-tests=error -R '^grhsim32-(static-communication|score|postcut-refine|pgo-calibrate|codepage-preload)$$'
 
 .PHONY: grhsim32_checkpoint_json
 grhsim32_checkpoint_json: build_grhsim32_frontend
@@ -2797,6 +2815,21 @@ grhsim32_schedule:
 	$(MAKE) --no-print-directory build_grhsim32_frontend GRHSIM32_NATIVE_TARGET=grhsim32_schedule
 	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_schedule" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_SCHEDULE_TOP)" \
 		$(if $(filter 1,$(GRHSIM32_SCHEDULE_PLAN)),--execution-plan)
+
+GRHSIM32_INITIAL_GRAPH_OUTPUT ?= $(REPO_ROOT)/ptmp/grhsim32/initial_graph
+
+.PHONY: grhsim32_partition
+grhsim32_partition:
+	$(MAKE) --no-print-directory build_grhsim32_frontend GRHSIM32_NATIVE_TARGET=grhsim32_partition
+	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_partition" $(GRHSIM32_PARTITION_ARGS)
+
+GRHSIM32_INITIAL_GRAPH_CLOCK ?= clock
+GRHSIM32_INITIAL_GRAPH_ARGS ?=
+.PHONY: grhsim32_initial_graph
+grhsim32_initial_graph:
+	$(MAKE) --no-print-directory build_grhsim32_frontend GRHSIM32_NATIVE_TARGET=grhsim32_initial_graph
+	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_initial_graph" "$(GRHSIM32_CHECKPOINT)" \
+		"$(GRHSIM32_INITIAL_GRAPH_OUTPUT)" "$(GRHSIM32_INITIAL_GRAPH_CLOCK)" $(GRHSIM32_INITIAL_GRAPH_ARGS)
 
 # P22D XiangShan driver and stage plans.
 XS_P22D_BPU_MODEL ?= rtl
@@ -2811,6 +2844,7 @@ XS_P22D_WARMUP_CYCLES ?= 16000
 XS_P22D_SAMPLE_CYCLES ?= 84000
 XS_P22D_LAMBDA ?= 0.05
 XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused-barrier \
+	--allow-known-compute-upper-bounds \
 	--repcut-fuse-load-epoch --repcut-skip-empty-update --sparse-batch-dispatch \
 	--repcut-input-summary --mux1h-table-read --repcut-defer-negedge \
 	--repcut-receiver-pull --compact-input-changes --repcut-replicate-clock-gate \
@@ -2826,6 +2860,8 @@ XS_P22D_PIPELINE_FLAGS ?= --pre-bank-accumulate --postcut-refine --postcut-fused
 	$(if $(strip $(XS_P22D_OBJCACHE)),--objcache $(abspath $(XS_P22D_OBJCACHE)))
 XS_P22D_ARGS ?=
 XS_P22D_PERF_ARGS ?= $(XS_P22D_ARGS)
+XS_P22D_FIRRTL_MANIFEST ?=
+XS_P22D_FIRRTL_FLAG = $(if $(strip $(XS_P22D_FIRRTL_MANIFEST)),--firrtl-manifest '$(abspath $(XS_P22D_FIRRTL_MANIFEST))')
 XS_GRHSIM32_P22D_OUTPUT ?= $(XS_WORK_BASE)/grhsim32-p22d
 XS_GRHSIM32_P22D_PERF_OUTPUT ?= $(XS_WORK_BASE)/grhsim32-p22d-perf
 
@@ -2889,7 +2925,7 @@ xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d:
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_P22D_OUTPUT)" \
-		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_ARGS)"
+		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) $(XS_P22D_ARGS)"
 
 xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf:
 	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
@@ -2899,7 +2935,7 @@ xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
-		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) $(XS_P22D_PERF_ARGS)"
 
 xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build:
 	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_emu \
@@ -2909,7 +2945,7 @@ xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build:
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
-		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) --build-only $(XS_P22D_PERF_ARGS)"
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) --build-only $(XS_P22D_PERF_ARGS)"
 
 xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan:
 	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_plan \
@@ -2919,7 +2955,7 @@ xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan:
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_P22D_OUTPUT)" \
-		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_ARGS)"
+		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) $(XS_P22D_ARGS)"
 
 xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan:
 	@$(MAKE) --no-print-directory xs_wolf_grhsim_repcut_perf_plan \
@@ -2929,7 +2965,7 @@ xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan:
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
-		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) $(XS_P22D_PERF_ARGS)"
 
 run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d:
 	@$(MAKE) --no-print-directory run_xs_wolf_grhsim_repcut_emu \
@@ -2939,7 +2975,7 @@ run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d:
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_OUTPUT="$(XS_GRHSIM32_P22D_OUTPUT)" \
-		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_ARGS)"
+		XS_GRHSIM32_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) $(XS_P22D_ARGS)"
 
 run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf:
 	@$(MAKE) --no-print-directory run_xs_wolf_grhsim_repcut_perf_emu \
@@ -2949,7 +2985,7 @@ run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_gr
 		XS_DISPATCH_MODEL="$(XS_P22D_DISPATCH_MODEL)" \
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
-		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
+		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_FIRRTL_FLAG) $(XS_P22D_PERF_ARGS)"
 
 GRHSIM_MT_BASELINE ?= $(REPO_ROOT)/ptmp/grhsim-mt/baseline-newxs
 GRHSIM_MT_CENSUS_WORK ?= $(REPO_ROOT)/ptmp/grhsim-mt/M2-1

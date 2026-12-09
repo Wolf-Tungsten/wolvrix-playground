@@ -1,0 +1,15 @@
+file(MAKE_DIRECTORY "${WORK}")
+file(WRITE "${WORK}/graph.hgr" "1 32 11 6\n7 1 2\n")
+file(WRITE "${WORK}/balanced.txt" "")
+file(WRITE "${WORK}/overloaded.txt" "")
+foreach(part RANGE 0 31)
+    file(APPEND "${WORK}/graph.hgr" "1 1 1 1 1 1\n")
+    file(APPEND "${WORK}/balanced.txt" "${part}\n")
+    file(APPEND "${WORK}/overloaded.txt" "0\n")
+endforeach()
+execute_process(COMMAND "${SCORE}" "${WORK}/graph.hgr" 0
+    "${WORK}/balanced.txt" "${WORK}/overloaded.txt"
+    RESULT_VARIABLE status OUTPUT_VARIABLE scores ERROR_VARIABLE errors)
+if(NOT status EQUAL 0 OR NOT scores STREQUAL "0 7 1\n1 0 0\n")
+    message(FATAL_ERROR "Unexpected score result (${status})\n${scores}${errors}")
+endif()

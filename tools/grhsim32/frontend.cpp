@@ -3,6 +3,7 @@
 #include "core/transform.hpp"
 #include "core/wolvrix.hpp"
 #include "ingest/ingest.hpp"
+#include "ingest/node_attributes.hpp"
 #include "selected_mem_to_reg.hpp"
 #include "transform/pass_factory.hpp"
 
@@ -73,17 +74,14 @@ void runPasses(core::PassManager &manager, core::Design &design)
     const auto result = manager.run(design, diagnostics);
     printDiagnostics(diagnostics);
     if (!result.success) {
-        throw std::runtime_error("RTL lowering failed");
+        throw std::runtime_error("design lowering failed");
     }
     manager.clear();
 }
 
-ingest::IngestResult readSystemVerilog(std::string_view top, const std::vector<std::string> &slangArgs)
+ingest::IngestResult readDesign(ingest::IngestRequest request, bool firrtl)
 {
     const auto start = TimingClock::now();
-    ingest::IngestRequest request;
-    request.tops.emplace_back(top);
-    request.slangArgs = slangArgs;
     request.logSink = [](const core::LogEvent &event) {
         std::cerr << '[' << event.tag << "] " << event.message << '\n';
     };
@@ -99,10 +97,139 @@ ingest::IngestResult readSystemVerilog(std::string_view top, const std::vector<s
         std::cerr << diagnostic.message << '\n';
     }
     if (!result.success()) {
-        throw std::runtime_error("SystemVerilog ingest failed");
+        throw std::runtime_error(firrtl ? "FIRRTL ingest failed" : "SystemVerilog ingest failed");
     }
     logFrontendTiming("ingest", start);
     return result;
+}
+
+void lowerFirrtlDesign(core::PassManager &manager, core::Design &design)
+{
+    const auto start = TimingClock::now();
+    ingest::node::configureRetention(manager.options());
+    manager.options().keepDeclaredSymbols = false;
+    addPass(manager, "xmr-resolve");
+    addPass(manager, "hier-flatten");
+    addPass(manager, "remove-singleton-state-axis");
+    addPass(manager, "comb-loop-elim", {"-fail-on-true-loop"});
+    addPass(manager, "split-static-array");
+    addPass(manager, "dead-code-elim");
+    addPass(manager, "expr-opt", {"-semantics=2state"});
+    addPass(manager, "used-bits", {"-semantics=2state"});
+    addPass(manager, "split-nodes", {"-semantics=2state"});
+    addPass(manager, "dead-code-elim");
+    addPass(manager, "constant-analysis", {"-semantics=2state"});
+    addPass(manager, "dead-code-elim", {"-drop-disabled-firrtl-assertions"});
+    addPass(manager, "alias-analysis");
+    addPass(manager, "pattern-detect", {"-semantics=2state"});
+    addPass(manager, "common-expr");
+    addPass(manager, "dead-code-elim");
+    runPasses(manager, design);
+    logFrontendTiming("passes_total", start);
+}
+
+ingest::SourceLanguage sourceLanguage(std::string_view name)
+{
+    if (name == "firrtl") return ingest::SourceLanguage::Firrtl;
+    if (name == "sv" || name == "systemverilog") return ingest::SourceLanguage::SystemVerilog;
+    throw std::runtime_error("source language must be firrtl or systemverilog");
+}
+
+template <typename T>
+T parseNumber(std::string_view text, std::string_view option)
+{
+    T value{};
+    const auto end = text.data() + text.size();
+    const auto [ptr, error] = std::from_chars(text.data(), end, value);
+    if (error != std::errc{} || ptr != end) {
+        throw std::runtime_error("invalid numeric value for " + std::string(option));
+    }
+    return value;
+}
+
+void readFirrtlOption(ingest::IngestRequest &request, char **&arg, char **end)
+{
+    const std::string_view flag(*arg);
+    const auto next = [&]() -> std::string {
+        if (++arg == end) {
+            throw std::runtime_error("missing argument to " + std::string(flag));
+        }
+        return *arg;
+    };
+    if (flag == "--firrtl") {
+        request.sources.push_back({ingest::SourceLanguage::Firrtl, next(), {}});
+    } else if (flag == "--firrtl-source") {
+        const auto language = sourceLanguage(next());
+        auto unit = next();
+        request.sources.push_back({language, next(), std::move(unit)});
+    } else if (flag == "--firrtl-input-root") {
+        request.inputRoot = next();
+    } else if (flag == "--firrtl-version") {
+        request.firrtl.expectedVersion = next();
+    } else if (flag == "--firrtl-lower-threads") {
+        request.firrtl.lowerThreads = parseNumber<std::size_t>(next(), flag);
+        if (request.firrtl.lowerThreads == 0) {
+            throw std::runtime_error("--firrtl-lower-threads must be a positive integer");
+        }
+    } else if (flag == "--firrtl-no-node-annotations") {
+        request.firrtl.nodeAnnotations = false;
+    } else if (flag == "--firrtl-init-policy" || flag == "--firrtl-invalid-policy") {
+        const auto policy = next();
+        if (policy != "unknown" && policy != "zero") {
+            throw std::runtime_error("FIRRTL policies must be unknown or zero");
+        }
+        if (flag == "--firrtl-init-policy") {
+            request.firrtl.initPolicy = policy == "zero" ? ingest::FirrtlInitPolicy::Zero
+                                                        : ingest::FirrtlInitPolicy::Unknown;
+        } else {
+            request.firrtl.invalidPolicy = policy == "zero" ? ingest::FirrtlInvalidPolicy::Zero
+                                                           : ingest::FirrtlInvalidPolicy::Unknown;
+        }
+    } else if (flag == "--firrtl-annotation-file") {
+        request.firrtl.annotationFiles.emplace_back(next());
+    } else if (flag == "--firrtl-resource-root") {
+        request.firrtl.resourceRoots.emplace_back(next());
+    } else if (flag == "--firrtl-enabled-layer") {
+        request.firrtl.enabledLayers.emplace_back(next());
+    } else if (flag == "--firrtl-binding") {
+        ingest::ExternalBinding binding;
+        binding.sourceUnit = next();
+        binding.moduleName = next();
+        binding.implementation.language = sourceLanguage(next());
+        binding.implementation.sourceUnit = next();
+        binding.implementation.implementationName = next();
+        request.externalBindings.push_back(std::move(binding));
+    } else if ((flag == "--firrtl-bind-port" || flag == "--firrtl-bind-parameter") &&
+               !request.externalBindings.empty()) {
+        auto &binding = request.externalBindings.back();
+        if (flag == "--firrtl-bind-port") {
+            binding.ports.push_back({next(), next()});
+            return;
+        }
+        ingest::ModuleParameter parameter;
+        parameter.name = next();
+        const auto kind = next();
+        if (kind == "string") {
+            parameter.value = next();
+        } else if (kind == "raw_string") {
+            parameter.value = ingest::RawStringParameter{next()};
+        } else if (kind == "real") {
+            parameter.value = parseNumber<double>(next(), flag);
+        } else if (kind == "integer") {
+            const auto width = parseNumber<uint32_t>(next(), flag);
+            const auto sign = next();
+            auto bits = next();
+            if (width == 0 || (sign != "0" && sign != "1")) {
+                throw std::runtime_error("invalid FIRRTL integer binding parameter");
+            }
+            parameter.value = ingest::IntegerParameter{width, sign == "1", std::move(bits)};
+        } else {
+            throw std::runtime_error("unknown FIRRTL binding parameter kind: " + kind);
+        }
+        binding.implementation.parameters.push_back(std::move(parameter));
+    } else {
+        throw std::runtime_error("invalid FIRRTL frontend option: " + std::string(flag));
+    }
 }
 
 void lowerDesign(core::PassManager &manager, core::Design &design)
@@ -200,6 +327,8 @@ int main(int argc, char **argv)
             throw std::runtime_error(
                 "usage: grhsim32_frontend checkpoint.grhb top "
                 "[--save-raw-json raw.json] [--mem-to-reg list.txt row_limit] -- [slang arguments...]\n"
+                "   or: grhsim32_frontend checkpoint.grhb top --firrtl circuit.fir "
+                "[--firrtl-source language unit path] [FIRRTL options] -- [slang arguments...]\n"
                 "   or: grhsim32_frontend checkpoint.grhb top [slang arguments...]\n"
                 "       use a .json checkpoint name for JSON output");
         }
@@ -212,7 +341,14 @@ int main(int argc, char **argv)
         std::optional<fs::path> rawJson;
         std::optional<fs::path> memListPath;
         std::string_view memRowLimit;
-        if (sep != argv + argc) {
+        ingest::IngestRequest request;
+        request.tops.emplace_back(argv[2]);
+        const auto isFirrtlOption = [](std::string_view flag) {
+            return flag == "--firrtl" || flag.starts_with("--firrtl-");
+        };
+        const bool explicitOptions = sep != argv + argc ||
+            std::any_of(argv + 3, sep, [&](const char *arg) { return isFirrtlOption(arg); });
+        if (explicitOptions) {
             for (auto arg = argv + 3; arg != sep; ++arg) {
                 const std::string_view flag(*arg);
                 if (flag == "--save-raw-json" && sep - arg >= 2) {
@@ -227,15 +363,23 @@ int main(int argc, char **argv)
                     if (error != std::errc{} || ptr != end || limit <= 0) {
                         throw std::runtime_error("--mem-to-reg row_limit must be a positive integer");
                     }
+                } else if (isFirrtlOption(flag)) {
+                    readFirrtlOption(request, arg, sep);
                 } else {
                     throw std::runtime_error("invalid frontend option before '--': " + std::string(flag));
                 }
             }
         }
-        const std::vector<std::string> slangArgs(sep == argv + argc ? argv + 3 : sep + 1, argv + argc);
+        const bool firrtl = std::any_of(request.sources.begin(), request.sources.end(), [](const auto &source) {
+            return source.language == ingest::SourceLanguage::Firrtl;
+        });
+        if (!firrtl && std::any_of(argv + 3, sep, [&](const char *arg) { return isFirrtlOption(arg); })) {
+            throw std::runtime_error("FIRRTL options require a FIRRTL source");
+        }
+        request.slangArgs.assign(sep != argv + argc ? sep + 1 : (explicitOptions ? sep : argv + 3), argv + argc);
 
         const auto start = TimingClock::now();
-        auto input = readSystemVerilog(argv[2], slangArgs);
+        auto input = readDesign(std::move(request), firrtl);
         auto &design = *input.design;
         core::SessionStore session;
         core::PassManager manager;
@@ -246,7 +390,11 @@ int main(int argc, char **argv)
         manager.options().logSink = [](core::LogLevel, std::string_view tag, std::string_view message) {
             std::cerr << '[' << tag << "] " << message << '\n';
         };
-        lowerDesign(manager, design);
+        if (firrtl) {
+            lowerFirrtlDesign(manager, design);
+        } else {
+            lowerDesign(manager, design);
+        }
         if (rawJson) {
             storeDesignCheckpoint(design, *rawJson, argv[2]);
         }
