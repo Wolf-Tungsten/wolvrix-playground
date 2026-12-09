@@ -2,7 +2,7 @@
 
 Scans grhsim_SimTop_task_*.cpp files and classifies every emitted statement line
 inside task bodies into skeleton / input-read / local-compute / boundary-writeback
-(tracked vs plain) / fanout (flags/pflags/self-rearm) / memory-registration /
+(tracked vs plain) / fanout (flags/pflags/self-reactivate) / memory-registration /
 wide-value helper buckets, so the dynamic instruction budget of an eval can be
 estimated against activation counts.
 """
@@ -20,7 +20,7 @@ RULES = [
     ("writeback_tracked", re.compile(r"cpu_changed_\d+\|=")),
     ("fanout_flags_or", re.compile(r"cpu_flags\[\d+\] \|= \(static_cast<std::uint8_t>\(-static_cast<std::uint8_t>\(cpu_changed_")),
     ("fanout_pflags_or", re.compile(r"cpu_pflags\[\d+\] \|= \(static_cast<std::uint8_t>\(-static_cast<std::uint8_t>\(cpu_changed_")),
-    ("self_rearm_or", re.compile(r"cpu_active_word \|= \(static_cast<std::uint8_t>\(-static_cast<std::uint8_t>\(cpu_changed_")),
+    ("self_reactivate_or", re.compile(r"cpu_active_word \|= \(static_cast<std::uint8_t>\(-static_cast<std::uint8_t>\(cpu_changed_")),
     ("changed_decl", re.compile(r"bool cpu_changed_\d+=false")),
     ("read_offset_reg", re.compile(r"cpu_read_offsets\[")),
     ("unit_guard", re.compile(r"if\(cpu_active_word&")),
