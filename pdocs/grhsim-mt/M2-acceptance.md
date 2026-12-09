@@ -16,6 +16,9 @@ M2 final contains 5,798,363 ops and 5,153,003 values. Per-kind comparison is in 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | arrayCreate | 0 | 5,008 | 4,960 | +4,960 | -48 |
 | assign | 296,093 | 296,630 | 296,624 | +531 | -6 |
+| bitAnd | 846,648 | 847,196 | 847,196 | +548 | 0 |
+| bitNot | 103,318 | 103,592 | 103,592 | +274 | 0 |
+| bitOr | 667,565 | 667,840 | 667,840 | +275 | 0 |
 | concat | 260,654 | 256,010 | 255,989 | -4,665 | -21 |
 | constant | 73,276 | 73,185 | 73,185 | -91 | 0 |
 | mux | 963,246 | 963,053 | 963,053 | -193 | 0 |
@@ -27,6 +30,8 @@ M2 final contains 5,798,363 ops and 5,153,003 values. Per-kind comparison is in 
 M2-6b removes 309 adjacent sliceStatic ops, 48 arrayCreate, 21 concat, and six assign ops from the M2-5 graph. This accounts for the entire 384-op reduction. Its regression covers full and partial merges, shaped arrays, two-state/four-state values, and simplify convergence.
 
 The remaining census deltas relative to M0 reflect the different SV frontend and IR lowering. The arrayCreate/concat difference is the explicit shaped-array representation documented in M2-1 section 4, including 5,008 array constructions before M2-6b. M2-5 multiplication sizing changed mul +22, concat -26, constants -21, and static slices -93 relative to M2-4a, as audited in M2-sv-ingest-parity.md. Its DPI repair restores a 32-bit signed-to-unsigned assign for the SD card sd_read output. The extra fwrite system task is the Commit ID print in PrintCommitIDModule.v:10, preserved by initial-block statement lowering.
+
+The lane-pack comparison in M2-4a explains the changes to mux, replicate, bitwise operations, and packed result slices. The new pass packs 26,313 roots in 2,338 groups. M0 packs 25,811 roots in 2,254 groups. The pass implements packed mux selection using replicated predicates and bitwise AND, NOT, and OR. The new graph also differs in assign roots and cone boundaries. The reported counts reflect the net result after simplify.
 
 M2 final and M2-5 have identical state/effect inventories: 311,342 scalar and 4,806 shaped register declarations; 311,276 scalar reads; 886 array reads; 311,341 scalar writes; 4,181 array writes, including 3,448 masked; 410 latch declarations and each latch read/write count; 6,527 DPI calls; 34 DPI imports; and 7,237 system tasks. The 7,237 tasks comprise 7,236 fwrite and one finish. Writer-order keys are unique. Full census: ptmp/grhsim-mt/M2-8/final.census.json.
 

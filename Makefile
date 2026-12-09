@@ -2737,6 +2737,7 @@ xs_sv_hier_json: xs_sv_inputs $(if $(filter 1,$(SKIP_PY_INSTALL)),,py_install)
 GRHSIM32_NATIVE_BUILD ?= $(REPO_ROOT)/ptmp/grhsim32/native-tools
 GRHSIM32_NATIVE_JOBS ?= $(XS_VM_BUILD_JOBS)
 GRHSIM32_NATIVE_CMAKE_ARGS ?=
+GRHSIM32_NATIVE_TARGET ?= grhsim32_tools
 
 .PHONY: build_grhsim32_frontend
 build_grhsim32_frontend:
@@ -2746,11 +2747,17 @@ build_grhsim32_frontend:
 		-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$(CC)" -DCMAKE_CXX_COMPILER="$(CXX)" \
 		$(GRHSIM32_NATIVE_CMAKE_ARGS)
 	TMPDIR="$(abspath $(GRHSIM32_NATIVE_BUILD))/tmp" $(CMAKE) \
-		--build "$(abspath $(GRHSIM32_NATIVE_BUILD))" --target grhsim32_tools -j "$(GRHSIM32_NATIVE_JOBS)"
+		--build "$(abspath $(GRHSIM32_NATIVE_BUILD))" --target "$(GRHSIM32_NATIVE_TARGET)" -j "$(GRHSIM32_NATIVE_JOBS)"
 
 .PHONY: grhsim32_checkpoint_json
 grhsim32_checkpoint_json: build_grhsim32_frontend
 	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_checkpoint_json" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_CHECKPOINT_JSON)"
+
+GRHSIM32_SCHEDULE_TOP ?= SimTop
+.PHONY: grhsim32_schedule
+grhsim32_schedule:
+	$(MAKE) --no-print-directory build_grhsim32_frontend GRHSIM32_NATIVE_TARGET=grhsim32_schedule
+	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_schedule" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_SCHEDULE_TOP)"
 
 # P22D XiangShan driver and stage plans.
 XS_P22D_BPU_MODEL ?= rtl

@@ -52,13 +52,28 @@
 | M2-7 | 针对新 IR 的二进制检查点编解码，含往返与截断测试，前端改为输出二进制 | 与 JSON 往返一致；香山检查点读写时间有记录 | M2-2 | 完成 |
 | M2-8 | 阶段验收：完整前端链跑香山，op 统计与 M0 基线检查点对账，写 `M2-acceptance.md` | 规划 M2 的门 | M2-2…M2-7 | 完成 |
 
-## M3 及以后
+## M3 单分区模型发射
 
-到达时再细拆到 1 小时粒度，届时依据 M0/M1 的实际发现。当前的粗分：
+调度任务书见 `ptmp/grhsim-mt/briefs/M3-activity-schedule.md`。
+
+| 任务 | 内容 | 门 | 状态 |
+| --- | --- | --- | --- |
+| M3-1 | 移植 `accumulate-sink` 的 Audit、Drop、Bank 和 pass 工厂 | 旧用例移植通过，Bank 保留写口掩码、事件、初始化和 `writerOrder` | 完成 |
+| M3-2a | 恢复跨计算节点传值的纯运算调度 | DPI、纯系统函数和下游组合运算按依赖顺序各执行一次 | 完成 |
+| M3-2b | 恢复提交布局分组和同事件合并 | 4,096 布局分组保留，8,192 上限能够合并同事件组，组内按 `writerOrder` 排序 | 完成 |
+| M3-2c | 补齐 P22D 计算调度与共享组件 | 计算节点归属、扇出和拓扑顺序通过回归，旧侧默认路径差异有记录 | 待办 |
+| M3-3a | 移植 activity model 和 execution plan 数据结构 | 带形状状态的写事件和读激活正确，场景位范围及非法 ID 回归通过 | 完成 |
+| M3-3b | 从实际发射计划构建 `analyzeExecutionPlan` | 移植的执行计划测试通过，香山 GRHB 检查点可生成执行计划 | 待办 |
+| M3-4a | 移植状态布局、布尔 lane 规划和编译器兼容 helper | 多维布局和写口解码、布尔规划、编译器探针通过回归 | 完成 |
+| M3-4b | 将辅助代码接入单分区 C++ 发射，移植宽值 helper、DPI、Bank 和状态提交 | 发射测试及新 IR 的多维状态、数组操作与冲突写序回归通过 | 待办 |
+| M3-5 | 恢复 HDLBits GrhSIM 入口并验收 | 全量 GrhSIM HDLBits 通过，香山执行计划通过 | 待办 |
+
+## M4 及以后
+
+到达时再按实际发现拆分。
 
 | 阶段 | 预计任务 |
 | --- | --- |
-| M3 | `accumulate-sink`；`activity-schedule`（按 6 段拆）；activity model 与 execution plan；`grhsim_cpp.cpp`（49k 行，按状态/组合/提交/调度/宽值/DPI 等约 12 段拆）；测试移植；HDLBits 回归 |
 | M4 | `repcut` 及代价/分配模型；`clock-gate-fold`；`memory-write-coalesce`；`predicate-set`；`reg-to-mem` 重设计（设计、实现、测试各一）；打包与线程运行时；小设计多分区对拍 |
 | M5 | `tools/grhsim32` 其余工具移植；DiffTest harness 移植取入（`c53962d`）；第一阶段跑通；PGO 全流程跑通（无 CModel，D9） |
 | M6 | 8 次测速与对账；清理与文档 |
@@ -117,6 +132,12 @@
 
 - 2026-12-09 M2-6b 完成。wolvrix 提交 `7598ae3d`。`redundant-elim` 合并同源、从高位到低位连续的静态切片，保留拼接结果的类型和符号。`transform-redundant-elim` 回归通过，覆盖整宽与部分合并、数组形状、两态和四态取值，以及 `simplify` 收敛。
 
-- 2026-12-09 M2-7 完成。wolvrix 提交 `3dba3b65`，外层提交待记录。新格式 GRHB v2 保留新 IR 的 shape、逻辑域、类型化属性、图顺序、别名、初始化、源位置和端口。损坏、截断、旧版本、尾随数据及语义树未支持路径有回归覆盖。完整香山检查点为 921,155,015 字节，写入 1.785 秒；单独进程读取 4.932 秒、`grh.verify` 通过。重载再写出的 JSON 与直接 JSON 路径及 JSON 重载路径 SHA-256 都为 `86505418…f4fa57d`。完整数据见 [M2-acceptance.md](M2-acceptance.md) 和 `ptmp/grhsim-mt/status/M2-7.md`。
+- 2026-12-09 M2-7 完成。wolvrix 提交 `3dba3b65`，外层提交 `5e55af1`。GRHB v2 保留新 IR 的 shape、逻辑域、类型化属性、图顺序、别名、初始化、源位置和端口。回归覆盖损坏、截断、旧版本、尾随数据及语义树输入。香山检查点为 921,155,015 字节，写入 1.785 秒，独立进程读取 4.932 秒。重载通过 `grh.verify`，重载 JSON 与直接输出的 JSON 逐字节一致。数据见 [M2-acceptance.md](M2-acceptance.md)。
 
-- 2026-12-09 M2-8 完成，**M2 全部完成**。新二进制路径的香山最终图有 5,798,363 个 op；各状态声明、读写口、DPI 调用/import 和 writerOrder 与 M2-5 相同。相比 M2-5，差值为 arrayCreate −48、assign −6、concat −21、mux −193、sliceStatic −309，总计 −384；相比 M0 的同 RTL 检查点，总计 +2,607 个 op，差异分类见验收记录。`make test_wolvrix` 105/105，完整 frontend-only 门、二进制/JSON 重载和 `grh.verify` 均通过。
+- 2026-12-09 M2-8 完成，**M2 全部完成**。香山最终图有 5,798,363 个 op，状态声明、读写口和 DPI 调用及导入计数与 M2-5 相同。相比 M2-5，arrayCreate −48、assign −6、concat −21、sliceStatic −309，总计 −384。相比 M0 同 RTL 检查点，总计 +2,607 个 op。`make test_wolvrix` 105/105，完整前端、二进制及 JSON 重载和 `grh.verify` 均通过。[对账记录](M2-acceptance.md)
+
+- 2026-12-09 M3-1、M3-2a、M3-3a 完成。wolvrix 提交 `2e37e401`、`707d3660`，`make test_wolvrix` 107/107。`accumulate-sink` 已移植 Audit、Drop 和标量 Bank，按图清理，重复执行保留已改写的写口。调度回归覆盖 DPI 调用→纯系统函数→拼接的跨节点依赖。Activity model 支持带形状的寄存器读写活动和 `arrayCreate` 的位范围传播。执行计划与实际 C++ 发射器的连接由 M3-3b 完成。
+
+- 2026-12-09 M3-2b 完成。wolvrix 提交 `11400edf`。调度导出供发射器布局使用的提交分组及顺序，显式设为 8,192 时合并同事件的基础分组。跨组冲突写序由 M3-4b 的发射器实现。香山整图首次调度暴露了旧新 IR 适配遗漏：克隆数组源值时丢失 shape，造成 263 个 `sliceArray` 校验失败。改用完整 LogicalType 后，`make grhsim32_schedule` 在 M2 冻结 GRHB 上转换 30,729 个累加器，调度得 52,024 个计算组和 477 个提交组，`grh.verify` 通过。整图日志见 `ptmp/grhsim-mt/M3-schedule-agent/xiangshan-schedule-final.log`。
+
+- 2026-12-09 M3-4a 完成。wolvrix 提交 `34e184d3`，全量 CTest 110/110。状态布局和端口解码覆盖 73 位叶、多维前缀读写、掩码、填充、初始化和混合事件 `writerOrder`。布尔 lane 规划已改用新 GRH 操作类型。当前 Clang 22.1.2 的 native change-reduction 原始探针重现错码，按 P22D 已有的 `-fno-slp-vectorize` 路径复跑后 262,144 个转换全部通过。单分区 C++ 发射及逐周期验证仍待完成。

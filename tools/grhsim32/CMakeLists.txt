@@ -12,6 +12,8 @@ add_executable(grhsim32_frontend frontend.cpp)
 target_link_libraries(grhsim32_frontend PRIVATE wolvrix::lib)
 add_executable(grhsim32_checkpoint_json checkpoint_json.cpp)
 target_link_libraries(grhsim32_checkpoint_json PRIVATE wolvrix::lib)
+add_executable(grhsim32_schedule EXCLUDE_FROM_ALL schedule.cpp)
+target_link_libraries(grhsim32_schedule PRIVATE wolvrix::lib)
 add_custom_target(grhsim32_tools DEPENDS grhsim32_frontend grhsim32_checkpoint_json)
 
 # TODO(M3-M5): build initial_graph, partition, replay, context, assignment_eval,
