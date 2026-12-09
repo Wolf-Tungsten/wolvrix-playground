@@ -122,6 +122,7 @@ int main(int argc, char **argv)
         std::filesystem::path emitPackageDir;
         std::filesystem::path postcutRegToMemReport;
         bool storePartitionedJson = true;
+        bool emitPgoProbeHooks = envFlagEnabled("WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
         bool foldClockGate = (!statsOnly && !isMemory) && envFlagEnabled("WOLVRIX_FOLD_CLOCK_GATE");
 
         int argIndex = 6;
@@ -155,6 +156,10 @@ int main(int argc, char **argv)
             else if (flag == "--no-store-json")
             {
                 storePartitionedJson = false;
+            }
+            else if (flag == "--emit-pgo-probe-hooks")
+            {
+                emitPgoProbeHooks = true;
             }
             else
             {
@@ -245,6 +250,10 @@ int main(int argc, char **argv)
             emit::EmitOptions emitOptions;
             emitOptions.outputDir = emitPackageDir.string();
             emitOptions.topOverrides = {top};
+            if (emitPgoProbeHooks)
+            {
+                emitOptions.attributes["emit_pgo_probe_hooks"] = "1";
+            }
             emit::EmitDiagnostics emitDiagnostics;
             emit::EmitGrhSimRepCutPackage packageEmitter(&emitDiagnostics);
             const auto emitResult = packageEmitter.emit(design, emitOptions);

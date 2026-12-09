@@ -2,7 +2,7 @@
 """Deterministic, zero-RTL-symbol Stage-1 package activity probe for GrhSIM32 PGO."""
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 
+PGO_LAYOUT_MAGIC = b"GRHSIM_PGOL_1\0\0\0"
 PGO_PROFILE_MAGIC = b"GRHSIM_PGOP_V1\0\0"
 PGO_PROFILE_MAGIC_V2 = b"GRHSIM_PGOP_V2\0\0"
 PGO_PROFILE_MAGIC_V3 = b"GRHSIM_PGOP_V3\0\0"
@@ -32,366 +33,133 @@ def fnv1a64(text: str) -> int:
     return h
 
 
-_WORD_HDR_RE = re.compile(
-    r"activeWordFlags = static_cast<std::uint8_t>\(supernode_active_curr_\[(\d+)u\] & dispatchMask\);"
-)
-_SN_HDR_RE = re.compile(
-    r"// Supernode (\d+): run when its activity flag is set\.\s*"
-    r"if \((?:(?:unlikely|likely|GRHSIM_LIKELY|GRHSIM_UNLIKELY)\()?activeWordFlags & UINT8_C\((\d+)\)\)?\) \{"
-)
-_OP_COMMENT_RE = re.compile(r"// op ([^\s]+) \[([^\]]+)\]")
-_SLICE_VAL_RE = re.compile(
-    r"// op (repcut_in_slice_[^\s]+) \[kSliceStatic\]\s*// value ([^\s]+) ->"
-)
-_WRITE_OP_RE = re.compile(
-    r"// op ([^\s]+) \[(k(?:Register|Memory|Latch)WritePort)\]"
-)
-_DPIC_OP_RE = re.compile(r"// op ([^\s]+) \[kDpicCall\]")
 _PART_TIMING_LOG_RE = re.compile(
     r"\[WOLVI\]\[part-timing\]\s+part=part_(\d+)\s+steps=(\d+)\s+total=([0-9.]+)\s+ms\s+"
     r"avg=[0-9.]+\s+us\s+input_apply=([0-9.]+)\s+us\s+eval=([0-9.]+)\s+us\s+update_push=([0-9.]+)\s+us"
 )
 
 
-def _instrument_dpi_lines(lines: list[str], part: int, dpi_sites: list[int]) -> tuple[list[str], bool]:
-    """Insert RAII ScopedDpiTimer inside every canonical `// op <sym> [kDpicCall]` `if (...) {` block."""
-    out: list[str] = []
-    changed = False
-    pending_hash: int | None = None
-    pending_budget = 0
-    for ln in lines:
-        out.append(ln)
-        dm = _DPIC_OP_RE.search(ln)
-        if dm is not None:
-            op_sym = dm.group(1)
-            if not op_sym.startswith("repcut_"):
-                pending_hash = fnv1a64(op_sym)
-                pending_budget = 4
-            continue
-        if pending_hash is not None:
-            s_ln = ln.strip()
-            if (s_ln.startswith("if (") or s_ln == "{") and s_ln.endswith("{"):
-                dpi_idx = len(dpi_sites)
-                dpi_sites.append(pending_hash)
-                out.append(
-                    f"                grhsim_pgo_probe::ScopedDpiTimer _pgo_dpi_timer_{dpi_idx}("
-                    f"{part}u, {dpi_idx}u);"
-                )
-                changed = True
-                pending_hash = None
-                pending_budget = 0
-            else:
-                pending_budget -= 1
-                if pending_budget <= 0:
-                    pending_hash = None
-    return out, changed
+def parse_pgo_layout_bin(layout_path: Path) -> dict:
+    """Parse one native wolvrix GRHSIM_PGOL_1 binary PGO layout file."""
+    data = layout_path.read_bytes()
+    if len(data) < 48 or data[:16] != PGO_LAYOUT_MAGIC:
+        raise ValueError(f"invalid GRHSIM_PGOL_1 magic in {layout_path}")
+    off = 16
+    (
+        part_index,
+        num_compute_bits,
+        num_commit_guards,
+        num_dpi_sites,
+        num_hooked_files,
+        num_bit_entries,
+        num_guard_entries,
+        num_dpi_entries,
+    ) = struct.unpack_from("<8I", data, off)
+    off += 32
 
-_BATCH_CALL_IF_RE = re.compile(
-    r"([ \t]+)if \(([^\n]+)\) \{\n([ \t]+)(this->eval_compute_batch_\d+\(\);)\n\1\}"
-)
-_BYTE_MASK_CHECK_RE = re.compile(
-    r"\(supernode_active_curr_\[(\d+)u\] & UINT8_C\((\d+)\)\) != UINT8_C\(0\)"
-)
-_BYTE_FULL_CHECK_RE = re.compile(
-    r"supernode_active_curr_\[(\d+)u\] != UINT8_C\(0\)"
-)
+    hooked_files: list[str] = []
+    for _ in range(num_hooked_files):
+        (flen,) = struct.unpack_from("<I", data, off)
+        off += 4
+        hooked_files.append(data[off:off + flen].decode("utf-8"))
+        off += flen
 
-
-_SN_LAST_OP_EPILOGUE_RE = re.compile(
-    r"\n\s*\}\s*\n\s*(?:activeWordFlags|supernode_active_curr_\[\d+u\])\s*\|="
-)
-_CHANGED_IF_BLOCK_RE = re.compile(r"if\s*\(\s*grhsim_changed_\w+\s*\)\s*\{[^}]*\}", re.S)
-_CONCAT_SCALARS_HELPER_RE = re.compile(
-    r"grhsim_concat_(?:uniform_)?scalars_words<\d+>\(std::array<std::uint64_t,\s*(\d+)>"
-)
-
-
-def _segment_helper_extra_stmts(seg: str) -> float:
-    """Account for runtime multi-field scalar-pack loops (grhsim_concat_*scalars_words over K fields)."""
-    extra = 0.0
-    for km in _CONCAT_SCALARS_HELPER_RE.finditer(seg):
-        extra += 1.25 * float(int(km.group(1)))
-    return extra
-
-
-def _extract_sn_op_stmts_q4(sn_body: str) -> list[tuple[int, int]]:
-    """Measure per-emitted-op C++ statement weight (fixed-point Q4) inside a compute supernode.
-
-    Never truncates sn_body before locating all `// op` comments so 100% of emitted ops stay mapped;
-    distributes runtime multi-field helper loops in the supernode prelude (`sn_body[:matches[0].start()]`)
-    across the supernode's emitted ops without inflating ordinary expression-inlined boolean/scalar cones;
-    and discounts cold `if (grhsim_changed_...) { ... }` notification blocks.
-    """
-    matches = list(_OP_COMMENT_RE.finditer(sn_body))
-    if not matches:
-        return []
-    valid_indices = [
-        idx
-        for idx, m in enumerate(matches)
-        if not m.group(1).startswith("repcut_") and m.group(2) != "kDpicCall"
-    ]
-    if not valid_indices:
-        return []
-
-    pre_seg = sn_body[:matches[0].start()]
-    pre_helper_work = _segment_helper_extra_stmts(pre_seg)
-    pre_share = pre_helper_work / float(len(valid_indices))
-
-    out: list[tuple[int, int]] = []
-    n_matches = len(matches)
-    for idx in valid_indices:
-        m = matches[idx]
-        op_sym = m.group(1)
-        start = m.start()
-        end = matches[idx + 1].start() if idx + 1 < n_matches else len(sn_body)
-        seg = sn_body[start:end]
-        ep_m = _SN_LAST_OP_EPILOGUE_RE.search(seg)
-        if ep_m is not None:
-            seg = seg[:ep_m.start() + 3]
-        cold_semis = sum(cm.group(0).count(";") for cm in _CHANGED_IF_BLOCK_RE.finditer(seg))
-        tot_semis = seg.count(";")
-        hot_semis = max(1, tot_semis - cold_semis)
-        extra = _segment_helper_extra_stmts(seg)
-        w = max(1.0, min(200.0, pre_share + float(hot_semis) + extra + 0.2 * float(cold_semis)))
-        q4 = max(1, min(65535, int(round(w * 16.0))))
-        out.append((fnv1a64(op_sym), q4))
-    return out
-
-
-def _parse_part_worker(args: tuple[str, int]):
-    return _parse_and_instrument_partition(Path(args[0]), args[1])
-
-
-def _parse_and_instrument_partition(package_dir: Path, part: int):
-    """Parse compute supernode bits and instrument commit guards + eval.cpp for one partition."""
     bit_to_ops: dict[int, list[int]] = {}
     bit_to_op_stmts: dict[int, list[int]] = {}
     bit_to_val_slices: dict[int, list[int]] = {}
+    for _ in range(num_bit_entries):
+        bit_idx, n_ops, n_vals = struct.unpack_from("<III", data, off)
+        off += 12
+        if n_ops > 0:
+            ops: list[int] = []
+            stmts: list[int] = []
+            for _ in range(n_ops):
+                op_hash, stmt_q4 = struct.unpack_from("<QI", data, off)
+                off += 12
+                ops.append(op_hash)
+                stmts.append(stmt_q4)
+            bit_to_ops[bit_idx] = ops
+            bit_to_op_stmts[bit_idx] = stmts
+        if n_vals > 0:
+            vals = list(struct.unpack_from(f"<{n_vals}Q", data, off))
+            off += 8 * n_vals
+            bit_to_val_slices[bit_idx] = vals
+
     guard_to_ops: list[list[int]] = []
-    guard_to_op_stmts: list[list[int]] = []
+    for _ in range(num_guard_entries):
+        (n_ops,) = struct.unpack_from("<I", data, off)
+        off += 4
+        if n_ops > 0:
+            guard_to_ops.append(list(struct.unpack_from(f"<{n_ops}Q", data, off)))
+            off += 8 * n_ops
+        else:
+            guard_to_ops.append([])
+
     dpi_sites: list[int] = []
-    instrumented_files: list[tuple[str, str]] = []
-    max_word = 0
+    if num_dpi_entries > 0:
+        dpi_sites = list(struct.unpack_from(f"<{num_dpi_entries}Q", data, off))
+        off += 8 * num_dpi_entries
 
-    sched_files = sorted(
-        package_dir.glob(f"grhsim_Gpart_{part}_model_sched_*.cpp"),
-        key=lambda p: int(p.stem.rsplit("_", 1)[1]),
-    )
-    for sf in sched_files:
-        txt = sf.read_text()
-        if "eval_compute_batch_" in txt:
-            blocks = re.split(r"(?=constexpr std::uint8_t dispatchMask = UINT8_C\(\d+\);)", txt)
-            for blk in blocks[1:]:
-                wm = _WORD_HDR_RE.search(blk)
-                if wm is None:
-                    raise ValueError(f"missing activeWordFlags word index in {sf}")
-                word_idx = int(wm.group(1))
-                if word_idx > max_word:
-                    max_word = word_idx
-                sn_matches = list(_SN_HDR_RE.finditer(blk))
-                if not sn_matches:
-                    raise ValueError(f"missing Supernode blocks in {sf}")
-                for idx, sm in enumerate(sn_matches):
-                    mask_val = int(sm.group(2))
-                    if mask_val <= 0 or (mask_val & (mask_val - 1)) != 0 or mask_val > 128:
-                        raise ValueError(f"non-single-bit supernode mask {mask_val} in {sf}")
-                    bit_offset = mask_val.bit_length() - 1
-                    bit_idx = (word_idx << 3) + bit_offset
-                    body_start = sm.end()
-                    body_end = sn_matches[idx + 1].start() if idx + 1 < len(sn_matches) else len(blk)
-                    sn_body = blk[body_start:body_end]
+    if off != len(data):
+        raise ValueError(f"trailing bytes in {layout_path}: {off} != {len(data)}")
 
-                    for _, val_sym in _SLICE_VAL_RE.findall(sn_body):
-                        bit_to_val_slices.setdefault(bit_idx, []).append(fnv1a64(val_sym))
-
-                    ops_list = bit_to_ops.setdefault(bit_idx, [])
-                    stmts_list = bit_to_op_stmts.setdefault(bit_idx, [])
-                    for op_h, stmt_q4 in _extract_sn_op_stmts_q4(sn_body):
-                        ops_list.append(op_h)
-                        stmts_list.append(stmt_q4)
-
-        has_commit = "eval_commit_batch_" in txt
-        has_dpi = "[kDpicCall]" in txt
-        if has_commit or has_dpi:
-            lines = txt.splitlines()
-            if has_commit:
-                out_lines: list[str] = []
-                in_guard = False
-                brace_depth = 0
-                guard_depth = -1
-                cur_guard_ops: list[int] | None = None
-
-                for ln in lines:
-                    just_opened = False
-                    s_ln = ln.lstrip()
-                    if (
-                        not in_guard
-                        and s_ln.startswith("if (")
-                        and ln.endswith(") {")
-                        and "activeWordFlags" not in ln
-                        and "hot_event_" not in ln
-                        and "event_edge_storage_" not in ln
-                    ):
-                        in_guard = True
-                        guard_depth = brace_depth
-                        cur_guard_ops = []
-                        guard_idx = len(guard_to_ops)
-                        guard_to_ops.append(cur_guard_ops)
-                        just_opened = True
-
-                    brace_depth += ln.count("{") - ln.count("}")
-                    out_lines.append(ln)
-                    if just_opened:
-                        out_lines.append(
-                            f"                if (unlikely(grhsim_pgo_probe::g_sampling_active)) "
-                            f"grhsim_pgo_probe::record_commit({part}u, {guard_idx}u);"
-                        )
-
-                    wm = _WRITE_OP_RE.search(ln)
-                    if wm is not None:
-                        op_sym = wm.group(1)
-                        if not op_sym.startswith("repcut_") and cur_guard_ops is not None:
-                            cur_guard_ops.append(fnv1a64(op_sym))
-
-                    if in_guard and brace_depth <= guard_depth:
-                        in_guard = False
-                        cur_guard_ops = None
-            else:
-                out_lines = lines
-
-            dpi_changed = False
-            if has_dpi:
-                out_lines, dpi_changed = _instrument_dpi_lines(out_lines, part, dpi_sites)
-
-            if has_commit or dpi_changed:
-                out_lines.insert(0, '#include "grhsim_pgo_probe_state.hpp"')
-                instrumented_files.append((sf.name, "\n".join(out_lines) + "\n"))
-
-    # Instrument grhsim_Gpart_{part}_model_eval.cpp
-    eval_path = package_dir / f"grhsim_Gpart_{part}_model_eval.cpp"
-    eval_txt = eval_path.read_text()
-
-    for w_str in re.findall(r"supernode_active_curr_\[(\d+)u\]", eval_txt):
-        w_val = int(w_str)
-        if w_val > max_word:
-            max_word = w_val
-
-    # Pad compute bit array by +16 bytes (128 bits) and align to 64 bits for safe 8-byte active_group indexing
-    num_compute_bits = ((max_word + 16) * 8 + 63) & ~63
-
-    fn_chunks = re.split(r"(?=^void GrhSIM_Gpart_\d+_model::eval_with_)", eval_txt, flags=re.M)
-    if len(fn_chunks) not in (2, 3):
-        raise ValueError(f"unexpected eval_with_* method count ({len(fn_chunks) - 1}) in {eval_path}")
-
-    new_fn_chunks = ['#include "grhsim_pgo_probe_state.hpp"\n' + fn_chunks[0]]
-    for fn_body in fn_chunks[1:]:
-        all_batches = re.findall(r"this->eval_compute_batch_\d+\(\);", fn_body)
-        matched_batches = list(_BATCH_CALL_IF_RE.finditer(fn_body))
-        if len(matched_batches) != len(all_batches):
-            raise ValueError(
-                f"compute batch guard coverage mismatch in part {part}: {len(matched_batches)} != {len(all_batches)}"
-            )
-
-        def _repl_batch_if(match: re.Match) -> str:
-            outer_indent = match.group(1)
-            cond = match.group(2)
-            inner_indent = match.group(3)
-            call_stmt = match.group(4)
-            checks: list[tuple[int, int]] = []
-            for wm, mm in _BYTE_MASK_CHECK_RE.findall(cond):
-                checks.append((int(wm), int(mm)))
-            cond_rest = _BYTE_MASK_CHECK_RE.sub("", cond)
-            for wm in _BYTE_FULL_CHECK_RE.findall(cond_rest):
-                checks.append((int(wm), 255))
-            if not checks:
-                raise ValueError(f"unrecognized batch guard condition in part {part}: {cond}")
-            stmts = " ".join(
-                f"grhsim_pgo_probe::record_byte({part}u, {w}u, "
-                f"static_cast<std::uint8_t>(supernode_active_curr_[{w}u] & UINT8_C({m})));"
-                for w, m in checks
-            )
-            return (
-                f"{outer_indent}if ({cond}) {{\n"
-                f"{inner_indent}if (unlikely(grhsim_pgo_probe::g_sampling_active)) {{ {stmts} }}\n"
-                f"{inner_indent}{call_stmt}\n"
-                f"{outer_indent}}}"
-            )
-
-        patched = _BATCH_CALL_IF_RE.sub(_repl_batch_if, fn_body)
-        new_fn_chunks.append(patched)
-
-    instrumented_files.append((eval_path.name, "".join(new_fn_chunks)))
     return {
-        "part": part,
-        "num_compute_bits": num_compute_bits,
-        "num_commit_guards": max(1, len(guard_to_ops)),
-        "num_dpi_sites": max(1, len(dpi_sites)),
+        "part": int(part_index),
+        "num_compute_bits": int(num_compute_bits),
+        "num_commit_guards": int(num_commit_guards),
+        "num_dpi_sites": int(num_dpi_sites),
         "bit_to_ops": bit_to_ops,
         "bit_to_op_stmts": bit_to_op_stmts,
         "bit_to_val_slices": bit_to_val_slices,
         "guard_to_ops": guard_to_ops,
-        "guard_to_op_stmts": guard_to_op_stmts,
+        "guard_to_op_stmts": [],
         "dpi_sites": dpi_sites,
-        "files": instrumented_files,
+        "hooked_files": hooked_files,
     }
 
 
-def _instrument_common_cpp(common_text: str, num_parts: int = 32) -> str:
-    text = '#include "grhsim_pgo_probe_state.hpp"\n' + common_text
-
-    # 1. Hook run_single_step_() right before stepBegin
-    m_single = re.search(
-        r"(void WolviRepCutGrhSimSim::run_single_step_\(\) \{.*?)(\n  const auto stepBegin = )",
-        text,
-        flags=re.S,
-    )
-    if m_single is None:
-        raise ValueError("cannot locate stepBegin in WolviRepCutGrhSimSim::run_single_step_()")
-    single_hook = (
-        "\n  if (grhsim_pgo_probe::on_step_entry(top_in_reset_ != 0, top_in_clock_ != 0)) {\n"
-        "    step_timing_ = {};\n"
-        "    for (auto& s : part_timing_stats_) s = {};\n"
-        "    for (auto& ws : part_timing_worker_stats_) ws = {};\n"
-        "    cached_tsc_to_ns_ = 0.0;\n"
-        "  }"
-    )
-    text = text[:m_single.end(1)] + single_hook + text[m_single.start(2):]
-
-    # 2. Hook run_fused_negedge_posedge_step_() if present
-    m_fused = re.search(
-        r"(void WolviRepCutGrhSimSim::run_fused_negedge_posedge_step_\(\) \{.*?)(\n  const auto stepBegin = )",
-        text,
-        flags=re.S,
-    )
-    if m_fused is not None:
-        fused_hook = (
-            "\n  if (grhsim_pgo_probe::on_step_entry(top_in_reset_ != 0, true)) {\n"
-            "    step_timing_ = {};\n"
-            "    for (auto& s : part_timing_stats_) s = {};\n"
-            "    for (auto& ws : part_timing_worker_stats_) ws = {};\n"
-            "    cached_tsc_to_ns_ = 0.0;\n"
-            "  }"
+def load_native_pgo_layout(package_dir: Path) -> dict:
+    """Load native wolvrix-emitted PGO layout manifest and per-partition GRHSIM_PGOL_1 binaries."""
+    manifest_path = package_dir / "pgo_layout_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"missing native PGO layout manifest: {manifest_path} "
+            "(re-emit Stage-1 with --emit-pgo-probe-hooks / WOLVRIX_GRHSIM_EMIT_PGO_HOOKS=1)"
         )
-        text = text[:m_fused.end(1)] + fused_hook + text[m_fused.start(2):]
+    raw = json.loads(manifest_path.read_text())
+    if raw.get("schema_version") != 1 or raw.get("format") != "GRHSIM_PGOL_1":
+        raise ValueError(f"unsupported PGO layout manifest in {manifest_path}: {raw.get('format')}")
+    num_parts = int(raw["num_parts"])
+    parts_meta_entries = raw.get("parts", [])
+    if num_parts < 1 or len(parts_meta_entries) != num_parts:
+        raise ValueError(f"invalid part count in {manifest_path}: num_parts={num_parts}, entries={len(parts_meta_entries)}")
+    common_cpp = str(raw["common_cpp"])
+    if not (package_dir / common_cpp).is_file():
+        raise FileNotFoundError(f"missing common wrapper source referenced by manifest: {package_dir / common_cpp}")
 
-    # 3. Hook ~WolviRepCutGrhSimSim() right before report_step_timing_()
-    dtor_needle = "  report_step_timing_();"
-    if text.count(dtor_needle) != 1:
-        raise ValueError("cannot uniquely locate report_step_timing_() in destructor")
-    dtor_hook = (
-        "  {\n"
-        f"    double evalMs[{num_parts}]{{}}, inMs[{num_parts}]{{}}, updMs[{num_parts}]{{}};\n"
-        f"    for (std::size_t p = 0; p < {num_parts}; ++p) {{\n"
-        "      const auto st = collect_part_timing_stats_(p);\n"
-        "      evalMs[p] = static_cast<double>(st.eval_ns) / 1.0e6;\n"
-        "      inMs[p] = static_cast<double>(st.input_apply_ns) / 1.0e6;\n"
-        "      updMs[p] = static_cast<double>(st.update_push_ns) / 1.0e6;\n"
-        "    }\n"
-        "    grhsim_pgo_probe::dump_raw_counts(evalMs, inMs, updMs);\n"
-        "  }\n"
-    )
-    text = text.replace(dtor_needle, dtor_hook + dtor_needle, 1)
-    return text
+    part_metas: list[dict] = []
+    for entry in parts_meta_entries:
+        layout_path = package_dir / entry["layout_file"]
+        if not layout_path.is_file():
+            raise FileNotFoundError(f"missing native PGO layout file: {layout_path}")
+        pm = parse_pgo_layout_bin(layout_path)
+        expected_part = int(entry["part"])
+        if pm["part"] != expected_part:
+            raise ValueError(f"part index mismatch in {layout_path}: {pm['part']} != {expected_part}")
+        for fname in pm["hooked_files"]:
+            if not (package_dir / fname).is_file():
+                raise FileNotFoundError(f"missing hooked source file {fname} in {package_dir}")
+        part_metas.append(pm)
+    part_metas.sort(key=lambda m: m["part"])
+    if [pm["part"] for pm in part_metas] != list(range(num_parts)):
+        raise ValueError(f"non-contiguous part indices in {manifest_path}")
+
+    return {
+        "top_module": str(raw.get("top_module", "SimTop")),
+        "num_parts": num_parts,
+        "common_cpp": common_cpp,
+        "parts": part_metas,
+    }
 
 
 def _compute_rademacher_projections(part_metas: list[dict]) -> dict[int, tuple[list[int], list[int], list[int], list[int]]]:
@@ -458,6 +226,7 @@ def _generate_probe_state_sources(
 
     hdr = [
         "#pragma once",
+        "#include <atomic>",
         "#include <chrono>",
         "#include <cstddef>",
         "#include <cstdint>",
@@ -470,7 +239,7 @@ def _generate_probe_state_sources(
         "#endif",
         "",
         "namespace grhsim_pgo_probe {",
-        "extern bool g_sampling_active;",
+        "extern std::atomic<bool> g_sampling_active;",
         "bool on_step_entry(bool in_reset, bool is_posedge) noexcept;",
         "void dump_raw_counts(const double* eval_ms, const double* in_ms, const double* upd_ms) noexcept;",
         "void record_dpi(unsigned part, std::uint32_t dpi_idx, std::uint64_t ticks) noexcept;",
@@ -491,7 +260,7 @@ def _generate_probe_state_sources(
         "  std::uint64_t t0_;",
         "  bool active_;",
         "  ScopedDpiTimer(unsigned part, std::uint32_t idx) noexcept",
-        "      : part_(part), idx_(idx), t0_(0), active_(unlikely(g_sampling_active)) {",
+        "      : part_(part), idx_(idx), t0_(0), active_(unlikely(g_sampling_active.load(std::memory_order_relaxed))) {",
         "    if (active_) { t0_ = read_tsc_now(); }",
         "  }",
         "  ~ScopedDpiTimer() noexcept {",
@@ -589,7 +358,7 @@ def _generate_probe_state_sources(
         "#include <cstring>",
         "",
         "namespace grhsim_pgo_probe {",
-        "bool g_sampling_active = false;",
+        "std::atomic<bool> g_sampling_active{false};",
         "",
     ]
 
@@ -843,11 +612,11 @@ def _generate_probe_state_sources(
         "",
         "bool on_step_entry(bool in_reset, bool is_posedge) noexcept {",
         "  ensure_init();",
-        "  if (!g_enabled) { g_sampling_active = false; return false; }",
+        "  if (!g_enabled) { g_sampling_active.store(false, std::memory_order_relaxed); return false; }",
         "  if (in_reset) {",
         "    g_post_reset_cycles = 0;",
         "    g_sampled_cycles = 0;",
-        "    g_sampling_active = false;",
+        "    g_sampling_active.store(false, std::memory_order_relaxed);",
         "    g_win_started = false;",
         "    g_win_ended = false;",
     ]
@@ -871,7 +640,7 @@ def _generate_probe_state_sources(
         "  }",
         "  if (g_post_reset_cycles > g_warmup_cycles &&",
         "      (g_max_sample_cycles == 0u || g_sampled_cycles < g_max_sample_cycles)) {",
-        "    g_sampling_active = true;",
+        "    g_sampling_active.store(true, std::memory_order_relaxed);",
     ]
     if use_buckets:
         cpp += [
@@ -881,12 +650,12 @@ def _generate_probe_state_sources(
     cpp += [
         "    ++g_sampled_cycles;",
         "  } else {",
-        "    if (g_sampling_active && g_win_started && !g_win_ended) {",
+        "    if (g_sampling_active.load(std::memory_order_relaxed) && g_win_started && !g_win_ended) {",
         "      g_win_t1_ns = steady_now_ns();",
         "      g_win_tsc1 = read_tsc_now();",
         "      g_win_ended = true;",
         "    }",
-        "    g_sampling_active = false;",
+        "    g_sampling_active.store(false, std::memory_order_relaxed);",
         "  }",
         "  return start_window;",
         "}",
@@ -982,59 +751,66 @@ def build_pgo_probe_stage(
     harness_fn,
     env: dict[str, str],
     jobs: int = 32,
-    num_parts: int = 32,
+    num_parts: int | None = None,
     num_buckets: int = 1,
 ) -> dict:
-    """Create a fast overlay probe stage by recompiling only eval.cpp + commit sched + common.cpp."""
+    """Create a fast overlay probe stage using native wolvrix #ifdef WOLVRIX_PGO_PROBE hooks and GRHSIM_PGOL_1."""
     if probe_stage.exists():
         shutil.rmtree(probe_stage)
     pkg_src = source_stage / "package"
+    layout = load_native_pgo_layout(pkg_src)
+    actual_num_parts = layout["num_parts"]
+    if num_parts is not None and num_parts != actual_num_parts:
+        raise ValueError(f"PGO layout num_parts mismatch: expected {num_parts}, got {actual_num_parts}")
+    num_parts = actual_num_parts
+    part_metas = layout["parts"]
+    top_module = layout["top_module"]
+
     pkg_dst = probe_stage / "package"
-    src_work = probe_stage / "instrumented_src"
+    state_dir = probe_stage / "probe_state"
     obj_work = probe_stage / "objects"
     pkg_dst.mkdir(parents=True)
-    src_work.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
     obj_work.mkdir(parents=True)
 
-    archive_name = "libgrhsim_SimTop.a"
+    archive_name = f"libgrhsim_{top_module}.a"
     for entry in pkg_src.iterdir():
         if entry.name != archive_name:
             (pkg_dst / entry.name).symlink_to(entry.resolve())
     if (source_stage / "assignment.txt").is_file():
         shutil.copyfile(source_stage / "assignment.txt", probe_stage / "assignment.txt")
 
-    workers = max(1, min(jobs, num_parts))
-    if workers > 1:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            part_metas = list(pool.map(_parse_part_worker, [(str(pkg_src), p) for p in range(num_parts)]))
-    else:
-        part_metas = [_parse_and_instrument_partition(pkg_src, p) for p in range(num_parts)]
-    part_metas.sort(key=lambda m: m["part"])
-
     hdr_text, state_cpp_text = _generate_probe_state_sources(part_metas, num_parts, num_buckets=num_buckets)
-    (src_work / "grhsim_pgo_probe_state.hpp").write_text(hdr_text)
-    to_compile: list[tuple[str, Path]] = []
-
-    state_cpp_path = src_work / "grhsim_pgo_probe_state.cpp"
+    (state_dir / "grhsim_pgo_probe_state.hpp").write_text(hdr_text)
+    state_cpp_path = state_dir / "grhsim_pgo_probe_state.cpp"
     state_cpp_path.write_text(state_cpp_text)
-    to_compile.append(("grhsim_pgo_probe_state.o", state_cpp_path))
 
-    common_patched = _instrument_common_cpp(
-        (pkg_src / "wolvi_repcut_grhsim_sim_common.cpp").read_text(), num_parts=num_parts)
-    common_cpp_path = src_work / "wolvi_repcut_grhsim_sim_common.cpp"
-    common_cpp_path.write_text(common_patched)
-    to_compile.append(("wolvi_repcut_grhsim_sim_common.o", common_cpp_path))
-
+    to_compile: list[tuple[str, Path]] = [
+        ("grhsim_pgo_probe_state.o", state_cpp_path),
+        (Path(layout["common_cpp"]).with_suffix(".o").name, pkg_src / layout["common_cpp"]),
+    ]
+    seen_sources = {layout["common_cpp"]}
     for pm in part_metas:
-        for fname, content in pm["files"]:
-            cpath = src_work / fname
-            cpath.write_text(content)
-            to_compile.append((Path(fname).with_suffix(".o").name, cpath))
+        for fname in pm["hooked_files"]:
+            if fname in seen_sources:
+                continue
+            seen_sources.add(fname)
+            to_compile.append((Path(fname).with_suffix(".o").name, pkg_src / fname))
 
-    # Compile the ~148 throwaway instrumented files at -O1 for fast turnaround:
-    # architectural event counts are 100% optimization-independent, external CModel static libs
-    # stay at -O3, and clean partition eval_ms comes from the already-built -O3 Stage-1 emu.
-    probe_flags = ["-std=c++20", "-O1", "-march=native", "-pthread", "-I", str(src_work), "-I", str(pkg_dst)]
+    # Compile only the hooked TUs directly from stage1/package with -O1 -DWOLVRIX_PGO_PROBE:
+    # zero C++ source copying or regex rewriting; architectural event counts are optimization-independent,
+    # external CModel static libs stay at -O3, and clean partition eval_ms comes from the -O3 Stage-1 emu.
+    probe_flags = [
+        "-std=c++20",
+        "-O1",
+        "-march=native",
+        "-pthread",
+        "-DWOLVRIX_PGO_PROBE",
+        "-I",
+        str(state_dir),
+        "-I",
+        str(pkg_dst),
+    ]
 
     def _compile_one(item: tuple[str, Path]) -> Path:
         obj_name, cpp_path = item
@@ -1215,11 +991,12 @@ def _parse_raw_counts_dump(
     if sampled_cycles == 0:
         raise ValueError("PGO probe recorded 0 sampled cycles (increase total cycles above reset + warmup)")
 
-    num_parts = manifest["num_parts"]
-    assert num_parts == 32
-    probe_eval_ms = list(struct.unpack_from("<32d", data, off)); off += 256
-    probe_in_ms = list(struct.unpack_from("<32d", data, off)); off += 256
-    probe_upd_ms = list(struct.unpack_from("<32d", data, off)); off += 256
+    num_parts = int(manifest["num_parts"])
+    if num_parts < 1:
+        raise ValueError(f"invalid num_parts in manifest: {num_parts}")
+    probe_eval_ms = list(struct.unpack_from(f"<{num_parts}d", data, off)); off += 8 * num_parts
+    probe_in_ms = list(struct.unpack_from(f"<{num_parts}d", data, off)); off += 8 * num_parts
+    probe_upd_ms = list(struct.unpack_from(f"<{num_parts}d", data, off)); off += 8 * num_parts
     tsc_per_ms = 1.0e6
     if raw_v2:
         (tsc_per_ms,) = struct.unpack_from("<d", data, off); off += 8
@@ -1740,14 +1517,19 @@ def merge_raw_counts_to_pgo_profile(
                 dpi_ms_flat[base + b_idx] = ms_mean_b * (float(ref_cycles) / float(mb["cycles"]))
         dpi_bucket_ms_buf = struct.pack(f"<{len(dpi_ms_flat)}d", *dpi_ms_flat) if dpi_ms_flat else b""
 
+    if num_parts > 32:
+        raise ValueError(f"GRHSIM_PGOP profile header supports at most 32 parts, got {num_parts}")
+    eval_ms_32 = list(eval_ms) + [0.0] * (32 - num_parts)
+    in_ms_32 = list(in_ms) + [0.0] * (32 - num_parts)
+    upd_ms_32 = list(upd_ms) + [0.0] * (32 - num_parts)
     write_v2 = write_v3 or has_clean_part_timing or bool(dpi_keys)
     out_profile_path.parent.mkdir(parents=True, exist_ok=True)
     with out_profile_path.open("wb") as out:
         out.write(PGO_PROFILE_MAGIC_V3 if write_v3 else (PGO_PROFILE_MAGIC_V2 if write_v2 else PGO_PROFILE_MAGIC))
         out.write(struct.pack("<QQ", warmup_cycles, ref_cycles))
-        out.write(struct.pack("<32d", *eval_ms))
-        out.write(struct.pack("<32d", *in_ms))
-        out.write(struct.pack("<32d", *upd_ms))
+        out.write(struct.pack("<32d", *eval_ms_32))
+        out.write(struct.pack("<32d", *in_ms_32))
+        out.write(struct.pack("<32d", *upd_ms_32))
         out.write(struct.pack("<Q", len(all_keys)))
         out.write(op_buf)
         out.write(struct.pack("<Q", len(val_keys)))

@@ -1077,91 +1077,86 @@ class CleanFlowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'require --pgo-calibrate'):
                 flow.Pipeline(args2)
 
-            # Synthetic 1-partition package to verify dual-method eval.cpp + commit guard + raw->profile conversion
+            # Synthetic GRHSIM_PGOL_1 layout + manifest to verify native loader & raw->profile conversion
             pkg = root / 'pkg'
             pkg.mkdir()
-            (pkg / 'grhsim_Gpart_0_model_sched_0.cpp').write_text(
-                'void GrhSIM_Gpart_0_model::eval_compute_batch_0() {\n'
-                '    constexpr std::uint8_t dispatchMask = UINT8_C(3);\n'
-                '    std::uint8_t activeWordFlags = static_cast<std::uint8_t>(supernode_active_curr_[0u] & dispatchMask);\n'
-                '    // Supernode 0: run when its activity flag is set.\n'
-                '    if (unlikely(activeWordFlags & UINT8_C(1))) {\n'
-                '        // op repcut_in_slice_0 [kSliceStatic]\n'
-                '        // value _val_99 -> slot\n'
-                '        // op _op_10 [kAdd]\n'
-                '        {\n'
-                '            const bool next_value = a + b;\n'
-                '            supernode_active_curr_[5u] |= UINT8_C(1);\n'
-                '            slot = next_value;\n'
-                '        }\n'
-                '        // op _op_11 [kXor]\n'
-                '        {\n'
-                '            const bool next_value = a ^ b;\n'
-                '            slot2 = next_value;\n'
-                '        }\n'
-                '        supernode_active_curr_[9u] |= UINT8_C(2);\n'
-                '        // op _op_40 [kDpicCall]\n'
-                '        // DPIC calls may produce side effects and output values, so they stay as explicit schedule boundaries.\n'
-                '        if (hot_event_posedge_) {\n'
-                '            fake_cmodel_step();\n'
-                '        }\n'
-                '    }\n'
-                '    // Supernode 1: run when its activity flag is set.\n'
-                '    if (unlikely(activeWordFlags & UINT8_C(2))) {\n'
-                '        // op _op_20 [kOr]\n'
-                '    }\n'
-                '}\n'
+            (pkg / 'wolvi_repcut_grhsim_sim_common.cpp').write_text('// stub\n')
+            (pkg / 'grhsim_Gpart_0_model_eval.cpp').write_text('// stub\n')
+            (pkg / 'grhsim_Gpart_0_model_sched_0.cpp').write_text('// stub\n')
+            (pkg / 'grhsim_Gpart_0_model_sched_1.cpp').write_text('// stub\n')
+            with self.assertRaisesRegex(FileNotFoundError, 'missing native PGO layout manifest'):
+                probe.load_native_pgo_layout(pkg)
+
+            def _write_pgol(path: Path, part_idx: int, nb: int, ng: int, nd: int,
+                            hooked: list[str],
+                            bits: list[tuple[int, list[tuple[int, int]], list[int]]],
+                            guards: list[list[int]],
+                            dpis: list[int]):
+                with path.open('wb') as fp:
+                    fp.write(probe.PGO_LAYOUT_MAGIC)
+                    fp.write(struct.pack('<8I', part_idx, nb, ng, nd,
+                                         len(hooked), len(bits), len(guards), len(dpis)))
+                    for fn in hooked:
+                        fb = fn.encode('utf-8')
+                        fp.write(struct.pack('<I', len(fb)))
+                        fp.write(fb)
+                    for b_idx, ops, vals in bits:
+                        fp.write(struct.pack('<III', b_idx, len(ops), len(vals)))
+                        for oh, sq4 in ops:
+                            fp.write(struct.pack('<QI', oh, sq4))
+                        for vh in vals:
+                            fp.write(struct.pack('<Q', vh))
+                    for g_ops in guards:
+                        fp.write(struct.pack('<I', len(g_ops)))
+                        for oh in g_ops:
+                            fp.write(struct.pack('<Q', oh))
+                    for dh in dpis:
+                        fp.write(struct.pack('<Q', dh))
+
+            _write_pgol(
+                pkg / 'grhsim_Gpart_0_model_pgo_layout.bin',
+                0, 128, 1, 1,
+                ['grhsim_Gpart_0_model_eval.cpp', 'grhsim_Gpart_0_model_sched_0.cpp',
+                 'grhsim_Gpart_0_model_sched_1.cpp'],
+                [
+                    (0, [(probe.fnv1a64('_op_10'), 48), (probe.fnv1a64('_op_11'), 32)],
+                     [probe.fnv1a64('_val_99')]),
+                    (1, [(probe.fnv1a64('_op_20'), 16)], []),
+                ],
+                [[probe.fnv1a64('_op_30')]],
+                [probe.fnv1a64('_op_40')],
             )
-            (pkg / 'grhsim_Gpart_0_model_sched_1.cpp').write_text(
-                'void GrhSIM_Gpart_0_model::eval_commit_batch_0() {\n'
-                '    {\n'
-                '        {\n'
-                '            if (unlikely(en0 != 0)) {\n'
-                '                // op _op_30 [kRegisterWritePort]\n'
-                '            }\n'
-                '        }\n'
-                '    }\n'
-                '}\n'
-            )
-            (pkg / 'grhsim_Gpart_0_model_eval.cpp').write_text(
-                'void GrhSIM_Gpart_0_model::eval_with_input_changes() {\n'
-                '    {\n'
-                '        if constexpr (std::endian::native == std::endian::little) {\n'
-                '            std::uint64_t active_group = 0;\n'
-                '            std::memcpy(&active_group, &supernode_active_curr_[0u], sizeof(active_group));\n'
-                '            if (unlikely(active_group != 0)) {\n'
-                '                if (supernode_active_curr_[0u] != UINT8_C(0)) {\n'
-                '                    this->eval_compute_batch_0();\n'
-                '                }\n'
-                '            }\n'
-                '        } else {\n'
-                '            if (unlikely(supernode_active_curr_[0u] != UINT8_C(0))) {\n'
-                '                this->eval_compute_batch_0();\n'
-                '            }\n'
-                '        }\n'
-                '    }\n'
-                '}\n'
-                'void GrhSIM_Gpart_0_model::eval_with_fused_posedge() {\n'
-                '    {\n'
-                '        if (unlikely((supernode_active_curr_[0u] & UINT8_C(3)) != UINT8_C(0))) {\n'
-                '            this->eval_compute_batch_0();\n'
-                '        }\n'
-                '    }\n'
-                '}\n'
-            )
-            pm = probe._parse_and_instrument_partition(pkg, 0)
+            (pkg / 'pgo_layout_manifest.json').write_text(json.dumps({
+                'schema_version': 1,
+                'format': 'GRHSIM_PGOL_1',
+                'top_module': 'SimTop',
+                'num_parts': 1,
+                'common_cpp': 'wolvi_repcut_grhsim_sim_common.cpp',
+                'parts': [{
+                    'part': 0,
+                    'instance_name': 'part_0',
+                    'adapter_name': 'Gpart_0',
+                    'model_name': 'Gpart_0_model',
+                    'layout_file': 'grhsim_Gpart_0_model_pgo_layout.bin',
+                    'ids_header': 'grhsim_Gpart_0_model_pgo_ids.hpp',
+                }],
+            }))
+            loaded_layout = probe.load_native_pgo_layout(pkg)
+            self.assertEqual(loaded_layout['num_parts'], 1)
+            self.assertEqual(loaded_layout['top_module'], 'SimTop')
+            pm = loaded_layout['parts'][0]
             self.assertEqual(pm['bit_to_ops'][0], [probe.fnv1a64('_op_10'), probe.fnv1a64('_op_11')])
             self.assertEqual(pm['bit_to_ops'][1], [probe.fnv1a64('_op_20')])
-            self.assertEqual(len(pm['bit_to_op_stmts'][0]), 2)
-            self.assertEqual(pm['bit_to_op_stmts'][0][0], 48)  # 3 semicolons * 16
-            self.assertEqual(pm['bit_to_op_stmts'][0][1], 32)  # 2 semicolons * 16 (epilogue stripped)
+            self.assertEqual(pm['bit_to_op_stmts'][0], [48, 32])
             self.assertEqual(pm['bit_to_val_slices'][0], [probe.fnv1a64('_val_99')])
             self.assertEqual(pm['guard_to_ops'], [[probe.fnv1a64('_op_30')]])
             self.assertEqual(pm['dpi_sites'], [probe.fnv1a64('_op_40')])
             self.assertEqual(pm['num_dpi_sites'], 1)
-            patched_files = dict(pm['files'])
-            self.assertEqual(patched_files['grhsim_Gpart_0_model_eval.cpp'].count('grhsim_pgo_probe::record_byte'), 3)
-            self.assertIn('grhsim_pgo_probe::ScopedDpiTimer', patched_files['grhsim_Gpart_0_model_sched_0.cpp'])
+            self.assertEqual(pm['hooked_files'], [
+                'grhsim_Gpart_0_model_eval.cpp',
+                'grhsim_Gpart_0_model_sched_0.cpp',
+                'grhsim_Gpart_0_model_sched_1.cpp',
+            ])
 
             # Test raw V1 dump -> GRHSIM_PGOP_V1 backward compatibility
             manifest = {
@@ -1555,32 +1550,162 @@ class CleanFlowTests(unittest.TestCase):
             self.assertIn('predicted_jensen_slack', ref_rep4['after'])
             self.assertTrue(selected_p4.is_file())
 
-    def test_extract_sn_op_stmts_accounts_for_prelude_and_concat_helpers(self):
+    @unittest.skipUnless((flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_partition').exists()
+                         and (flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend').exists(),
+                         'native grhsim32 tools have not been built')
+    def test_native_wolvrix_pgo_hooks_emit_compile_and_probe_roundtrip(self):
+        import shutil
         import grhsim32_pgo_probe as probe
-        plain_sn = """
-            auto &slot_a = value_bool_slots_[0];
-            // op _op_plain_0 [kOr]
-            {
-                const bool next_value = slot_a;
-                slot_a = next_value;
-            }
-        """
-        heavy_prelude_sn = """
-            auto &slot_a = value_words_2_slots_[0];
-            const auto v0 = grhsim_concat_scalars_words<2>(std::array<std::uint64_t, 8>{1,2,3,4,5,6,7,8}, std::array<std::size_t, 8>{8,8,8,8,8,8,8,12}, 68);
-            const auto v1 = grhsim_concat_scalars_words<2>(std::array<std::uint64_t, 8>{1,2,3,4,5,6,7,8}, std::array<std::size_t, 8>{8,8,8,8,8,8,8,12}, 68);
-            const auto v2 = grhsim_or_words(v0, v1, 68);
-            // op _op_heavy_0 [kOr]
-            {
-                const auto next_words = grhsim_or_words(v2, v0, 68);
-                if (grhsim_assign_words_2<68>(slot_a, next_words)) {
-                    supernode_active_curr_[0u] |= UINT8_C(1);
-                }
-            }
-        """
-        plain_q4 = dict(probe._extract_sn_op_stmts_q4(plain_sn))[probe.fnv1a64('_op_plain_0')]
-        heavy_q4 = dict(probe._extract_sn_op_stmts_q4(heavy_prelude_sn))[probe.fnv1a64('_op_heavy_0')]
-        self.assertGreater(heavy_q4, 8 * plain_q4)
+
+        artifacts = flow.ROOT / 'wolvrix/build/artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='grhsim32-native-pgo-', dir=artifacts) as temp:
+            root = Path(temp)
+            rtl = root / 'top.sv'
+            ports = ['input bit clock, reset', 'input bit [7:0] data']
+            ports += [f'output bit [7:0] out{i}' for i in range(4)]
+            decls = [f'bit [7:0] r{i};' for i in range(16)]
+            logic = []
+            for i in range(16):
+                prev = f'r{(i - 1) % 16}'
+                logic.append(
+                    f'always_ff @(posedge clock) if (reset) r{i} <= 8\'d{i}; '
+                    f'else if (data[{i % 8}] || {prev}[0]) r{i} <= r{i} + {prev} + data + 8\'d{i + 1};'
+                )
+            for j in range(4):
+                logic.append(
+                    f'always_ff @(posedge clock) if (reset) out{j} <= 8\'d0; '
+                    f'else out{j} <= r{4*j} ^ r{4*j+1} ^ r{4*j+2} ^ r{4*j+3};'
+                )
+            rtl.write_text('module MiniTop(' + ', '.join(ports) + ');\n'
+                           + '\n'.join(decls + logic) + '\nendmodule\n')
+            mem_grhb = root / 'memory.grhb'
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend',
+                            mem_grhb, 'MiniTop', rtl], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            # Extract atom count via partition --stats-only or initial_graph and build a 4-part assignment
+            ig_dir = root / 'ig'
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_initial_graph',
+                            mem_grhb, ig_dir, 'clock'], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            hgr_hdr = (ig_dir / 'initial.hgr').read_text().splitlines()[0].split()
+            num_atoms = int(hgr_hdr[1])
+            assign_path = root / 'assign4.txt'
+            assign_path.write_text('\n'.join(str(i % 4) for i in range(num_atoms)) + '\n')
+
+            # 1. Default emit (WITHOUT --emit-pgo-probe-hooks): zero PGO files, zero hook macros
+            clean_stage = root / 'clean_stage'
+            clean_pkg = clean_stage / 'package'
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_partition',
+                            'replay', mem_grhb, clean_stage, '4', assign_path,
+                            '--emit-package', clean_pkg, '--no-store-json'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertFalse((clean_pkg / 'pgo_layout_manifest.json').exists())
+            self.assertEqual(list(clean_pkg.glob('*_pgo_layout.bin')), [])
+            self.assertEqual(list(clean_pkg.glob('*_pgo_ids.hpp')), [])
+            self.assertNotIn('WOLVRIX_PGO_PROBE',
+                             (clean_pkg / 'wolvi_repcut_grhsim_sim_common.cpp').read_text())
+
+            # 2. Native PGO-hooked emit (WITH --emit-pgo-probe-hooks) for k=4 partitions
+            stage1 = root / 'stage1'
+            pkg1 = stage1 / 'package'
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_partition',
+                            'replay', mem_grhb, stage1, '4', assign_path,
+                            '--emit-package', pkg1, '--emit-pgo-probe-hooks', '--no-store-json'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertTrue((pkg1 / 'pgo_layout_manifest.json').is_file())
+            self.assertEqual(len(list(pkg1.glob('*_pgo_layout.bin'))), 4)
+            self.assertEqual(len(list(pkg1.glob('*_pgo_ids.hpp'))), 4)
+            self.assertIn('WOLVRIX_PGO_PROBE',
+                          (pkg1 / 'wolvi_repcut_grhsim_sim_common.cpp').read_text())
+
+            layout = probe.load_native_pgo_layout(pkg1)
+            self.assertEqual(layout['num_parts'], 4)
+            self.assertEqual(layout['top_module'], 'MiniTop')
+            total_comp_ops = sum(sum(len(v) for v in pm['bit_to_ops'].values()) for pm in layout['parts'])
+            total_comm_ops = sum(sum(len(v) for v in pm['guard_to_ops']) for pm in layout['parts'])
+            self.assertGreater(total_comp_ops, 0)
+            self.assertGreater(total_comm_ops, 0)
+
+            # 3. Compile Stage-1 cleanly WITHOUT -DWOLVRIX_PGO_PROBE into libgrhsim_MiniTop.a
+            cxx = flow.compiler()
+            ar = shutil.which('llvm-ar') or shutil.which('ar') or 'ar'
+            subprocess.run(['make', '-C', str(pkg1), '-j4', f'CXX={cxx}', f'AR={ar}',
+                            'CXXFLAGS=-std=c++20 -O1 -pthread'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertTrue((pkg1 / 'libgrhsim_MiniTop.a').is_file())
+
+            # 4. Build native probe overlay WITH -DWOLVRIX_PGO_PROBE and execute 4-bucket sampling
+            driver_cpp = root / 'driver.cpp'
+            driver_cpp.write_text(
+                '#include "grhsim_MiniTop.hpp"\n'
+                'int main() {\n'
+                '  GrhSIM_MiniTop dut;\n'
+                '  dut.init();\n'
+                '  dut.reset = 1; dut.data = 0;\n'
+                '  for (int i = 0; i < 4; ++i) {\n'
+                '    dut.clock = 0; dut.eval();\n'
+                '    dut.clock = 1; dut.eval();\n'
+                '  }\n'
+                '  dut.reset = 0;\n'
+                '  for (int c = 0; c < 140; ++c) {\n'
+                '    dut.data = static_cast<std::uint8_t>((c * 7 + 1) & 0xff);\n'
+                '    dut.clock = 0; dut.eval();\n'
+                '    dut.clock = 1; dut.eval();\n'
+                '  }\n'
+                '  return 0;\n'
+                '}\n'
+            )
+
+            def _build_mini_harness(pstage: Path) -> Path:
+                out_bin = pstage / 'mini_probe'
+                subprocess.run([
+                    cxx, '-std=c++20', '-O1', '-pthread',
+                    '-I', str(pstage / 'package'),
+                    str(driver_cpp), str(pstage / 'package/libgrhsim_MiniTop.a'),
+                    '-o', str(out_bin),
+                ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return out_bin
+
+            probe_stage = root / 'pgo_probe'
+            built = probe.build_pgo_probe_stage(
+                stage1,
+                probe_stage,
+                cxx=cxx,
+                ar=ar,
+                objcopy='true',
+                align_object_fn=lambda _obj, _oc: None,
+                harness_fn=_build_mini_harness,
+                env=dict(os.environ),
+                jobs=4,
+                num_buckets=4,
+            )
+            self.assertEqual(built['manifest']['num_parts'], 4)
+            raw_dump = root / 'mini_raw.bin'
+            run_env = dict(
+                os.environ,
+                WOLVRIX_PGO_RAW_OUT=str(raw_dump),
+                WOLVRIX_PGO_WARMUP_CYCLES='20',
+                WOLVRIX_PGO_SAMPLE_CYCLES='100',
+            )
+            subprocess.run([str(built['emu'])], env=run_env, check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertTrue(raw_dump.is_file())
+            self.assertTrue(raw_dump.read_bytes().startswith(probe.PGO_RAW_MAGIC_V3))
+
+            prof_out = root / 'mini_profile.bin'
+            summary = probe.merge_raw_counts_to_pgo_profile(
+                [{'label': 'mini', 'raw_path': raw_dump}],
+                built['manifest'],
+                prof_out,
+            )
+            self.assertEqual(summary['profile_version'], 3)
+            self.assertEqual(summary['sampled_cycles'], 100)
+            self.assertGreater(summary['mapped_compute_ops'], 0)
+            self.assertGreater(summary['mapped_commit_write_ops'], 0)
+            self.assertEqual(sum(b['cycles'] for b in summary['buckets']), 100)
+            self.assertTrue(prof_out.read_bytes().startswith(probe.PGO_PROFILE_MAGIC_V3))
 
     def test_model_flags_backend_probe_fallback_ladder(self):
         import grhsim_compiler as gc

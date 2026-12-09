@@ -746,7 +746,7 @@ class Pipeline:
             source_stage = self.pgo_from_stage
         else:
             source_stage = self.out / 'stage1'
-            self.emit(source_stage, stage1_labels)
+            self.emit(source_stage, stage1_labels, emit_pgo_probe_hooks=True)
         self.stage('instrument and run short PGO probe')
         probe_images = [self.args.image.resolve(), *self.pgo_extra_images]
         if self.pgo_buckets >= 2:
@@ -1003,7 +1003,7 @@ class Pipeline:
         ))
         return chosen_path
 
-    def emit(self, stage, labels):
+    def emit(self, stage, labels, *, emit_pgo_probe_hooks=False):
         self.stage('replay and generate ' + stage.name)
         stage.mkdir()
         shutil.copyfile(labels, stage / 'assignment.txt')
@@ -1015,6 +1015,8 @@ class Pipeline:
                 raise ValueError('max_boundary_bundle_bits must be between 0 and 2147483647')
             replay.append(str(cap))
         replay += ['--emit-package', stage / 'package']
+        if emit_pgo_probe_hooks:
+            replay.append('--emit-pgo-probe-hooks')
         if not self.save_partitioned_json:
             replay.append('--no-store-json')
         self.run_command(replay, stage / 'replay.log')
