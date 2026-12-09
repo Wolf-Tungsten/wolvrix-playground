@@ -223,6 +223,13 @@ HDLBITS_SIM_BIN := $(HDLBITS_OUT_DIR)/$(HDLBITS_SIM_BIN_NAME)
 HDLBITS_VERILATOR_PREFIX := Vdut_$(DUT)
 HDLBITS_TB_SOURCES := $(wildcard $(HDLBITS_ROOT)/tb/tb_*.cpp)
 HDLBITS_DUTS := $(sort $(patsubst tb_%,%,$(basename $(notdir $(HDLBITS_TB_SOURCES)))))
+HDLBITS_GRHSIM_BUILD_DIR ?= $(BUILD_DIR)/hdlbits-grhsim
+HDLBITS_GRHSIM_SCRIPT := $(REPO_ROOT)/scripts/wolvrix_hdlbits_grhsim.py
+HDLBITS_GRHSIM_PYTHON = $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
+HDLBITS_GRHTB_SOURCES := $(wildcard $(HDLBITS_ROOT)/grhtb/grhtb_*.cpp)
+HDLBITS_GRHSIM_DUTS := $(sort $(patsubst grhtb_%,%,$(basename $(notdir $(HDLBITS_GRHTB_SOURCES)))))
+WOLVRIX_GRHSIM_WAVEFORM ?= 0
+WOLVRIX_GRHSIM_PERF ?= 0
 
 .PHONY: all build init_submodule check_id build_fst_roi_discovery test_fst_roi_discovery clean_fst_roi_discovery run_hdlbits_test run_all_hdlbits_tests run_c910_test run_c910_ref_test \
 	xs_rtl xs_gsim_rtl xs_sv_inputs xs_sv_hier_json xs_ref_emu xs_gsim_emu \
@@ -2529,6 +2536,36 @@ run_all_hdlbits_tests:
 		$(MAKE) --no-print-directory run_hdlbits_test DUT=$$dut SKIP_PY_INSTALL=1 || exit $$?; \
 	done
 
+.PHONY: run_hdlbits_grhsim run_all_hdlbits_grhsim_tests
+run_hdlbits_grhsim:
+ifneq ($(strip $(DUT)),)
+  ifeq ($(DUT),$(filter $(DUT),$(HDLBITS_GRHSIM_DUTS)))
+	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then \
+		$(MAKE) --no-print-directory py_install || exit $$?; \
+	fi
+	@$(MAKE) --no-print-directory -C "$(HDLBITS_ROOT)" run_grhtb \
+		DUT="$(DUT)" PYTHON="$(HDLBITS_GRHSIM_PYTHON)" CC="$(CC)" CXX="$(CXX)" \
+		BUILD_DIR="$(abspath $(HDLBITS_GRHSIM_BUILD_DIR))" \
+		GRHSIM_SCRIPT="$(HDLBITS_GRHSIM_SCRIPT)" \
+		WOLVRIX_GRHSIM_WAVEFORM="$(WOLVRIX_GRHSIM_WAVEFORM)" \
+		WOLVRIX_GRHSIM_PERF="$(WOLVRIX_GRHSIM_PERF)"
+  else
+	$(error DUT=$(DUT) not found in $(HDLBITS_ROOT)/grhtb; available: $(HDLBITS_GRHSIM_DUTS))
+  endif
+else
+	@$(MAKE) --no-print-directory run_all_hdlbits_grhsim_tests
+endif
+
+run_all_hdlbits_grhsim_tests:
+	@test -n "$(HDLBITS_GRHSIM_DUTS)" || { echo "No GrhSIM testbenches in $(HDLBITS_ROOT)/grhtb"; exit 1; }
+	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then \
+		$(MAKE) --no-print-directory py_install || exit $$?; \
+	fi
+	@for dut in $(HDLBITS_GRHSIM_DUTS); do \
+		echo "==== Running GrhSIM DUT=$$dut ===="; \
+		$(MAKE) --no-print-directory run_hdlbits_grhsim DUT=$$dut SKIP_PY_INSTALL=1 || exit $$?; \
+	done
+
 ifneq ($(strip $(SKIP_WOLF_BUILD)),1)
 RUN_C910_TEST_DEPS := py_install
 endif
@@ -2754,10 +2791,12 @@ grhsim32_checkpoint_json: build_grhsim32_frontend
 	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_checkpoint_json" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_CHECKPOINT_JSON)"
 
 GRHSIM32_SCHEDULE_TOP ?= SimTop
+GRHSIM32_SCHEDULE_PLAN ?= 0
 .PHONY: grhsim32_schedule
 grhsim32_schedule:
 	$(MAKE) --no-print-directory build_grhsim32_frontend GRHSIM32_NATIVE_TARGET=grhsim32_schedule
-	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_schedule" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_SCHEDULE_TOP)"
+	"$(abspath $(GRHSIM32_NATIVE_BUILD))/bin/grhsim32_schedule" "$(GRHSIM32_CHECKPOINT)" "$(GRHSIM32_SCHEDULE_TOP)" \
+		$(if $(filter 1,$(GRHSIM32_SCHEDULE_PLAN)),--execution-plan)
 
 # P22D XiangShan driver and stage plans.
 XS_P22D_BPU_MODEL ?= rtl
