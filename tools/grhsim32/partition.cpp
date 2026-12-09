@@ -59,6 +59,13 @@ void requireSuccess(bool success, const core::Diagnostics &diagnostics, const ch
         throw std::runtime_error(error);
 }
 
+bool envEnabled(const char *key)
+{
+    const char *raw = std::getenv(key);
+    const std::string_view value = raw == nullptr ? "" : raw;
+    return value == "1" || value == "true" || value == "yes" || value == "on";
+}
+
 transform::RepcutReplayAssignment readAssignments(const fs::path &path, std::size_t partitions)
 {
     std::ifstream input(path);
@@ -96,10 +103,7 @@ int main(int argc, char **argv)
             throw std::runtime_error("replay requires at least two partitions");
         fs::path packageDir;
         bool storeJson = !statsOnly;
-        const char *foldEnv = std::getenv("WOLVRIX_FOLD_CLOCK_GATE");
-        const std::string_view foldValue = foldEnv == nullptr ? "" : foldEnv;
-        bool foldClock = !statsOnly && (foldValue == "1" || foldValue == "true" ||
-                                        foldValue == "yes" || foldValue == "on");
+        bool foldClock = !statsOnly && envEnabled("WOLVRIX_FOLD_CLOCK_GATE");
         int index = 6;
         if (index < argc && !std::string_view(argv[index]).starts_with("--"))
         {
@@ -169,9 +173,10 @@ int main(int argc, char **argv)
         core::PassManager finish(passes.options());
         if (!statsOnly && !annotated)
         {
-            // Partition-local declarations have no public name contract.
-            // RegToMem still checks XMR references and retains port values.
-            finish.options().keepDeclaredSymbols = false;
+            // Aggressively reshaping private declarations can amplify reader
+            // activation. Keep them by default until replay recovers that cost.
+            if (envEnabled("WOLVRIX_REPCUT_REG_TO_MEM_MERGE_DECLARED"))
+                finish.options().keepDeclaredSymbols = false;
             finish.addPass(std::make_unique<transform::RegToMemPass>());
         }
         finish.addPass(std::make_unique<transform::GrhVerifyPass>());

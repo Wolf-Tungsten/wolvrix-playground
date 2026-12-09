@@ -1,6 +1,6 @@
 # M7 FIRRTL 接入验收
 
-`make xs_firrtl_inputs` 生成混合摄入清单。将其传给 `make xs_grhsim_p22d XS_P22D_FIRRTL_MANIFEST=...` 可从 FIRRTL 构建模型。显式指定 `XS_P22D_ARGS='--generated /path/to/generated-src'` 可选用冻结设计的 DiffTest 头文件。驱动存下规范化清单和头文件目录，复跑时用它们核对输入。原生前端处理 FIRRTL 源、SV helper、外部模块端口及参数绑定，并在写 GRHB 前执行 `grh.verify`。[混合摄入与参数测试](../../ptmp/grhsim-mt/M7-frontend/mixed-final.log)
+`make xs_firrtl_inputs` 生成混合摄入清单。前端检查点的验收入口为 `make xs_grhsim_p22d XS_P22D_FIRRTL_MANIFEST=... XS_P22D_ARGS='--frontend-only --generated /path/to/generated-src'`。驱动存下规范化清单及冻结设计的 DiffTest 头文件目录，复跑时用它们核对输入。原生前端处理 FIRRTL 源、SV helper、外部模块端口及参数绑定，并在写 GRHB 前执行 `grh.verify`。[混合摄入与参数测试](../../ptmp/grhsim-mt/M7-frontend/mixed-final.log)
 
 GRHB v3 保存语义树、值与操作的成员关系、语义边界和源绑定。读取保留路径及节点 ID。无语义树的图继续写 v2，冻结香山 SV v2 检查点重载输出与 M2 的 JSON 逐字节一致。小型 FIRRTL v3 检查点重载后通过 `grh.verify`，JSON 与原始读回一致。[v2 验证](../../ptmp/grhsim-mt/M7-grhb/xiangshan-v2.log) · [v3 验证](../../ptmp/grhsim-mt/M7-grhb/firrtl-v3.log)
 
@@ -12,7 +12,9 @@ GRHB v3 保存语义树、值与操作的成员关系、语义边界和源绑定
 
 香山 DiffTest 的启动过程先在时钟低电平采样 `reset=0`，再保持时钟低电平驱动 `reset=1`，随后执行原有复位脉冲。低相复位上升沿使异步同步器在首个时钟上升沿前更新。四次直接以 `reset=1` 求值仍触发断言，单次 `0→1` 复位通过启动检查。[对照日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/functional-build/reset-variants/diff-0-4-16.log) · [修正后启动日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/functional-build/reset-variants/diff-1-1-16.log)
 
-DiffTest 提交 `e4708f8b0` 使用同一启动序列。全 `-O3` 模型运行 32 个线程，通过 16,000 周期 CoreMark DiffTest。FIRRTL 与 SV 均退休 6,896 条指令，核内周期数均为 15,996，结束 PC 均为 `0x80000e76`。FIRRTL 使用静态 seed 0 分配，SV 使用经 PGO 选择的 seed 2 分配。[FIRRTL 日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/source-reset/diff-16000-32.log) · [SV 日志](../../ptmp/grhsim-mt/M5-driver/logs/capacity-difftest.log)
+DiffTest 提交 `e4708f8b0` 使用同一启动序列。全 `-O3` 模型运行 32 个线程，通过 16,000 周期 CoreMark DiffTest。FIRRTL 与 SV 均退休 6,896 条指令，核内周期数均为 15,996，结束 PC 均为 `0x80000e76`。FIRRTL 验收采用原生初始图、静态 seed 0 求解和分区重放。两阶段 PGO 整机验收覆盖 SV 输入。[FIRRTL 日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/source-reset/diff-16000-32.log) · [SV 日志](../../ptmp/grhsim-mt/M5-driver/logs/capacity-difftest.log)
+
+同一 FIRRTL 模型以单线程通过 100,000 周期 CoreMark DiffTest。FIRRTL 与 SV 均退休 238,535 条指令，核内周期均为 99,996，结束 PC 均为 `0x80000cde`。[FIRRTL 长跑](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/source-reset/diff-100000-1.log) · [SV 长跑](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-disjoint/runs/difftest.log)
 
 ## 恢复的仿真检查
 
