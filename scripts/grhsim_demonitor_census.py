@@ -26,7 +26,7 @@ eligibility):
   - for every operand w of X: producer(w) is core.compute.constant (free,
     inlined at read sites) or B in activate(fanout(w)) for every B.
   - port-arm exclusion: v is not among the first three operands of any
-    core.state.regWrite / core.state.latchWrite op (armed commit ports
+    core.state.regWrite / core.state.latchWrite op (activated commit ports
     consume v's change flag; conservative proxy for portArmTargets_).
 
 Inputs
@@ -136,7 +136,7 @@ def view_from_model(model):
             port_arm_values.update(op[4][:3])
     view["port_arm_values"] = port_arm_values
 
-    # commit state fanout: state id -> set of armed/activated partitions
+    # commit state fanout: state id -> set of activated partitions
     commit_fanout = defaultdict(set)
     for row in schedule[3]:
         commit_fanout[row[0]].update(row[1])
@@ -291,14 +291,14 @@ def census(view):
                 continue
         else:
             # state.read / memRead producer: v changes only when the referenced
-            # state commits; every target unit must be armed by the same state
+            # state commits; every target unit must be activated by the same state
             # via commit fanout (i.e. contain its own read of that state).
             refs = state_refs_of(view, xop)
             if len(refs) != 1:
                 rejections["state_refs"] += 1
                 continue
-            armed = view["commit_fanout"].get(refs[0], set())
-            if not targets <= armed:
+            activated_units = view["commit_fanout"].get(refs[0], set())
+            if not targets <= activated_units:
                 rejections["state_not_covering"] += 1
                 continue
         row = {"v": vid, "op": xop, "kind": kind, "unit_a": unit_a,
