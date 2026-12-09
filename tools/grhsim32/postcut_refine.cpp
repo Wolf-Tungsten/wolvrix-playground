@@ -72,11 +72,103 @@ inline void writeAssignmentFile(const std::filesystem::path &path, std::span<con
     if (!os) throw std::runtime_error("failed writing assignment: " + path.string());
 }
 
+// Open-addressing flat hash map for (ownerPart << 32 | rmask) -> total transferred bits.
+// Empty sentinel UINT64_MAX is never a valid key since ownerPart < 32.
+class FlatU64Map
+{
+public:
+    static constexpr uint64_t kEmpty = ~uint64_t{0};
+
+    explicit FlatU64Map(std::size_t initialCap = 32768)
+    {
+        std::size_t cap = 16;
+        while (cap < initialCap) cap <<= 1;
+        keys_.assign(cap, kEmpty);
+        vals_.assign(cap, 0ULL);
+        mask_ = cap - 1;
+    }
+
+    uint64_t findOrZero(uint64_t key) const noexcept
+    {
+        std::size_t idx = hashKey(key) & mask_;
+        while (true)
+        {
+            const uint64_t k = keys_[idx];
+            if (k == key) return vals_[idx];
+            if (k == kEmpty) return 0ULL;
+            idx = (idx + 1) & mask_;
+        }
+    }
+
+    void add(uint64_t key, uint64_t delta)
+    {
+        if ((size_ + 1) * 10 >= keys_.size() * 6) rehash(keys_.size() << 1);
+        std::size_t idx = hashKey(key) & mask_;
+        while (true)
+        {
+            const uint64_t k = keys_[idx];
+            if (k == key) { vals_[idx] += delta; return; }
+            if (k == kEmpty) { keys_[idx] = key; vals_[idx] = delta; ++size_; return; }
+            idx = (idx + 1) & mask_;
+        }
+    }
+
+    void set(uint64_t key, uint64_t val)
+    {
+        if ((size_ + 1) * 10 >= keys_.size() * 6) rehash(keys_.size() << 1);
+        std::size_t idx = hashKey(key) & mask_;
+        while (true)
+        {
+            const uint64_t k = keys_[idx];
+            if (k == key) { vals_[idx] = val; return; }
+            if (k == kEmpty) { keys_[idx] = key; vals_[idx] = val; ++size_; return; }
+            idx = (idx + 1) & mask_;
+        }
+    }
+
+private:
+    static uint64_t hashKey(uint64_t x) noexcept
+    {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    void rehash(std::size_t newCap)
+    {
+        std::vector<uint64_t> oldKeys = std::move(keys_);
+        std::vector<uint64_t> oldVals = std::move(vals_);
+        keys_.assign(newCap, kEmpty);
+        vals_.assign(newCap, 0ULL);
+        mask_ = newCap - 1;
+        size_ = 0;
+        for (std::size_t i = 0; i < oldKeys.size(); ++i)
+        {
+            if (oldKeys[i] == kEmpty) continue;
+            std::size_t idx = hashKey(oldKeys[i]) & mask_;
+            while (keys_[idx] != kEmpty) idx = (idx + 1) & mask_;
+            keys_[idx] = oldKeys[i];
+            vals_[idx] = oldVals[i];
+            ++size_;
+        }
+    }
+
+    std::vector<uint64_t> keys_;
+    std::vector<uint64_t> vals_;
+    std::size_t mask_ = 0;
+    std::size_t size_ = 0;
+};
+
 class IncrementalRefiner
 {
 public:
+    static constexpr uint32_t kValWriterBit = 1u << 31;
+    static constexpr uint32_t kValReaderBit = 1u << 30;
+    static constexpr uint32_t kValIdMask    = (1u << 30) - 1u;
+
     IncrementalRefiner(const ModelData &m, std::vector<uint32_t> initAssign, uint32_t isolatedCount)
-        : m_(m), assign_(std::move(initAssign)), isolated_(isolatedCount)
+        : m_(m), assign_(std::move(initAssign)), isolated_(isolatedCount), transferBits_(32768)
     {
         if (assign_.size() != m_.atomCount)
             throw std::runtime_error("IncrementalRefiner assignment size mismatch");
@@ -86,6 +178,8 @@ public:
         const uint32_t nOwn = m_.ownerSetCount();
         const uint32_t nCond = static_cast<uint32_t>(m_.condItems.size());
         const uint32_t nVal = m_.valueCount();
+        if (nVal >= (1u << 30))
+            throw std::runtime_error("IncrementalRefiner value count exceeds 30-bit flag encoding");
         nBuck_ = (m_.pgoCalibrated && m_.pgoBucketCount >= 2 && m_.pgoBucketCount <= kMaxPgoBuckets &&
                   m_.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * m_.pgoBucketCount)
                      ? m_.pgoBucketCount
@@ -172,7 +266,7 @@ public:
                 ownCondIds_[ownCondOffsets_[item.negOwnerSet] + ownCondDeg[item.negOwnerSet]++] = ci;
         }
 
-        // Atom -> incident values (writer or reader)
+        // Atom -> incident values with pre-encoded writer/reader bits (eliminates binary_search in hot loop!)
         std::vector<uint32_t> degVal(nAtoms, 0u);
         for (uint32_t v = 0; v < nVal; ++v)
         {
@@ -188,11 +282,17 @@ public:
         for (uint32_t v = 0; v < nVal; ++v)
         {
             const auto &ve = m_.values[v];
+            const auto rspan = m_.valueReaders(v);
             if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
-                atomValIds_[atomValOffsets_[ve.writerAtom] + degVal[ve.writerAtom]++] = v;
-            for (uint32_t r : m_.valueReaders(v))
+            {
+                const bool writerAlsoReads = std::binary_search(rspan.begin(), rspan.end(), ve.writerAtom);
+                const uint32_t enc = v | kValWriterBit | (writerAlsoReads ? kValReaderBit : 0u);
+                atomValIds_[atomValOffsets_[ve.writerAtom] + degVal[ve.writerAtom]++] = enc;
+            }
+            const uint32_t readerEnc = v | kValReaderBit;
+            for (uint32_t r : rspan)
                 if (r != ve.writerAtom)
-                    atomValIds_[atomValOffsets_[r] + degVal[r]++] = v;
+                    atomValIds_[atomValOffsets_[r] + degVal[r]++] = readerEnc;
         }
 
         // Initialize occupancy tables
@@ -241,7 +341,6 @@ public:
             valActiveMask_[v] = mask;
         }
 
-        transferBits_.reserve(16384);
         for (uint32_t v = 0; v < nVal; ++v)
         {
             const auto &ve = m_.values[v];
@@ -250,7 +349,7 @@ public:
                                            : infPart_[ve.inferredOwner];
             const uint32_t rmask = valActiveMask_[v] & ~(1u << ownerPart);
             if (rmask)
-                transferBits_[(static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask)] += ve.width;
+                transferBits_.add((static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask), ve.width);
         }
 
         summary_ = evaluateFull(m_, assign_, isolated_);
@@ -274,11 +373,26 @@ public:
             atomNegPairIds_[atomNegPairOffsets_[da] + degNeg[da]++] = pi;
         }
 
+        seenAtom_.assign(nAtoms, 0u);
         seenDem_.assign(nDem, 0u);
+        demSlot_.assign(nDem, 0u);
         seenOwn_.assign(nOwn, 0u);
+        ownSlot_.assign(nOwn, 0u);
         seenCond_.assign(nCond, 0u);
         seenVal_.assign(nVal, 0u);
+        valSlot_.assign(nVal, 0u);
         seenNegPair_.assign(negPairs_.size(), 0u);
+
+        prepDems_.reserve(256);
+        prepOwns_.reserve(128);
+        tmpCondIds_.reserve(512);
+        prepConds_.reserve(512);
+        prepAllVals_.reserve(512);
+        prepActiveVals_.reserve(64);
+        prepMaybeDstVals_.reserve(128);
+        tmpNegPairs_.reserve(32);
+        prepNegOtherParts_.reserve(32);
+        tmpTKeys_.reserve(256);
     }
 
     const std::vector<uint32_t> &assignment() const { return assign_; }
@@ -292,13 +406,19 @@ public:
         return {atomValIds_.data() + atomValOffsets_[a], atomValOffsets_[a + 1] - atomValOffsets_[a]};
     }
 
-    // Exact reversible transition moving `atoms` (all currently in `src`) to `dst`.
-    void moveAtoms(std::span<const uint32_t> atoms, uint32_t src, uint32_t dst)
+    // Pre-collect affected entities and precompute dst-independent src deltas ONCE for all candidate dsts in candDstMask.
+    void prepareSlice(std::span<const uint32_t> atoms, uint32_t src, uint32_t candDstMask = ~0u)
     {
-        if (src == dst || atoms.empty()) return;
+        prepAtoms_ = atoms;
+        prepSrc_ = src;
+        prepCandDstMask_ = candDstMask;
+        prepValid_ = !atoms.empty();
+        if (!prepValid_) return;
+
         ++stamp_;
-        if (stamp_ == 0)
+        if (stamp_ == 0u)
         {
+            std::fill(seenAtom_.begin(), seenAtom_.end(), 0u);
             std::fill(seenDem_.begin(), seenDem_.end(), 0u);
             std::fill(seenOwn_.begin(), seenOwn_.end(), 0u);
             std::fill(seenCond_.begin(), seenCond_.end(), 0u);
@@ -307,15 +427,31 @@ public:
             stamp_ = 1u;
         }
 
-        tmpDems_.clear();
-        tmpOwns_.clear();
-        tmpConds_.clear();
-        tmpVals_.clear();
+        prepDems_.clear();
+        prepOwns_.clear();
+        tmpCondIds_.clear();
+        prepConds_.clear();
+        prepAllVals_.clear();
+        prepActiveVals_.clear();
+        prepMaybeDstVals_.clear();
         tmpNegPairs_.clear();
+        prepNegOtherParts_.clear();
+
+        prepAtomDelta_ = {};
+        prepSrcDelta_ = {};
 
         for (uint32_t a : atoms)
         {
             if (assign_[a] != src) throw std::logic_error("moveAtoms source mismatch");
+            seenAtom_[a] = stamp_;
+            prepAtomDelta_.sinks += m_.atomSinkCount[a];
+            prepAtomDelta_.banked += m_.atomBankedCount[a];
+            prepAtomDelta_.dpicCalls += m_.atomDpicCalls[a];
+            prepAtomDelta_.dpicOperandBits += m_.atomDpicOperandBits[a];
+            prepAtomDelta_.dpicResultBits += m_.atomDpicResultBits[a];
+            for (std::size_t ax = 0; ax < 6; ++ax)
+                prepAtomDelta_.dilutedHgr[ax] += m_.atomHgrWeights[a][ax];
+
             for (uint32_t i = atomNegPairOffsets_[a]; i < atomNegPairOffsets_[a + 1]; ++i)
             {
                 const uint32_t pi = atomNegPairIds_[i];
@@ -331,12 +467,17 @@ public:
                 if (seenDem_[d] != stamp_)
                 {
                     seenDem_[d] = stamp_;
-                    tmpDems_.push_back(d);
+                    demSlot_[d] = static_cast<uint32_t>(prepDems_.size());
+                    prepDems_.push_back({d, 1u});
                     for (uint32_t j = demCondOffsets_[d]; j < demCondOffsets_[d + 1]; ++j)
                     {
                         const uint32_t ci = demCondIds_[j];
-                        if (seenCond_[ci] != stamp_) { seenCond_[ci] = stamp_; tmpConds_.push_back(ci); }
+                        if (seenCond_[ci] != stamp_) { seenCond_[ci] = stamp_; tmpCondIds_.push_back(ci); }
                     }
+                }
+                else
+                {
+                    ++prepDems_[demSlot_[d]].cnt;
                 }
             }
             for (uint32_t i = atomOwnOffsets_[a]; i < atomOwnOffsets_[a + 1]; ++i)
@@ -345,292 +486,577 @@ public:
                 if (seenOwn_[s] != stamp_)
                 {
                     seenOwn_[s] = stamp_;
-                    tmpOwns_.push_back(s);
+                    ownSlot_[s] = static_cast<uint32_t>(prepOwns_.size());
+                    prepOwns_.push_back({s, 1u});
                     for (uint32_t j = ownCondOffsets_[s]; j < ownCondOffsets_[s + 1]; ++j)
                     {
                         const uint32_t ci = ownCondIds_[j];
-                        if (seenCond_[ci] != stamp_) { seenCond_[ci] = stamp_; tmpConds_.push_back(ci); }
-                    }
-                }
-            }
-            for (uint32_t i = atomValOffsets_[a]; i < atomValOffsets_[a + 1]; ++i)
-            {
-                const uint32_t v = atomValIds_[i];
-                if (seenVal_[v] != stamp_) { seenVal_[v] = stamp_; tmpVals_.push_back(v); }
-            }
-        }
-
-        // 1. Subtract old contributions on src and dst
-        applyDemandsFixed(-1, src, dst);
-        applyCondItems(-1, src, dst);
-        applyValues(-1);
-        for (uint32_t pi : tmpNegPairs_)
-        {
-            const auto [na, da] = negPairs_[pi];
-            if (assign_[na] != assign_[da]) --summary_.negCutPairs;
-        }
-
-        // 2. Update atom labels & occupancy counts
-        auto &pSrc = summary_.parts[src];
-        auto &pDst = summary_.parts[dst];
-        for (uint32_t a : atoms)
-        {
-            assign_[a] = dst;
-            pSrc.sinks -= m_.atomSinkCount[a];
-            pDst.sinks += m_.atomSinkCount[a];
-            pSrc.banked -= m_.atomBankedCount[a];
-            pDst.banked += m_.atomBankedCount[a];
-            pSrc.dpicCalls -= m_.atomDpicCalls[a];
-            pDst.dpicCalls += m_.atomDpicCalls[a];
-            pSrc.dpicOperandBits -= m_.atomDpicOperandBits[a];
-            pDst.dpicOperandBits += m_.atomDpicOperandBits[a];
-            pSrc.dpicResultBits -= m_.atomDpicResultBits[a];
-            pDst.dpicResultBits += m_.atomDpicResultBits[a];
-            for (std::size_t ax = 0; ax < 6; ++ax)
-            {
-                const uint64_t w = m_.atomHgrWeights[a][ax];
-                pSrc.dilutedHgr[ax] -= w;
-                pDst.dilutedHgr[ax] += w;
-            }
-
-            for (uint32_t i = atomDemOffsets_[a]; i < atomDemOffsets_[a + 1]; ++i)
-            {
-                const std::size_t base = static_cast<std::size_t>(atomDemIds_[i]) * kMaxParts;
-                --demOcc_[base + src];
-                ++demOcc_[base + dst];
-            }
-            for (uint32_t i = atomOwnOffsets_[a]; i < atomOwnOffsets_[a + 1]; ++i)
-            {
-                const std::size_t base = static_cast<std::size_t>(atomOwnIds_[i]) * kMaxParts;
-                --ownOcc_[base + src];
-                ++ownOcc_[base + dst];
-            }
-        }
-
-        // Update reader masks for affected values (only atoms in `atoms` changed partition)
-        // Recomputing src & dst bits from valReaderOcc_ after updating moved reader atoms:
-        for (uint32_t a : atoms)
-        {
-            // An atom may appear in atomValIds_[a] either as writer only or as reader (or both).
-            // Check binary search on sorted valueReaders(v) — valueReaders(v) is sorted unique!
-            for (uint32_t i = atomValOffsets_[a]; i < atomValOffsets_[a + 1]; ++i)
-            {
-                const uint32_t v = atomValIds_[i];
-                const auto rspan = m_.valueReaders(v);
-                if (std::binary_search(rspan.begin(), rspan.end(), a))
-                {
-                    const std::size_t base = static_cast<std::size_t>(v) * kMaxParts;
-                    if (--valReaderOcc_[base + src] == 0u)
-                        valActiveMask_[v] &= ~(1u << src);
-                    if (++valReaderOcc_[base + dst] == 1u)
-                        valActiveMask_[v] |= (1u << dst);
-                }
-            }
-        }
-
-        // 3. Add new contributions on src and dst
-        applyDemandsFixed(+1, src, dst);
-        applyCondItems(+1, src, dst);
-        applyValues(+1);
-        for (uint32_t pi : tmpNegPairs_)
-        {
-            const auto [na, da] = negPairs_[pi];
-            if (assign_[na] != assign_[da]) ++summary_.negCutPairs;
-        }
-    }
-
-private:
-    void applyDemandsFixed(int sign, uint32_t p0, uint32_t p1)
-    {
-        const uint32_t ps[2] = {p0, p1};
-        for (uint32_t d : tmpDems_)
-        {
-            const std::size_t base = static_cast<std::size_t>(d) * kMaxParts;
-            const uint64_t fe0 = m_.demandFixedExp0[d], fe1 = m_.demandFixedExp1[d];
-            const uint64_t fr0 = m_.demandFixedRaw0[d], fr1 = m_.demandFixedRaw1[d];
-            const uint64_t fl0 = m_.demandFixedLeg0[d], fl1 = m_.demandFixedLeg1[d];
-            const uint64_t sf = m_.demandStaticFull[d];
-            const uint32_t *bExp = (nBuck_ >= 2)
-                                       ? (m_.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck_)
-                                       : nullptr;
-            for (uint32_t p : ps)
-            {
-                if (demOcc_[base + p] == 0u) continue;
-                auto &pm = summary_.parts[p];
-                if (sign > 0)
-                {
-                    pm.exp0 += fe0; pm.exp1 += fe1;
-                    pm.raw0 += fr0; pm.raw1 += fr1;
-                    pm.leg0 += fl0; pm.leg1 += fl1;
-                    pm.staticFull += sf;
-                    if (bExp != nullptr)
-                    {
-                        for (uint32_t b = 0; b < nBuck_; ++b)
-                            pm.bucketExp0[b] += bExp[b];
+                        if (seenCond_[ci] != stamp_) { seenCond_[ci] = stamp_; tmpCondIds_.push_back(ci); }
                     }
                 }
                 else
                 {
-                    pm.exp0 -= fe0; pm.exp1 -= fe1;
-                    pm.raw0 -= fr0; pm.raw1 -= fr1;
-                    pm.leg0 -= fl0; pm.leg1 -= fl1;
-                    pm.staticFull -= sf;
-                    if (bExp != nullptr)
-                    {
-                        for (uint32_t b = 0; b < nBuck_; ++b)
-                            pm.bucketExp0[b] -= bExp[b];
-                    }
+                    ++prepOwns_[ownSlot_[s]].cnt;
+                }
+            }
+            for (uint32_t i = atomValOffsets_[a]; i < atomValOffsets_[a + 1]; ++i)
+            {
+                const uint32_t rawV = atomValIds_[i];
+                const uint32_t v = rawV & kValIdMask;
+                const bool isW = (rawV & kValWriterBit) != 0u;
+                const bool isR = (rawV & kValReaderBit) != 0u;
+                if (seenVal_[v] != stamp_)
+                {
+                    seenVal_[v] = stamp_;
+                    valSlot_[v] = static_cast<uint32_t>(prepAllVals_.size());
+                    prepAllVals_.push_back({v, isR ? 1u : 0u, isW});
+                }
+                else
+                {
+                    auto &av = prepAllVals_[valSlot_[v]];
+                    if (isW) av.writerMoved = true;
+                    if (isR) ++av.readerCnt;
                 }
             }
         }
-    }
 
-    void applyCondItems(int sign, uint32_t p0, uint32_t p1)
-    {
-        const uint32_t ps[2] = {p0, p1};
-        for (uint32_t ciIdx : tmpConds_)
+        // Precompute src fixed-demand removals (only demands whose src occupancy drops to 0)
+        for (const auto &sd : prepDems_)
+        {
+            const uint32_t d = sd.d;
+            if (demOcc_[static_cast<std::size_t>(d) * kMaxParts + src] == sd.cnt)
+            {
+                prepSrcDelta_.exp0 -= static_cast<int64_t>(m_.demandFixedExp0[d]);
+                prepSrcDelta_.exp1 -= static_cast<int64_t>(m_.demandFixedExp1[d]);
+                prepSrcDelta_.raw0 -= static_cast<int64_t>(m_.demandFixedRaw0[d]);
+                prepSrcDelta_.raw1 -= static_cast<int64_t>(m_.demandFixedRaw1[d]);
+                prepSrcDelta_.leg0 -= static_cast<int64_t>(m_.demandFixedLeg0[d]);
+                prepSrcDelta_.leg1 -= static_cast<int64_t>(m_.demandFixedLeg1[d]);
+                prepSrcDelta_.staticFull -= static_cast<int64_t>(m_.demandStaticFull[d]);
+                if (nBuck_ >= 2)
+                {
+                    const uint32_t *bExp = m_.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck_;
+                    for (uint32_t b = 0; b < nBuck_; ++b)
+                        prepSrcDelta_.bucketExp0[b] -= static_cast<int64_t>(bExp[b]);
+                }
+            }
+        }
+
+        // Precompute src condItem deltas and cache compact condItem specs for dst evaluation
+        int64_t srcCondBucketScalar = 0;
+        for (uint32_t ciIdx : tmpCondIds_)
         {
             const auto &ci = m_.condItems[ciIdx];
-            const std::size_t dBase = static_cast<std::size_t>(ci.demandId) * kMaxParts;
+            const uint32_t dCnt = (seenDem_[ci.demandId] == stamp_) ? prepDems_[demSlot_[ci.demandId]].cnt : 0u;
+            const uint32_t posCnt = (ci.posOwnerSet != 0u && seenOwn_[ci.posOwnerSet] == stamp_)
+                                        ? prepOwns_[ownSlot_[ci.posOwnerSet]].cnt
+                                        : 0u;
+            const uint32_t negCnt = (ci.negOwnerSet != 0u && seenOwn_[ci.negOwnerSet] == stamp_)
+                                        ? prepOwns_[ownSlot_[ci.negOwnerSet]].cnt
+                                        : 0u;
+
             const uint32_t posSz = ownSize_[ci.posOwnerSet];
             const uint32_t negSz = ownSize_[ci.negOwnerSet];
-            const std::size_t posBase = static_cast<std::size_t>(ci.posOwnerSet) * kMaxParts;
-            const std::size_t negBase = static_cast<std::size_t>(ci.negOwnerSet) * kMaxParts;
-
-            for (uint32_t p : ps)
+            const uint32_t oldDem = demOcc_[static_cast<std::size_t>(ci.demandId) * kMaxParts + src];
+            if (oldDem > 0u)
             {
-                if (demOcc_[dBase + p] == 0u) continue;
-                const uint32_t posC = posSz ? ownOcc_[posBase + p] : 0u;
-                const uint32_t negC = negSz ? ownOcc_[negBase + p] : 0u;
-                const bool fire0 = (ci.fixedMask & 1u) || (posSz > 0 && posC > 0) || (negSz > 0 && negC < negSz);
-                const bool fire1 = (ci.fixedMask & 2u) || (posSz > 0 && posC < posSz) || (negSz > 0 && negC > 0);
-                auto &pm = summary_.parts[p];
-                if (fire0)
+                const uint32_t newDem = oldDem - dCnt;
+                const uint32_t oldPos = posSz ? ownOcc_[static_cast<std::size_t>(ci.posOwnerSet) * kMaxParts + src] : 0u;
+                const uint32_t oldNeg = negSz ? ownOcc_[static_cast<std::size_t>(ci.negOwnerSet) * kMaxParts + src] : 0u;
+                const uint32_t newPos = oldPos - posCnt;
+                const uint32_t newNeg = oldNeg - negCnt;
+
+                const bool oldF0 = (ci.fixedMask & 1u) || (posSz > 0 && oldPos > 0) || (negSz > 0 && oldNeg < negSz);
+                const bool oldF1 = (ci.fixedMask & 2u) || (posSz > 0 && oldPos < posSz) || (negSz > 0 && oldNeg > 0);
+                const bool newF0 = (newDem > 0u) && ((ci.fixedMask & 1u) || (posSz > 0 && newPos > 0) || (negSz > 0 && newNeg < negSz));
+                const bool newF1 = (newDem > 0u) && ((ci.fixedMask & 2u) || (posSz > 0 && newPos < posSz) || (negSz > 0 && newNeg > 0));
+
+                const int dF0 = static_cast<int>(newF0) - static_cast<int>(oldF0);
+                const int dF1 = static_cast<int>(newF1) - static_cast<int>(oldF1);
+                if (dF0 != 0)
                 {
-                    if (sign > 0)
+                    prepSrcDelta_.exp0 += dF0 * static_cast<int64_t>(ci.expWork);
+                    prepSrcDelta_.raw0 += dF0 * static_cast<int64_t>(ci.rawWork);
+                    prepSrcDelta_.leg0 += dF0 * static_cast<int64_t>(ci.legWork);
+                }
+                if (dF1 != 0)
+                {
+                    prepSrcDelta_.exp1 += dF1 * static_cast<int64_t>(ci.expWork);
+                    prepSrcDelta_.raw1 += dF1 * static_cast<int64_t>(ci.rawWork);
+                    prepSrcDelta_.leg1 += dF1 * static_cast<int64_t>(ci.legWork);
+                }
+                if (nBuck_ >= 2 && ci.expWork > 0 && (dF0 + dF1) != 0)
+                    srcCondBucketScalar += static_cast<int64_t>(dF0 + dF1) * static_cast<int64_t>(ci.expWork);
+            }
+
+            if (dCnt > 0u || (ci.fixedMask != 3u && (posCnt > 0u || negCnt > 0u)))
+                prepConds_.push_back({ciIdx, dCnt, posCnt, negCnt});
+        }
+        if (nBuck_ >= 2 && srcCondBucketScalar != 0)
+        {
+            for (uint32_t b = 0; b < nBuck_; ++b)
+                prepSrcDelta_.bucketExp0[b] += srcCondBucketScalar;
+        }
+
+        // Partition affected values into always-changing (writerMoved or srcReaderDrops) vs dst-conditional
+        for (const auto &av : prepAllVals_)
+        {
+            const uint32_t v = av.v;
+            const auto &ve = m_.values[v];
+            const uint32_t oldOwner = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                                          ? assign_[ve.writerAtom]
+                                          : infPart_[ve.inferredOwner];
+            const uint32_t oldMask = valActiveMask_[v];
+            const uint32_t oldRmask = oldMask & ~(1u << oldOwner);
+            const bool srcDrops = (av.readerCnt > 0u) &&
+                                  (valReaderOcc_[static_cast<std::size_t>(v) * kMaxParts + src] == av.readerCnt);
+            if (av.writerMoved || srcDrops)
+            {
+                prepActiveVals_.push_back({v, oldOwner, oldMask, oldRmask, av.readerCnt, av.writerMoved, srcDrops});
+            }
+            else if (av.readerCnt > 0u)
+            {
+                const uint32_t potentialDsts = (~oldMask) & candDstMask & ~(1u << oldOwner);
+                if (potentialDsts != 0u)
+                    prepMaybeDstVals_.push_back({v, oldOwner, oldMask, oldRmask, av.readerCnt, false, false});
+            }
+        }
+
+        // Pre-filter negedge pairs with exactly one endpoint inside `atoms`
+        for (uint32_t pi : tmpNegPairs_)
+        {
+            const auto [na, da] = negPairs_[pi];
+            const bool naIn = (seenAtom_[na] == stamp_);
+            const bool daIn = (seenAtom_[da] == stamp_);
+            if (naIn != daIn)
+                prepNegOtherParts_.push_back(naIn ? assign_[da] : assign_[na]);
+        }
+    }
+
+    // Apply exact trial deltas for moving the prepared slice to `dst` without mutating persistent tables.
+    // Must be paired with revertProbe().
+    void probePreparedSlice(uint32_t dst)
+    {
+        if (!prepValid_ || dst == prepSrc_)
+        {
+            probeActive_ = false;
+            return;
+        }
+        probeActive_ = true;
+        touchedPartMask_ = 0u;
+        savedUnb_ = summary_.unbundledTotalWords;
+        savedBun_ = summary_.bundledTotalWords;
+        savedAct_ = summary_.activeTotalWordUnits;
+        savedNeg_ = summary_.negCutPairs;
+        applyPreparedDeltas(dst, /*recordUndo=*/true, /*commitTransferBits=*/false);
+    }
+
+    void revertProbe() noexcept
+    {
+        if (!probeActive_) return;
+        uint32_t m = touchedPartMask_;
+        while (m)
+        {
+            const uint32_t p = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            summary_.parts[p] = savedParts_[p];
+        }
+        summary_.unbundledTotalWords = savedUnb_;
+        summary_.bundledTotalWords = savedBun_;
+        summary_.activeTotalWordUnits = savedAct_;
+        summary_.negCutPairs = savedNeg_;
+        touchedPartMask_ = 0u;
+        probeActive_ = false;
+    }
+
+    // Commit the prepared slice permanently to `dst` (must be included in candDstMask passed to prepareSlice).
+    void commitPreparedSlice(uint32_t dst)
+    {
+        if (!prepValid_ || dst == prepSrc_) return;
+        const uint32_t src = prepSrc_;
+        applyPreparedDeltas(dst, /*recordUndo=*/false, /*commitTransferBits=*/true);
+
+        for (uint32_t a : prepAtoms_) assign_[a] = dst;
+        for (const auto &sd : prepDems_)
+        {
+            const std::size_t base = static_cast<std::size_t>(sd.d) * kMaxParts;
+            demOcc_[base + src] -= sd.cnt;
+            demOcc_[base + dst] += sd.cnt;
+        }
+        for (const auto &so : prepOwns_)
+        {
+            const std::size_t base = static_cast<std::size_t>(so.s) * kMaxParts;
+            ownOcc_[base + src] -= so.cnt;
+            ownOcc_[base + dst] += so.cnt;
+        }
+        for (const auto &av : prepAllVals_)
+        {
+            if (av.readerCnt == 0u) continue;
+            const std::size_t base = static_cast<std::size_t>(av.v) * kMaxParts;
+            if ((valReaderOcc_[base + src] -= av.readerCnt) == 0u)
+                valActiveMask_[av.v] &= ~(1u << src);
+            if (valReaderOcc_[base + dst] == 0u)
+                valActiveMask_[av.v] |= (1u << dst);
+            valReaderOcc_[base + dst] += av.readerCnt;
+        }
+        prepValid_ = false;
+    }
+
+    // Exact reversible transition moving `atoms` (all currently in `src`) to `dst`.
+    void moveAtoms(std::span<const uint32_t> atoms, uint32_t src, uint32_t dst)
+    {
+        if (src == dst || atoms.empty()) return;
+        prepareSlice(atoms, src, 1u << dst);
+        commitPreparedSlice(dst);
+    }
+
+private:
+    struct AtomDelta
+    {
+        uint64_t sinks = 0;
+        uint64_t banked = 0;
+        uint64_t dpicCalls = 0;
+        uint64_t dpicOperandBits = 0;
+        uint64_t dpicResultBits = 0;
+        std::array<uint64_t, 6> dilutedHgr{};
+    };
+
+    struct SignedPartDelta
+    {
+        int64_t exp0 = 0, exp1 = 0;
+        int64_t raw0 = 0, raw1 = 0;
+        int64_t leg0 = 0, leg1 = 0;
+        int64_t staticFull = 0;
+        std::array<int64_t, kMaxPgoBuckets> bucketExp0{};
+    };
+
+    struct PrepDem { uint32_t d; uint32_t cnt; };
+    struct PrepOwn { uint32_t s; uint32_t cnt; };
+    struct PrepCond { uint32_t ciIdx; uint32_t dCnt; uint32_t posCnt; uint32_t negCnt; };
+    struct PrepAllVal { uint32_t v; uint32_t readerCnt; bool writerMoved; };
+    struct PrepVal
+    {
+        uint32_t v;
+        uint32_t oldOwner;
+        uint32_t oldMask;
+        uint32_t oldRmask;
+        uint32_t readerCnt;
+        bool writerMoved;
+        bool srcDrops;
+    };
+
+    PartMetrics &touchPart(uint32_t p, bool recordUndo) noexcept
+    {
+        if (recordUndo && !(touchedPartMask_ & (1u << p)))
+        {
+            touchedPartMask_ |= (1u << p);
+            savedParts_[p] = summary_.parts[p];
+        }
+        return summary_.parts[p];
+    }
+
+    static inline void addSigned(uint64_t &dst, int64_t delta) noexcept
+    {
+        dst = static_cast<uint64_t>(static_cast<int64_t>(dst) + delta);
+    }
+
+    void applyValueDelta(const PrepVal &sv, uint32_t src, uint32_t dst, bool recordUndo)
+    {
+        const uint32_t newOwner = sv.writerMoved ? dst : sv.oldOwner;
+        uint32_t newMask = sv.oldMask;
+        if (sv.srcDrops) newMask &= ~(1u << src);
+        if (sv.readerCnt > 0u) newMask |= (1u << dst);
+        const uint32_t newRmask = newMask & ~(1u << newOwner);
+        if (newOwner == sv.oldOwner && newRmask == sv.oldRmask) return;
+
+        const uint32_t v = sv.v;
+        const auto &ve = m_.values[v];
+        const uint64_t words = (ve.width + 63u) / 64u;
+        const uint64_t flipQ = (v < m_.valueFlipRateQ.size()) ? static_cast<uint64_t>(m_.valueFlipRateQ[v]) : 256ULL;
+        const uint64_t actUnits = words * flipQ;
+        const uint16_t *bFlip = hasValBuckets_
+                                    ? (m_.valueBucketFlipQ.data() + static_cast<std::size_t>(v) * nBuck_)
+                                    : nullptr;
+
+        const uint32_t oldRmask = sv.oldRmask;
+        const uint32_t oldOwner = sv.oldOwner;
+        const bool oldActive = (oldRmask != 0u);
+        const bool newActive = (newRmask != 0u);
+        const uint64_t oldDeg = oldActive ? static_cast<uint64_t>(__builtin_popcount(oldRmask)) : 0ULL;
+        const uint64_t newDeg = newActive ? static_cast<uint64_t>(__builtin_popcount(newRmask)) : 0ULL;
+
+        if (oldActive)
+            addTKeyDelta((static_cast<uint64_t>(oldOwner) << 32) | static_cast<uint64_t>(oldRmask),
+                         -static_cast<int64_t>(ve.width));
+        if (newActive)
+            addTKeyDelta((static_cast<uint64_t>(newOwner) << 32) | static_cast<uint64_t>(newRmask),
+                         static_cast<int64_t>(ve.width));
+
+        const int64_t dDeg = static_cast<int64_t>(newDeg) - static_cast<int64_t>(oldDeg);
+        addSigned(summary_.unbundledTotalWords, static_cast<int64_t>(words) * dDeg);
+        const int64_t oldActTot = oldActive ? static_cast<int64_t>(actUnits * (1ULL + oldDeg)) : 0;
+        const int64_t newActTot = newActive ? static_cast<int64_t>(actUnits * (1ULL + newDeg)) : 0;
+        addSigned(summary_.activeTotalWordUnits, newActTot - oldActTot);
+
+        // Sender updates
+        if (oldOwner == newOwner)
+        {
+            auto &po = touchPart(oldOwner, recordUndo);
+            addSigned(po.unbundledSentWords, static_cast<int64_t>(words) * dDeg);
+            if (oldActive != newActive)
+            {
+                if (newActive)
+                {
+                    po.uniqueSentWords += words;
+                    po.activeSentWordUnits += actUnits;
+                    if (bFlip != nullptr)
                     {
-                        pm.exp0 += ci.expWork; pm.raw0 += ci.rawWork; pm.leg0 += ci.legWork;
-                        if (nBuck_ >= 2 && ci.expWork > 0)
-                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] += ci.expWork;
-                    }
-                    else
-                    {
-                        pm.exp0 -= ci.expWork; pm.raw0 -= ci.rawWork; pm.leg0 -= ci.legWork;
-                        if (nBuck_ >= 2 && ci.expWork > 0)
-                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] -= ci.expWork;
+                        for (uint32_t b = 0; b < nBuck_; ++b)
+                            po.bucketActSentUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
                     }
                 }
-                if (fire1)
+                else
                 {
-                    if (sign > 0)
+                    po.uniqueSentWords -= words;
+                    po.activeSentWordUnits -= actUnits;
+                    if (bFlip != nullptr)
                     {
-                        pm.exp1 += ci.expWork; pm.raw1 += ci.rawWork; pm.leg1 += ci.legWork;
-                        if (nBuck_ >= 2 && ci.expWork > 0)
-                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] += ci.expWork;
-                    }
-                    else
-                    {
-                        pm.exp1 -= ci.expWork; pm.raw1 -= ci.rawWork; pm.leg1 -= ci.legWork;
-                        if (nBuck_ >= 2 && ci.expWork > 0)
-                            for (uint32_t b = 0; b < nBuck_; ++b) pm.bucketExp0[b] -= ci.expWork;
+                        for (uint32_t b = 0; b < nBuck_; ++b)
+                            po.bucketActSentUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
                     }
                 }
             }
         }
+        else
+        {
+            if (oldActive)
+            {
+                auto &po = touchPart(oldOwner, recordUndo);
+                po.unbundledSentWords -= words * oldDeg;
+                po.uniqueSentWords -= words;
+                po.activeSentWordUnits -= actUnits;
+                if (bFlip != nullptr)
+                {
+                    for (uint32_t b = 0; b < nBuck_; ++b)
+                        po.bucketActSentUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
+                }
+            }
+            if (newActive)
+            {
+                auto &pn = touchPart(newOwner, recordUndo);
+                pn.unbundledSentWords += words * newDeg;
+                pn.uniqueSentWords += words;
+                pn.activeSentWordUnits += actUnits;
+                if (bFlip != nullptr)
+                {
+                    for (uint32_t b = 0; b < nBuck_; ++b)
+                        pn.bucketActSentUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
+                }
+            }
+        }
+
+        // Receiver updates: ONLY partitions whose membership in rmask actually flipped (at most 2 parts!)
+        uint32_t removedMask = oldRmask & ~newRmask;
+        while (removedMask)
+        {
+            const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(removedMask));
+            removedMask &= (removedMask - 1u);
+            auto &pr = touchPart(rp, recordUndo);
+            pr.unbundledRecvWords -= words;
+            pr.activeRecvWordUnits -= actUnits;
+            if (bFlip != nullptr)
+            {
+                for (uint32_t b = 0; b < nBuck_; ++b)
+                    pr.bucketActRecvUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
+            }
+        }
+        uint32_t addedMask = newRmask & ~oldRmask;
+        while (addedMask)
+        {
+            const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(addedMask));
+            addedMask &= (addedMask - 1u);
+            auto &pr = touchPart(rp, recordUndo);
+            pr.unbundledRecvWords += words;
+            pr.activeRecvWordUnits += actUnits;
+            if (bFlip != nullptr)
+            {
+                for (uint32_t b = 0; b < nBuck_; ++b)
+                    pr.bucketActRecvUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
+            }
+        }
     }
 
-    void applyValues(int sign)
+    void applyPreparedDeltas(uint32_t dst, bool recordUndo, bool commitTransferBits)
     {
-        for (uint32_t v : tmpVals_)
+        const uint32_t src = prepSrc_;
+        auto &pSrc = touchPart(src, recordUndo);
+        auto &pDst = touchPart(dst, recordUndo);
+
+        // 1. Precomputed atom-level additive metrics
+        pSrc.sinks -= prepAtomDelta_.sinks;
+        pDst.sinks += prepAtomDelta_.sinks;
+        pSrc.banked -= prepAtomDelta_.banked;
+        pDst.banked += prepAtomDelta_.banked;
+        pSrc.dpicCalls -= prepAtomDelta_.dpicCalls;
+        pDst.dpicCalls += prepAtomDelta_.dpicCalls;
+        pSrc.dpicOperandBits -= prepAtomDelta_.dpicOperandBits;
+        pDst.dpicOperandBits += prepAtomDelta_.dpicOperandBits;
+        pSrc.dpicResultBits -= prepAtomDelta_.dpicResultBits;
+        pDst.dpicResultBits += prepAtomDelta_.dpicResultBits;
+        for (std::size_t ax = 0; ax < 6; ++ax)
         {
-            const auto &ve = m_.values[v];
-            const uint32_t ownerPart = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
-                                           ? assign_[ve.writerAtom]
-                                           : infPart_[ve.inferredOwner];
-            uint32_t rmask = valActiveMask_[v] & ~(1u << ownerPart);
-            if (!rmask) continue;
-            const uint64_t words = (ve.width + 63u) / 64u;
-            const uint64_t deg = static_cast<uint64_t>(__builtin_popcount(rmask));
-            const uint64_t tot = words * deg;
-            const uint64_t flipQ = (v < m_.valueFlipRateQ.size()) ? static_cast<uint64_t>(m_.valueFlipRateQ[v]) : 256ULL;
-            const uint64_t actUnits = words * flipQ;
-            const uint64_t actTot = actUnits * (1ULL + deg);
-            const uint16_t *bFlip = hasValBuckets_
-                                        ? (m_.valueBucketFlipQ.data() + static_cast<std::size_t>(v) * nBuck_)
-                                        : nullptr;
-            const uint64_t tKey = (static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask);
-            uint64_t &tBits = transferBits_[tKey];
-            const uint64_t oldBW = (tBits + 63ULL) / 64ULL;
-            if (sign > 0) tBits += ve.width;
-            else          tBits -= ve.width;
-            const uint64_t newBW = (tBits + 63ULL) / 64ULL;
+            pSrc.dilutedHgr[ax] -= prepAtomDelta_.dilutedHgr[ax];
+            pDst.dilutedHgr[ax] += prepAtomDelta_.dilutedHgr[ax];
+        }
+
+        // 2. Precomputed src demand + condItem deltas
+        addSigned(pSrc.exp0, prepSrcDelta_.exp0);
+        addSigned(pSrc.exp1, prepSrcDelta_.exp1);
+        addSigned(pSrc.raw0, prepSrcDelta_.raw0);
+        addSigned(pSrc.raw1, prepSrcDelta_.raw1);
+        addSigned(pSrc.leg0, prepSrcDelta_.leg0);
+        addSigned(pSrc.leg1, prepSrcDelta_.leg1);
+        addSigned(pSrc.staticFull, prepSrcDelta_.staticFull);
+        if (nBuck_ >= 2)
+        {
+            for (uint32_t b = 0; b < nBuck_; ++b)
+                addSigned(pSrc.bucketExp0[b], prepSrcDelta_.bucketExp0[b]);
+        }
+
+        // 3. dst fixed-demand additions (only demands newly entering dst)
+        for (const auto &sd : prepDems_)
+        {
+            const uint32_t d = sd.d;
+            if (demOcc_[static_cast<std::size_t>(d) * kMaxParts + dst] == 0u)
+            {
+                pDst.exp0 += m_.demandFixedExp0[d];
+                pDst.exp1 += m_.demandFixedExp1[d];
+                pDst.raw0 += m_.demandFixedRaw0[d];
+                pDst.raw1 += m_.demandFixedRaw1[d];
+                pDst.leg0 += m_.demandFixedLeg0[d];
+                pDst.leg1 += m_.demandFixedLeg1[d];
+                pDst.staticFull += m_.demandStaticFull[d];
+                if (nBuck_ >= 2)
+                {
+                    const uint32_t *bExp = m_.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck_;
+                    for (uint32_t b = 0; b < nBuck_; ++b)
+                        pDst.bucketExp0[b] += bExp[b];
+                }
+            }
+        }
+
+        // 4. dst condItem deltas (skip immediately if dst never has the demand or fire flags don't flip)
+        int64_t dstCondBucketScalar = 0;
+        for (const auto &pc : prepConds_)
+        {
+            const auto &ci = m_.condItems[pc.ciIdx];
+            const uint32_t oldDem = demOcc_[static_cast<std::size_t>(ci.demandId) * kMaxParts + dst];
+            const uint32_t newDem = oldDem + pc.dCnt;
+            if (newDem == 0u) continue;
+
+            const uint32_t posSz = ownSize_[ci.posOwnerSet];
+            const uint32_t negSz = ownSize_[ci.negOwnerSet];
+            const uint32_t oldPos = posSz ? ownOcc_[static_cast<std::size_t>(ci.posOwnerSet) * kMaxParts + dst] : 0u;
+            const uint32_t oldNeg = negSz ? ownOcc_[static_cast<std::size_t>(ci.negOwnerSet) * kMaxParts + dst] : 0u;
+            const uint32_t newPos = oldPos + pc.posCnt;
+            const uint32_t newNeg = oldNeg + pc.negCnt;
+
+            const bool oldF0 = (oldDem > 0u) && ((ci.fixedMask & 1u) || (posSz > 0 && oldPos > 0) || (negSz > 0 && oldNeg < negSz));
+            const bool oldF1 = (oldDem > 0u) && ((ci.fixedMask & 2u) || (posSz > 0 && oldPos < posSz) || (negSz > 0 && oldNeg > 0));
+            const bool newF0 = (ci.fixedMask & 1u) || (posSz > 0 && newPos > 0) || (negSz > 0 && newNeg < negSz);
+            const bool newF1 = (ci.fixedMask & 2u) || (posSz > 0 && newPos < posSz) || (negSz > 0 && newNeg > 0);
+
+            const int dF0 = static_cast<int>(newF0) - static_cast<int>(oldF0);
+            const int dF1 = static_cast<int>(newF1) - static_cast<int>(oldF1);
+            if (dF0 != 0)
+            {
+                addSigned(pDst.exp0, dF0 * static_cast<int64_t>(ci.expWork));
+                addSigned(pDst.raw0, dF0 * static_cast<int64_t>(ci.rawWork));
+                addSigned(pDst.leg0, dF0 * static_cast<int64_t>(ci.legWork));
+            }
+            if (dF1 != 0)
+            {
+                addSigned(pDst.exp1, dF1 * static_cast<int64_t>(ci.expWork));
+                addSigned(pDst.raw1, dF1 * static_cast<int64_t>(ci.rawWork));
+                addSigned(pDst.leg1, dF1 * static_cast<int64_t>(ci.legWork));
+            }
+            if (nBuck_ >= 2 && ci.expWork > 0 && (dF0 + dF1) != 0)
+                dstCondBucketScalar += static_cast<int64_t>(dF0 + dF1) * static_cast<int64_t>(ci.expWork);
+        }
+        if (nBuck_ >= 2 && dstCondBucketScalar != 0)
+        {
+            for (uint32_t b = 0; b < nBuck_; ++b)
+                addSigned(pDst.bucketExp0[b], dstCondBucketScalar);
+        }
+
+        // 5. Delta-only value updates (only genuinely flipping values, only flipping receiver bits!)
+        resetTKeyAccum();
+        for (const auto &sv : prepActiveVals_)
+            applyValueDelta(sv, src, dst, recordUndo);
+        const uint32_t dstBit = 1u << dst;
+        for (const auto &sv : prepMaybeDstVals_)
+        {
+            if (dst != sv.oldOwner && (sv.oldMask & dstBit) == 0u)
+                applyValueDelta(sv, src, dst, recordUndo);
+        }
+
+        // 6. Coalesced bundled transfer-bit deltas (O(1) stamped hash accum; sort fallback only on >1024 keys)
+        auto applyBundledKeyDelta = [&](uint64_t key, int64_t dBits) {
+            if (dBits == 0) return;
+            const uint64_t oldBits = transferBits_.findOrZero(key);
+            const uint64_t newBits = static_cast<uint64_t>(static_cast<int64_t>(oldBits) + dBits);
+            if (commitTransferBits) transferBits_.set(key, newBits);
+            const uint64_t oldBW = (oldBits + 63ULL) / 64ULL;
+            const uint64_t newBW = (newBits + 63ULL) / 64ULL;
             if (newBW != oldBW)
             {
                 const int64_t dBW = static_cast<int64_t>(newBW) - static_cast<int64_t>(oldBW);
-                summary_.bundledTotalWords = static_cast<uint64_t>(
-                    static_cast<int64_t>(summary_.bundledTotalWords) + dBW * static_cast<int64_t>(deg));
-                summary_.parts[ownerPart].bundledSentWords = static_cast<uint64_t>(
-                    static_cast<int64_t>(summary_.parts[ownerPart].bundledSentWords) + dBW * static_cast<int64_t>(deg));
-                uint32_t bmask = rmask;
-                while (bmask)
-                {
-                    const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(bmask));
-                    bmask &= (bmask - 1u);
-                    summary_.parts[rp].bundledRecvWords = static_cast<uint64_t>(
-                        static_cast<int64_t>(summary_.parts[rp].bundledRecvWords) + dBW);
-                }
-            }
-            if (sign > 0)
-            {
-                summary_.unbundledTotalWords += tot;
-                summary_.activeTotalWordUnits += actTot;
-                summary_.parts[ownerPart].unbundledSentWords += tot;
-                summary_.parts[ownerPart].uniqueSentWords += words;
-                summary_.parts[ownerPart].activeSentWordUnits += actUnits;
-                if (bFlip != nullptr)
-                {
-                    for (uint32_t b = 0; b < nBuck_; ++b)
-                        summary_.parts[ownerPart].bucketActSentUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
-                }
+                const uint32_t ownerPart = static_cast<uint32_t>(key >> 32);
+                uint32_t rmask = static_cast<uint32_t>(key & 0xffffffffu);
+                const int64_t deg = static_cast<int64_t>(__builtin_popcount(rmask));
+                addSigned(summary_.bundledTotalWords, dBW * deg);
+                addSigned(touchPart(ownerPart, recordUndo).bundledSentWords, dBW * deg);
                 while (rmask)
                 {
                     const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rmask));
                     rmask &= (rmask - 1u);
-                    summary_.parts[rp].unbundledRecvWords += words;
-                    summary_.parts[rp].activeRecvWordUnits += actUnits;
-                    if (bFlip != nullptr)
-                    {
-                        for (uint32_t b = 0; b < nBuck_; ++b)
-                            summary_.parts[rp].bucketActRecvUnits[b] += words * static_cast<uint64_t>(bFlip[b]);
-                    }
+                    addSigned(touchPart(rp, recordUndo).bundledRecvWords, dBW);
                 }
             }
-            else
+        };
+        if (!tKeyOverflow_)
+        {
+            for (uint32_t si : tKeyUsedSlots_)
+                applyBundledKeyDelta(tKeyTable_[si].key, tKeyTable_[si].dBits);
+        }
+        else if (!tmpTKeys_.empty())
+        {
+            if (tmpTKeys_.size() > 1)
             {
-                summary_.unbundledTotalWords -= tot;
-                summary_.activeTotalWordUnits -= actTot;
-                summary_.parts[ownerPart].unbundledSentWords -= tot;
-                summary_.parts[ownerPart].uniqueSentWords -= words;
-                summary_.parts[ownerPart].activeSentWordUnits -= actUnits;
-                if (bFlip != nullptr)
+                std::sort(tmpTKeys_.begin(), tmpTKeys_.end(), [](const auto &a, const auto &b) {
+                    return a.first < b.first;
+                });
+            }
+            std::size_t i = 0;
+            while (i < tmpTKeys_.size())
+            {
+                const uint64_t key = tmpTKeys_[i].first;
+                int64_t dBits = tmpTKeys_[i].second;
+                ++i;
+                while (i < tmpTKeys_.size() && tmpTKeys_[i].first == key)
                 {
-                    for (uint32_t b = 0; b < nBuck_; ++b)
-                        summary_.parts[ownerPart].bucketActSentUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
+                    dBits += tmpTKeys_[i].second;
+                    ++i;
                 }
-                while (rmask)
-                {
-                    const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rmask));
-                    rmask &= (rmask - 1u);
-                    summary_.parts[rp].unbundledRecvWords -= words;
-                    summary_.parts[rp].activeRecvWordUnits -= actUnits;
-                    if (bFlip != nullptr)
-                    {
-                        for (uint32_t b = 0; b < nBuck_; ++b)
-                            summary_.parts[rp].bucketActRecvUnits[b] -= words * static_cast<uint64_t>(bFlip[b]);
-                    }
-                }
+                applyBundledKeyDelta(key, dBits);
             }
         }
+
+        // 7. Negedge cut pair delta
+        int64_t dNeg = 0;
+        for (uint32_t otherP : prepNegOtherParts_)
+            dNeg += static_cast<int64_t>(otherP != dst) - static_cast<int64_t>(otherP != src);
+        if (dNeg != 0) addSigned(summary_.negCutPairs, dNeg);
     }
 
     const ModelData &m_;
@@ -655,13 +1081,98 @@ private:
     std::vector<uint32_t> infPart_;
     std::vector<uint32_t> valReaderOcc_;
     std::vector<uint32_t> valActiveMask_;
-    std::unordered_map<uint64_t, uint64_t> transferBits_;
+    FlatU64Map transferBits_;
 
     AssignmentSummary summary_;
 
     uint32_t stamp_ = 0;
-    std::vector<uint32_t> seenDem_, seenOwn_, seenCond_, seenVal_, seenNegPair_;
-    std::vector<uint32_t> tmpDems_, tmpOwns_, tmpConds_, tmpVals_, tmpNegPairs_;
+    std::vector<uint32_t> seenAtom_, seenDem_, demSlot_, seenOwn_, ownSlot_, seenCond_, seenVal_, valSlot_, seenNegPair_;
+
+    // Per-slice prepared scratch (computed once across all candidate dsts)
+    std::span<const uint32_t> prepAtoms_{};
+    uint32_t prepSrc_ = 0;
+    uint32_t prepCandDstMask_ = 0;
+    bool prepValid_ = false;
+    AtomDelta prepAtomDelta_{};
+    SignedPartDelta prepSrcDelta_{};
+    std::vector<PrepDem> prepDems_;
+    std::vector<PrepOwn> prepOwns_;
+    std::vector<uint32_t> tmpCondIds_;
+    std::vector<PrepCond> prepConds_;
+    std::vector<PrepAllVal> prepAllVals_;
+    std::vector<PrepVal> prepActiveVals_;
+    std::vector<PrepVal> prepMaybeDstVals_;
+    struct TKeySlot { uint64_t key = 0; int64_t dBits = 0; uint32_t stamp = 0; };
+    static constexpr std::size_t kTKeyTableSize = 2048;
+    static constexpr std::size_t kTKeyTableMask = kTKeyTableSize - 1;
+
+    inline void resetTKeyAccum() noexcept
+    {
+        ++tKeyStamp_;
+        if (tKeyStamp_ == 0u)
+        {
+            for (auto &s : tKeyTable_) s.stamp = 0u;
+            tKeyStamp_ = 1u;
+        }
+        tKeyUsedSlots_.clear();
+        tKeyOverflow_ = false;
+        tmpTKeys_.clear();
+    }
+
+    inline void addTKeyDelta(uint64_t key, int64_t dBits)
+    {
+        if (tKeyOverflow_)
+        {
+            tmpTKeys_.push_back({key, dBits});
+            return;
+        }
+        uint64_t h = key ^ (key >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        std::size_t idx = static_cast<std::size_t>(h) & kTKeyTableMask;
+        while (true)
+        {
+            auto &slot = tKeyTable_[idx];
+            if (slot.stamp != tKeyStamp_)
+            {
+                if (tKeyUsedSlots_.size() >= (kTKeyTableSize / 2))
+                {
+                    tKeyOverflow_ = true;
+                    tmpTKeys_.reserve(tKeyUsedSlots_.size() + 64);
+                    for (uint32_t si : tKeyUsedSlots_)
+                        tmpTKeys_.push_back({tKeyTable_[si].key, tKeyTable_[si].dBits});
+                    tKeyUsedSlots_.clear();
+                    tmpTKeys_.push_back({key, dBits});
+                    return;
+                }
+                slot.stamp = tKeyStamp_;
+                slot.key = key;
+                slot.dBits = dBits;
+                tKeyUsedSlots_.push_back(static_cast<uint32_t>(idx));
+                return;
+            }
+            if (slot.key == key)
+            {
+                slot.dBits += dBits;
+                return;
+            }
+            idx = (idx + 1) & kTKeyTableMask;
+        }
+    }
+
+    std::vector<uint32_t> tmpNegPairs_;
+    std::vector<uint32_t> prepNegOtherParts_;
+    std::array<TKeySlot, kTKeyTableSize> tKeyTable_{};
+    uint32_t tKeyStamp_ = 0;
+    bool tKeyOverflow_ = false;
+    std::vector<uint32_t> tKeyUsedSlots_;
+    std::vector<std::pair<uint64_t, int64_t>> tmpTKeys_;
+
+    // Read-only trial probe save-on-touch buffer
+    bool probeActive_ = false;
+    uint32_t touchedPartMask_ = 0;
+    std::array<PartMetrics, kMaxParts> savedParts_{};
+    uint64_t savedUnb_ = 0, savedBun_ = 0, savedAct_ = 0, savedNeg_ = 0;
 };
 
 inline grhsim32::CutExposure computeBundledExposure(
@@ -860,7 +1371,38 @@ int runSelfTest()
             bool sameSrc = true;
             for (uint32_t a : grp) sameSrc &= (ref.assignment()[a] == src && !ref.isPinned(a));
             if (!sameSrc || src == dst) continue;
-            ref.moveAtoms(grp, src, dst);
+            // Also test read-only prepareSlice / probePreparedSlice / revertProbe / commitPreparedSlice parity
+            const auto sumPreProbe = ref.summary();
+            ref.prepareSlice(grp, src, (1u << dst) | (1u << 10u));
+            ref.probePreparedSlice(10u);
+            auto assign10 = ref.assignment();
+            for (uint32_t a : grp) assign10[a] = 10u;
+            const auto exact10 = evaluateFull(m2, assign10, 1);
+            if (exact10.unbundledTotalWords != ref.summary().unbundledTotalWords ||
+                exact10.bundledTotalWords != ref.summary().bundledTotalWords ||
+                exact10.activeTotalWordUnits != ref.summary().activeTotalWordUnits ||
+                exact10.negCutPairs != ref.summary().negCutPairs)
+                throw std::runtime_error("self-test probePreparedSlice total words mismatch");
+            for (uint32_t p = 0; p < kMaxParts; ++p)
+            {
+                const auto &a = exact10.parts[p];
+                const auto &b = ref.summary().parts[p];
+                if (a.exp0 != b.exp0 || a.exp1 != b.exp1 || a.raw0 != b.raw0 || a.raw1 != b.raw1 ||
+                    a.staticFull != b.staticFull || a.unbundledSentWords != b.unbundledSentWords ||
+                    a.unbundledRecvWords != b.unbundledRecvWords || a.bundledSentWords != b.bundledSentWords ||
+                    a.bundledRecvWords != b.bundledRecvWords || a.uniqueSentWords != b.uniqueSentWords ||
+                    a.activeSentWordUnits != b.activeSentWordUnits || a.activeRecvWordUnits != b.activeRecvWordUnits ||
+                    a.bucketExp0 != b.bucketExp0 || a.bucketActSentUnits != b.bucketActSentUnits ||
+                    a.bucketActRecvUnits != b.bucketActRecvUnits)
+                    throw std::runtime_error("self-test probePreparedSlice part mismatch");
+            }
+            ref.revertProbe();
+            if (sumPreProbe.unbundledTotalWords != ref.summary().unbundledTotalWords ||
+                sumPreProbe.bundledTotalWords != ref.summary().bundledTotalWords ||
+                sumPreProbe.activeTotalWordUnits != ref.summary().activeTotalWordUnits ||
+                sumPreProbe.negCutPairs != ref.summary().negCutPairs)
+                throw std::runtime_error("self-test revertProbe restore mismatch");
+            ref.commitPreparedSlice(dst);
             const auto exact = evaluateFull(m2, ref.assignment(), 1);
             if (exact.unbundledTotalWords != ref.summary().unbundledTotalWords ||
                 exact.bundledTotalWords != ref.summary().bundledTotalWords ||
@@ -1610,8 +2152,9 @@ int main(int argc, char **argv)
                         std::array<uint32_t, kMaxParts> valConn{};
                         for (uint32_t a : c.atoms)
                         {
-                            for (uint32_t v : ref.atomValues(a))
+                            for (uint32_t rawV : ref.atomValues(a))
                             {
+                                const uint32_t v = rawV & IncrementalRefiner::kValIdMask;
                                 const auto &ve = m.values[v];
                                 if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
                                     ++valConn[ref.assignment()[ve.writerAtom]];
@@ -1690,8 +2233,9 @@ int main(int argc, char **argv)
                             std::array<uint32_t, kMaxParts> valConn{};
                             for (uint32_t a : c.atoms)
                             {
-                                for (uint32_t v : ref.atomValues(a))
+                                for (uint32_t rawV : ref.atomValues(a))
                                 {
+                                    const uint32_t v = rawV & IncrementalRefiner::kValIdMask;
                                     const auto &ve = m.values[v];
                                     if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
                                         ++valConn[ref.assignment()[ve.writerAtom]];
@@ -1725,15 +2269,19 @@ int main(int argc, char **argv)
                     PhaseScores bestPs = curPs;
                     bool bestWasCoalesce = false;
                     const double bucketScalarCeiling = std::max(dstCeiling, 1.12 * curMean);
+                    const uint64_t curNegCutPairs = ref.summary().negCutPairs;
+
+                    uint32_t candDstMask = 0u;
+                    for (uint32_t k = 0; k < nDst; ++k) candDstMask |= (1u << dstList[k]);
+                    ref.prepareSlice(c.atoms, c.src, candDstMask);
 
                     for (uint32_t k = 0; k < nDst; ++k)
                     {
                         const uint32_t dst = dstList[k];
                         // Stateful DPI calls cannot be deduplicated across partitions; never treat DPI slices as coalescing!
                         const bool isCoalesce = (ref.demOcc(c.demand, dst) > 0) && (c.sliceDpicBits == 0);
-                        const uint64_t curNegCutPairs = ref.summary().negCutPairs;
                         ++probedMoves;
-                        ref.moveAtoms(c.atoms, c.src, dst);
+                        ref.probePreparedSlice(dst);
 
                         const auto &sAfter = ref.summary();
                         const auto &pSrcA = sAfter.parts[c.src];
@@ -1780,12 +2328,12 @@ int main(int argc, char **argv)
                                 bestWasCoalesce = isCoalesce;
                             }
                         }
-                        ref.moveAtoms(c.atoms, dst, c.src);
+                        ref.revertProbe();
                     }
 
                     if (bestDst != UINT32_MAX)
                     {
-                        ref.moveAtoms(c.atoms, c.src, bestDst);
+                        ref.commitPreparedSlice(bestDst);
                         curPs = bestPs;
                         ++passAccepted;
                         ++totalAcceptedMoves;
