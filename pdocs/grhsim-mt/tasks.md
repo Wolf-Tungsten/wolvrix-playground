@@ -77,7 +77,7 @@
 | --- | --- | --- |
 | M4 | `repcut`、局部 pass 和打包运行时；小设计多分区对拍；[形状状态合并](M4-reg-to-mem.md) | 小设计对拍通过，香山分区内恢复 3,880 组形状状态 |
 | M5 | 原生工具、DiffTest harness、第一阶段及两阶段 PGO；[验收记录](M5-M6-acceptance.md) | SV 第一阶段及最终模型均通过 16,000 周期 DiffTest |
-| M6 | 8 次 100,000 周期 DiffTest；同 M0 对比，并清理文档 | 三轮各通过 8/8，最快 5.24 kcycles/s，未达 7.47 kcycles/s |
+| M6 | 8 次 100,000 周期 DiffTest；同 M0 对比，并清理文档 | 默认模型复测通过 8/8，4.69 kcycles/s，未达 7.47 kcycles/s |
 | M7 | 语义树与 `combArrayUpdate` 支持；GRHB 扩展；FIRRTL 仿真断言及[香山整机对拍](M7-firrtl-acceptance.md) | 整机 32 线程通过 16,000 周期，单线程通过 100,000 周期，FIRRTL 摄入及冻结模块仿真通过 |
 
 ## 进度记录
@@ -166,3 +166,5 @@
 - 2026-12-09 恢复 FIRRTL 数组、语义树、混合输入和冻结模块的运行时断言，wolvrix 提交 `ce569251`。`reg-to-mem` 保留 PGO 标识的改动为 `bc167f62`。相同 seed 2 恢复形状合并后八次 DiffTest 全过，最慢分区转为 `part_26`，性能门仍待完成。[固定 seed 复测](M5-M6-acceptance.md#恢复分区内-reg-to-mem-后复测)
 
 - 2026-12-09 固定非重叠行写入改回普通提交批次，wolvrix 提交 `0adee922`。八次 DiffTest 全过，`part_26` 求值降至 59.49 µs，`part_0` 成为最慢分区。扩大合并的吞吐为 4.19 kcycles/s，低于默认声明保留的 5.24 kcycles/s，默认继续保留声明。[静态行复测](M5-M6-acceptance.md#静态非重叠行写入)
+
+- 2026-12-09 重建默认 seed 2 后八次 DiffTest 全过，吞吐中位数为 4.69 kcycles/s。原始香山 FIRRTL 检查点也已按相同 SHA-256 重建，32 线程 16,000 周期及单线程 100,000 周期结果与 SV 一致。[默认模型测速](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-default-benchmark.log) · [FIRRTL 验收](M7-firrtl-acceptance.md)

@@ -41,4 +41,6 @@ M6 的 5.24 kcycles/s 为 M0 的约 68%，低于 7.47 kcycles/s 验收线。M0 `
 
 P22D 默认保留声明符号，仍允许合并未受保护的状态。冻结香山默认重放通过 `grh.verify`，合并 4 组、16 行，保留 30 个单次求值单元。原模型与重建模型的 8,133 个 C++ 源、头文件和 Makefile 中，8,125 个逐字节一致。差异集中在 `part_1`、`part_3`、`part_25` 的四组合并状态。重建后 32 线程再次通过 100,000 周期 DiffTest。[默认重放](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-default-replay.log) · [默认模型 DiffTest](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-default/runs/difftest.log)
 
+默认模型单独复测八次，均通过 100,000 周期 DiffTest。墙钟中位数 21.32 秒，吞吐 **4.69 kcycles/s**，`part_0` 在八次均为最慢分区，求值中位数 95.36 µs。早先 5.24 kcycles/s 模型的 `part_0` 生成源码相同，因此跨批耗时差还需用同轮交替对照确认。[默认模型复测](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-default-benchmark.log)
+
 分区局部的扩大合并可用 `XS_P22D_ARGS='--model-option WOLVRIX_REPCUT_REG_TO_MEM_MERGE_DECLARED=1'` 重现。小型原生重放分别验证了默认保留和带 PGO 标识的显式合并。原生执行计划检查接受固定行写入，并能处理带语义树的 FIRRTL 检查点。[选项回归](../../ptmp/grhsim-mt/M6-reg-to-mem/test-declared-mode-final.log) · [执行计划回归](../../ptmp/grhsim-mt/M6-reg-to-mem/test-schedule-plan.log)
