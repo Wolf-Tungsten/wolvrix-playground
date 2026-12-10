@@ -31,7 +31,7 @@ PARTITION_MODE_CHOICES = (*PARTITION_MODES, EVENT_TWO_LAYER_MODE)
 
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
-                        partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
+                        partition_profile=None, event_contract=None, unbounded_same_source=False, unbounded_writes=False,
                         exact_wake_sources=False,
                         same_activity=False, split_activity=False, split_activity_min_members=None, prefix="-"):
     args = [f"{prefix}capacity={capacity}"]
@@ -43,6 +43,8 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
         args.append(f"{prefix}partition-mode={partition_mode}")
     if partition_profile is not None:
         args.append(f"{prefix}partition-profile={partition_profile.resolve()}")
+    if event_contract is not None:
+        args.append(f"{prefix}event-contract={int(event_contract)}")
     if unbounded_same_source:
         args.append(f"{prefix}unbounded-same-source")
     if unbounded_writes:
@@ -62,13 +64,20 @@ def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition
 
 def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, session=None, checkpoint=True, in_memory=True,
                cross_node_values=False, fixed_cost=0, boundary_cost=None, partition_mode=None,
-               partition_profile=None, unbounded_same_source=False, unbounded_writes=False,
+               partition_profile=None, event_contract=None, unbounded_same_source=False, unbounded_writes=False,
                exact_wake_sources=False, duplicate_epsilon=None,
                duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=(), input_stats_args=(),
                verify_events=False, verify_events_diagnostic_limit=None, legacy_verifier_report=None,
                semantic_ownership_output=None):
     event_two_layer = partition_mode == EVENT_TWO_LAYER_MODE
+    if event_contract is None:
+        setting = os.environ.get("GRHSIM_EVENT_CONTRACT", "0")
+        if setting not in ("", "0", "1"):
+            raise ValueError(f"Invalid GRHSIM_EVENT_CONTRACT: {setting}")
+        event_contract = setting == "1"
+    if event_contract and not event_two_layer:
+        raise ValueError("event contraction requires event-two-layer partition mode")
     if semantic_ownership_output is not None and not event_two_layer:
         raise ValueError("semantic ownership output requires event-two-layer partition mode")
     selected_steps = EVENT_TWO_LAYER_STEPS if event_two_layer else STEPS
@@ -125,12 +134,15 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                             args.append(f"-partition-mode={partition_mode}")
                         if event_two_layer:
                             args.append(f"-capacity={capacity}")
+                            if event_contract:
+                                args.append("-event-contract=1")
                         if activity_driven_outputs:
                             args.append("-activity-driven-outputs=1")
                     elif name == "merge":
                         args.extend(partition_arguments(
                             capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
                             partition_mode=partition_mode, partition_profile=partition_profile,
+                            event_contract=True if event_contract else None,
                             unbounded_same_source=unbounded_same_source, unbounded_writes=unbounded_writes,
                             exact_wake_sources=exact_wake_sources,
                             same_activity=same_activity, split_activity=split_activity,
@@ -355,6 +367,7 @@ def main():
     parser.add_argument("--boundary-cost", type=int)
     parser.add_argument("--partition-mode", choices=PARTITION_MODE_CHOICES)
     parser.add_argument("--partition-profile", type=Path)
+    parser.add_argument("--event-contract", type=int, choices=(0, 1), help="enable B1 data contraction")
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
     parser.add_argument("--exact-wake-sources", action="store_true",
@@ -404,11 +417,14 @@ def main():
         args.capacity = 1 if args.partition_mode == EVENT_TWO_LAYER_MODE else DEFAULT_CAPACITY
     if args.threads < 1 or args.capacity < 1:
         parser.error("--threads and --capacity must be positive")
+    if args.event_contract and args.partition_mode != EVENT_TWO_LAYER_MODE:
+        parser.error("--event-contract=1 requires --partition-mode event-two-layer")
     args.partition_options = {
         "fixed_cost": args.fixed_cost,
         "boundary_cost": args.boundary_cost,
         "partition_mode": args.partition_mode,
         "partition_profile": args.partition_profile,
+        "event_contract": args.event_contract,
         "unbounded_same_source": args.unbounded_same_source,
         "unbounded_writes": args.unbounded_writes,
         "exact_wake_sources": args.exact_wake_sources,

@@ -188,6 +188,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="supernode partition strategy")
     parser.add_argument("--event-staged-partition-profile", type=Path,
                         help="measured execution frequencies for partition experiments")
+    parser.add_argument("--event-staged-event-contract", type=int, choices=(0, 1),
+                        help="enable B1 data contraction")
+    parser.add_argument("--event-staged-semantic-ownership-output", type=Path,
+                        help="write first-layer Compute ownership in event-two-layer mode")
     parser.add_argument("--event-staged-unbounded-same-source", action="store_true",
                         help="remove the capacity limit on same-source combinational merges")
     parser.add_argument("--event-staged-unbounded-writes", action="store_true",
@@ -256,6 +260,9 @@ def parse_args(argv=None) -> argparse.Namespace:
             parser.error("--event-staged-fixed-cost must be nonnegative")
         if args.event_staged_boundary_cost is not None and args.event_staged_boundary_cost < 1:
             parser.error("--event-staged-boundary-cost must be positive")
+        if (args.event_staged_event_contract or args.event_staged_semantic_ownership_output is not None) and \
+                args.event_staged_partition_mode != EVENT_TWO_LAYER_MODE:
+            parser.error("B1 contraction and semantic ownership output require --event-staged-partition-mode event-two-layer")
         if args.event_staged_duplicate_epsilon is not None and not 0 <= args.event_staged_duplicate_epsilon <= 1:
             parser.error("--event-staged-duplicate-epsilon must be in [0, 1]")
     elif args.event_staged_dynamic_counts:
@@ -272,6 +279,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--event-staged-boundary-cost requires --simulation-model=event-staged")
     elif args.event_staged_partition_mode is not None or args.event_staged_partition_profile is not None:
         parser.error("--event-staged-partition-* switches require --simulation-model=event-staged")
+    elif args.event_staged_event_contract is not None or args.event_staged_semantic_ownership_output is not None:
+        parser.error("B1 contraction and semantic ownership output require --simulation-model=event-staged")
     elif args.event_staged_unbounded_same_source or args.event_staged_unbounded_writes:
         parser.error("--event-staged-unbounded-* switches require --simulation-model=event-staged")
     elif args.event_staged_exact_wake_sources:
@@ -421,6 +430,8 @@ def run_event_staged(args) -> int:
         boundary_cost=args.event_staged_boundary_cost,
         partition_mode=args.event_staged_partition_mode,
         partition_profile=args.event_staged_partition_profile,
+        event_contract=args.event_staged_event_contract,
+        semantic_ownership_output=args.event_staged_semantic_ownership_output,
         unbounded_same_source=args.event_staged_unbounded_same_source,
         unbounded_writes=args.event_staged_unbounded_writes,
         exact_wake_sources=args.event_staged_exact_wake_sources,

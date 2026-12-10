@@ -53,10 +53,12 @@ GRHSIM_RUN_EMIT = TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" PYTHONDONTWRITEBYT
 	--compile-jobs "$(GRHSIM_TEST_COMPILE_JOBS)"
 GRHSIM_EVENT_ENTRY_PYTHON = TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S
+GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT ?=
 GRHSIM_EVENT_ENTRY_FLAGS = --simulation-model event-staged --flatten-threads "$(GRHSIM_PIPELINE_THREADS)" \
 	$(if $(strip $(GRHSIM_EVENT_PARTITION_CAPACITY)),--max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)") \
 	--event-staged-max-function-ops "$(GRHSIM_EMIT_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(GRHSIM_EMIT_MAX_TU_FUNCTIONS)" \
 	$(call GRHSIM_PARTITION_SWITCHES,event-staged-) \
+	$(if $(strip $(GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT)),--event-staged-semantic-ownership-output "$(GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT)") \
 	$(GRHSIM_EVENT_ENTRY_DISPATCH) \
 	$(if $(strip $(GRHSIM_EVENT_ROUND_CONTINUATION)),--event-staged-round-continuation "$(GRHSIM_EVENT_ROUND_CONTINUATION)") \
 	$(call GRHSIM_GENERATION_SWITCHES,event-staged-) \
@@ -93,6 +95,7 @@ run_grhsim_emit: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	@set -o pipefail; $(GRHSIM_RUN_EMIT) run --input "$(GRHSIM_PIPELINE_INPUT)" --output "$(GRHSIM_EMIT_OUTPUT)" \
 		$(if $(GRHSIM_PIPELINE_TOP),--top "$(GRHSIM_PIPELINE_TOP)") $(if $(filter 0,$(GRHSIM_EMIT_COMPILE)),--generate-only) \
 		$(if $(filter 1,$(GRHSIM_EMIT_FROM_PARTITION)),--from-partition) \
+		$(if $(strip $(GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT)),--semantic-ownership-output "$(GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT)") \
 		$(if $(filter 0,$(GRHSIM_PIPELINE_STORE_CHECKPOINTS)),--no-checkpoints) \
 		2>&1 | tee "$(GRHSIM_EMIT_OUTPUT)/run.log"
 

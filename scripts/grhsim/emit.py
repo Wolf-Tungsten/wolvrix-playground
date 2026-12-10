@@ -137,6 +137,8 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               boundary_cost=getattr(args, "boundary_cost", None),
                               partition_mode=getattr(args, "partition_mode", None),
                               partition_profile=getattr(args, "partition_profile", None),
+                              event_contract=getattr(args, "event_contract", None),
+                              semantic_ownership_output=getattr(args, "semantic_ownership_output", None),
                               unbounded_same_source=getattr(args, "unbounded_same_source", False),
                               unbounded_writes=getattr(args, "unbounded_writes", False),
                               exact_wake_sources=getattr(args, "exact_wake_sources", False),
@@ -399,6 +401,7 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
         command.extend(partition.partition_arguments(
             capacity, fixed_cost=args.fixed_cost, boundary_cost=args.boundary_cost,
             partition_mode=args.partition_mode, partition_profile=args.partition_profile,
+            event_contract=args.event_contract,
             unbounded_same_source=args.unbounded_same_source, unbounded_writes=args.unbounded_writes,
             exact_wake_sources=args.exact_wake_sources,
             same_activity=args.same_activity, split_activity=args.split_activity,
@@ -598,6 +601,7 @@ def add_partition_options(parser):
     parser.add_argument("--boundary-cost", type=int)
     parser.add_argument("--partition-mode", choices=partition.PARTITION_MODE_CHOICES)
     parser.add_argument("--partition-profile", type=Path)
+    parser.add_argument("--event-contract", type=int, choices=(0, 1), help="enable B1 data contraction")
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
     parser.add_argument("--exact-wake-sources", action="store_true",
@@ -641,6 +645,8 @@ def main():
     run.add_argument("--kind", choices=("hdlbits", "trace", "fixture"))
     run.add_argument("--generate-only", action="store_true")
     run.add_argument("--from-partition", action="store_true", help="load a verified partition GRH checkpoint")
+    run.add_argument("--semantic-ownership-output", type=Path,
+                     help="write first-layer Compute ownership in event-two-layer mode")
     run.add_argument("--no-checkpoints", action="store_true", help="skip writing stage boundary checkpoints")
     hdlbits = commands.add_parser("hdlbits")
     hdlbits.add_argument("--duts", nargs="+", required=True)
@@ -660,6 +666,10 @@ def main():
         args.capacity = 1 if event_two_layer else partition.DEFAULT_CAPACITY
     if event_two_layer and getattr(args, "model", "event-staged") != "event-staged":
         parser.error("--partition-mode=event-two-layer requires --model=event-staged")
+    if args.event_contract and not event_two_layer:
+        parser.error("--event-contract=1 requires --partition-mode event-two-layer")
+    if getattr(args, "semantic_ownership_output", None) is not None and (not event_two_layer or args.from_partition):
+        parser.error("--semantic-ownership-output requires partitioning in event-two-layer mode")
     for name in ("threads", "capacity", "max_function_ops", "max_tu_functions",
                  "max_eval_rounds", "compile_jobs", "case_jobs"):
         if getattr(args, name, 1) < 1:

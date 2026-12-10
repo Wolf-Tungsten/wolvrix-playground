@@ -22,6 +22,7 @@ export GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE
 GRHSIM_PARTITION_SPLIT_ACTIVITY ?= 0
 GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS ?=
 GRHSIM_PARTITION_MODE ?=
+GRHSIM_EVENT_CONTRACT ?= 0
 GRHSIM_SEMANTIC_DEGREE_ONE ?= off
 GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX ?=
 export GRHSIM_SEMANTIC_DEGREE_ONE
@@ -40,6 +41,7 @@ GRHSIM_PARTITION_SWITCHES = \
 	$(if $(strip $(GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS)),--$(1)split-activity-min-members "$(GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS)") \
 	$(if $(strip $(GRHSIM_PARTITION_BOUNDARY_COST)),--$(1)boundary-cost "$(GRHSIM_PARTITION_BOUNDARY_COST)") \
 	$(if $(strip $(GRHSIM_PARTITION_MODE)),--$(1)partition-mode "$(GRHSIM_PARTITION_MODE)") \
+	$(if $(filter-out 0,$(GRHSIM_EVENT_CONTRACT)),--$(1)event-contract "$(GRHSIM_EVENT_CONTRACT)") \
 	$(if $(strip $(GRHSIM_PARTITION_FREQUENCY_PROFILE)),--$(1)partition-profile "$(GRHSIM_PARTITION_FREQUENCY_PROFILE)")
 GRHSIM_PARTITION_TEST_TARGETS := grhsim-guide-model-test grhsim-partition-pass-tests grhsim-partition-order-test grhsim-partition-verify-test grhsim-partition-verify-events-test grhsim-partition-interpreter-test
 GRHSIM_PARTITION_ORACLE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/grhsim-partition-interpreter-test
