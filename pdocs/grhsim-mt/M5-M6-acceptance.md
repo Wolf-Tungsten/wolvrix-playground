@@ -96,6 +96,32 @@ M0 和 seed 2 的 `part_0` 都使用融合求值，且原子分区固定。每�
 
 用包含 M7 有序写口拆分的最终发射器重新重放 seed 2，`grh.verify` 通过。将新旧生成包按文件逐字节比较，8,134 个生成文件全部一致，包括 8,035 个 C++ 翻译单元和构建清单。仍有 32 个单元，其中 30 个单次求值，跨单元下降沿边为零。测速包与最终发射器在同一冻结输入和配置下产出相同源码。[最终重放](../../ptmp/grhsim-mt/M6-profile/seed2-final-replay.log)
 
+### a8e7e386d 的 16 线程与 16 分区对照
+
+2026-12-10 用冻结的 XiangShan `a8e7e386d`、DiffTest `f399285f` 和 ready-to-run `4cf99835` 交叉比较迁移与 CModel 对吞吐的影响。旧 P22D 为外层 `5c32e0c`、Wolvrix `e3f7586e`，迁移后为外层 `bc8969f`、Wolvrix `901356ec`。四组都使用该香山版本的 32 MB OpenLLC 和 2 MB L2，并用 Clang 22.1.2 编译。带 CModel 的两组使用相同的 BPU、ROB 写回元数据和 DiffRat 替换模型。[冻结输入说明](M0-baseline.md#1-固定版本与配置)
+
+四组分别重新提取初始图，以八个种子求解 16 个分区，再用 16,000 周期预热及 84,000 周期采样做 PGO 重加权和第二轮求解。两组迁移前产物保留旧流程的局部细化结果，选中解的六轴容量检查为 false。两组迁移后产物选用容量可行的原始 P2 求解结果。迁移后使用低相位复位采样补丁，迁移前使用历史 DiffTest 启动序列。[复位补丁](../../ptmp/grhsim-mt/legacy-a8-build/reset-baseline.patch) · [构建记录](../../ptmp/grhsim-mt/legacy-a8-16/results.md)
+
+Ryzen 9 7950X3D 上将 16 个仿真线程分别固定到 CPU 0–15，每个物理核一个逻辑 CPU。每组交替运行 8 次，每次 100,000 客体周期。32 次均通过 DiffTest，核内周期 99,995，退休 250,838 条指令，结束 PC `0x80000c1a`。吞吐按 100,000 除以墙钟中位数换算。[四组逐轮结果](../../ptmp/grhsim-mt/legacy-a8-16/four-arm-pinned/summary.json) · [运行日志](../../ptmp/grhsim-mt/legacy-a8-16/logs/benchmark-four.log)
+
+| 模型 | 迁移前墙钟中位数与范围（秒） | 迁移后墙钟中位数与范围（秒） | 迁移前吞吐（kcycles/s） | 迁移后吞吐（kcycles/s） | 吞吐变化 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全 RTL | 6.685（6.64–7.11） | 7.370（7.26–10.10） | 14.959 | 13.569 | −9.29% |
+| 三个 CModel | 5.015（4.95–5.99） | 5.425（5.39–7.25） | 19.940 | 18.433 | −7.56% |
+
+在同一轮中，三个 CModel 在迁移前提高吞吐 33.30%，迁移后提高 35.85%。同一香山输入下，先前 32 线程、32 分区测得迁移前 CModel 14.903、迁移后 CModel 13.870、迁移后全 RTL 11.357 kcycles/s，保留 CModel 时迁移降幅为 6.93%。仅限制进程使用 CPU 0–15 的 16 路三组实验分别测得 19.900、18.622、15.244 kcycles/s。两轮之间同时变化了分区数、线程数和 SMT 使用范围。[32 路记录](../../ptmp/grhsim-mt/legacy-a8-bench/results.md) · [16 路进程亲和性对照](../../ptmp/grhsim-mt/legacy-a8-16/three-arm/summary.json)
+
+四组同轮计时中，全 RTL 的最慢分区求值由 26.463 增至 27.366 µs/半步。保留 CModel 时，各分区平均求值时间之和的中位数由 238.742 降至 231.290 µs/半步，最慢分区求值由 18.752 增至 20.816 µs/半步，同步分派次数由 100,224 变为 100,176。[分区计时](../../ptmp/grhsim-mt/legacy-a8-16/four-arm-pinned)
+
+最初的 14.49 与 7.602 kcycles/s 跨越了 `a8e7e386d` 带 CModel 与 `d2018eb9a` 全 RTL 两套输入，同时涉及缓存配置变化。原 `d2018eb9a` 全 RTL 验收中，旧流程为 7.743、迁移后为 7.602 kcycles/s。同输入的迁移测量包含独立分区和生成代码的影响。[基线配置](M0-baseline.md#1-固定版本与配置) · [正式吞吐验收](#正式吞吐验收)
+
+最终构建一次运行一组，同时最多运行两个求解种子，模型编译限制为 8 个作业。补测旧版全 RTL 到四组测速结束期间，每 5 秒采样的系统可用内存最低为 141.9 GiB，监控的会话 cgroup 无新增 OOM kill。16 路驱动适配、冻结输入、ELF 与测量日志存放在本机 `ptmp/`。已有四个 ELF 时，可用以下入口重跑。[构建入口](../../ptmp/grhsim-mt/legacy-a8-16/Makefile) · [内存记录](../../ptmp/grhsim-mt/legacy-a8-16/logs/history-rtl-memory.tsv)
+
+```sh
+make -f ptmp/grhsim-mt/legacy-a8-16/Makefile benchmark-four \
+  run_dir="$PWD/ptmp/grhsim-mt/legacy-a8-16/four-arm-pinned-repeat"
+```
+
 ### HDLBits 原生入口
 
 `make run_hdlbits_grhsim` 通过 `hdlbits-grhsim` 原生程序执行摄入、调度和发射。移除了 Python 的 `Session.emit_grhsim_cpp`。全部 162 项 HDLBits GrhSIM 用例与 9 项 Python 摄入用例通过。DUT 119 开启波形与求值 profiling 后，生成的 C++、头文件、Makefile 和 GRH JSON 与原流程逐字节一致。[完整回归](../../ptmp/grhsim-mt/M6-hdlbits-native/all.log) · [Python 回归](../../ptmp/grhsim-mt/M6-hdlbits-native/python-bindings.log) · [波形与 profiling](../../ptmp/grhsim-mt/M6-hdlbits-native/wave-perf.log)

@@ -176,3 +176,5 @@
 - 2026-12-10 M6 正式测速通过。最终 seed 2 八次均通过 100,000 周期 DiffTest，吞吐为 7.602 kcycles/s，同轮 M0 为 7.743 kcycles/s。宽写口扫描只保留在实验产物中。Wolvrix 有序写口发射与跨文件写序回归提交 `0aab4ad6`，HDLBits 原生入口提交 `87351b1e`。[M6 验收记录](M5-M6-acceptance.md#正式吞吐验收)
 
 - 2026-12-10 恢复 FIRRTL 四态存储器、F32/F33/F34 变换及单元素状态轴的输入夹具。Wolvrix 提交 `f5c131d3`、`46a7eecd`、`901356ec`。内联 GRH 夹具中尚未恢复的通用行为观察已在 M1 清单登记，作为后续回归工作。[FIRRTL 断言及验证](M7-firrtl-acceptance.md#恢复的仿真检查) · [M1 清单](M1-disabled-assertions.md#后续衔接)
+
+- 2026-12-10 完成 `a8e7e386d` 的 16 线程、16 分区四组交替测速，32 次 DiffTest 全部通过。全 RTL 迁移后吞吐由 14.959 降至 13.569 kcycles/s（−9.29%），保留三个 CModel 时由 19.940 降至 18.433 kcycles/s（−7.56%）。[16 路对照](M5-M6-acceptance.md#a8e7e386d-的-16-线程与-16-分区对照)
