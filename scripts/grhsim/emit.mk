@@ -54,6 +54,7 @@ GRHSIM_RUN_EMIT = TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" PYTHONDONTWRITEBYT
 GRHSIM_EVENT_ENTRY_PYTHON = TMPDIR="$(abspath $(GRHSIM_EMIT_WORK))/tmp" PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONPATH="$(abspath $(WOLVRIX_BUILD_DIR))/python" $(PYTHON) -S
 GRHSIM_EVENT_ENTRY_FLAGS = --simulation-model event-staged --flatten-threads "$(GRHSIM_PIPELINE_THREADS)" \
+	$(if $(strip $(GRHSIM_EVENT_PARTITION_CAPACITY)),--max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)") \
 	--event-staged-max-function-ops "$(GRHSIM_EMIT_MAX_FUNCTION_OPS)" --event-staged-max-tu-functions "$(GRHSIM_EMIT_MAX_TU_FUNCTIONS)" \
 	$(call GRHSIM_PARTITION_SWITCHES,event-staged-) \
 	$(GRHSIM_EVENT_ENTRY_DISPATCH) \

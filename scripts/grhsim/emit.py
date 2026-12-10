@@ -344,6 +344,13 @@ def begin_generation(row, source, output, model, args):
         row["generation"] = simplify.elapsed_metrics(passes, started, cpu, None)
 
 
+def event_codegen_deferred(error):
+    return any(diagnostic["pass"] == "grhsim-partition-skeleton" and
+               diagnostic["kind"] == "error" and
+               diagnostic["message"].startswith(partition.EVENT_TWO_LAYER_MODE + " ")
+               for diagnostic in getattr(error, "diagnostics", ()))
+
+
 def run_case(args):
     source, output = args.input.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -372,7 +379,8 @@ def run_case(args):
         row["success"] = True
     except Exception as error:
         row["error"] = str(error)
-        print(f"{row['case']} {args.model}: {error}", file=sys.stderr, flush=True)
+        if not event_codegen_deferred(error):
+            print(f"{row['case']} {args.model}: {error}", file=sys.stderr, flush=True)
     finally:
         simplify.write_json(output / "timing.json", row)
     return 0 if row["success"] else 1
@@ -588,7 +596,7 @@ def check_entry_frontend(output):
 def add_partition_options(parser):
     parser.add_argument("--fixed-cost", type=int, default=0)
     parser.add_argument("--boundary-cost", type=int)
-    parser.add_argument("--partition-mode", choices=partition.PARTITION_MODES)
+    parser.add_argument("--partition-mode", choices=partition.PARTITION_MODE_CHOICES)
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
@@ -607,7 +615,7 @@ def add_partition_options(parser):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=partition.DEFAULT_CAPACITY)
+    parser.add_argument("--capacity", type=int)
     add_partition_options(parser)
     parser.add_argument("--max-function-ops", type=int, default=64)
     parser.add_argument("--max-tu-functions", type=int, default=32,
@@ -647,6 +655,11 @@ def main():
     for command in (run, hdlbits, traces):
         command.add_argument("--model", choices=MODELS, default="event-staged")
     args = parser.parse_args()
+    event_two_layer = args.partition_mode == partition.EVENT_TWO_LAYER_MODE
+    if args.capacity is None:
+        args.capacity = 1 if event_two_layer else partition.DEFAULT_CAPACITY
+    if event_two_layer and getattr(args, "model", "event-staged") != "event-staged":
+        parser.error("--partition-mode=event-two-layer requires --model=event-staged")
     for name in ("threads", "capacity", "max_function_ops", "max_tu_functions",
                  "max_eval_rounds", "compile_jobs", "case_jobs"):
         if getattr(args, name, 1) < 1:

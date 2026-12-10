@@ -14,7 +14,7 @@ from pathlib import Path
 
 import wolvrix
 
-from grhsim.partition import PARTITION_MODES
+from grhsim.partition import EVENT_TWO_LAYER_MODE, PARTITION_MODE_CHOICES
 from grhsim_flow import (FlowOptions, add_cpp_emit_switches, checked, cpp_emit_switches, emit_cpp,
                          finish_simulation_graph, record_stage_event, run_pass, stage_journal_scope,
                          store_checkpoint)
@@ -184,7 +184,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="fixed cost per event-staged supernode execution (default: 0)")
     parser.add_argument("--event-staged-boundary-cost", type=int,
                         help="partition publication cost in member execution units")
-    parser.add_argument("--event-staged-partition-mode", choices=PARTITION_MODES,
+    parser.add_argument("--event-staged-partition-mode", choices=PARTITION_MODE_CHOICES,
                         help="supernode partition strategy")
     parser.add_argument("--event-staged-partition-profile", type=Path,
                         help="measured execution frequencies for partition experiments")
@@ -388,7 +388,7 @@ def resolve_flat_prefix(path: Path, *, top: str) -> tuple[bool, dict]:
 
 
 def run_event_staged(args) -> int:
-    from grhsim.emit import generate_from_existing_entry
+    from grhsim.emit import event_codegen_deferred, generate_from_existing_entry
     from grhsim.partition import DEFAULT_CAPACITY
 
     flat = Path(args.flat_grh_json).resolve()
@@ -415,7 +415,8 @@ def run_event_staged(args) -> int:
 
     options = argparse.Namespace(
         threads=args.flatten_threads or 4,
-        capacity=args.max_supernode_nodes or DEFAULT_CAPACITY,
+        capacity=args.max_supernode_nodes or (
+            1 if args.event_staged_partition_mode == EVENT_TWO_LAYER_MODE else DEFAULT_CAPACITY),
         fixed_cost=getattr(args, "event_staged_fixed_cost", 0),
         boundary_cost=args.event_staged_boundary_cost,
         partition_mode=args.event_staged_partition_mode,
@@ -439,15 +440,20 @@ def run_event_staged(args) -> int:
         elide_perf_counters=args.event_staged_elide_perf_counters,
         segment_large_supernodes=args.event_staged_segment_large_supernodes,
     )
-    generate_from_existing_entry(
-        source, args.top, output, model, options, frontend=frontend,
-        ingest_threads=ingest_threads,
-        flat_output=flat if args.store_grh_checkpoints and not args.resume_from_flat_grh else None,
-        final_output=final if args.store_grh_checkpoints else None,
-        roundtrip_output=Path(args.roundtrip_json).resolve() if args.roundtrip_verify else None,
-        overwrite=args.overwrite_emit_cpp,
-        checkpoints=args.store_grh_checkpoints,
-    )
+    try:
+        generate_from_existing_entry(
+            source, args.top, output, model, options, frontend=frontend,
+            ingest_threads=ingest_threads,
+            flat_output=flat if args.store_grh_checkpoints and not args.resume_from_flat_grh else None,
+            final_output=final if args.store_grh_checkpoints else None,
+            roundtrip_output=Path(args.roundtrip_json).resolve() if args.roundtrip_verify else None,
+            overwrite=args.overwrite_emit_cpp,
+            checkpoints=args.store_grh_checkpoints,
+        )
+    except RuntimeError as error:
+        if event_codegen_deferred(error):
+            return 1
+        raise
     return 0
 
 

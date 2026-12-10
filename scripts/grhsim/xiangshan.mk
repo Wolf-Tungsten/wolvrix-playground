@@ -20,6 +20,6 @@ generate_grhsim_xiangshan_bench:
 		"$(GRHSIM_XIANGSHAN_BENCH_SOURCES_MANIFEST)" info --sources-manifest "$(GRHSIM_XIANGSHAN_BENCH_SOURCES_MANIFEST)" $(GRHSIM_EVENT_ENTRY_FLAGS) \
 		$(if $(filter-out 0,$(GRHSIM_PARTITION_FIXED_COST)),--event-staged-fixed-cost "$(GRHSIM_PARTITION_FIXED_COST)") \
 		$(if $(GRHSIM_PARTITION_DUPLICATE_EPSILON),--event-staged-duplicate-epsilon "$(GRHSIM_PARTITION_DUPLICATE_EPSILON)") \
-		$(if $(strip $(GRHSIM_EVENT_PARTITION_CAPACITY)),--max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)") --max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)" \
+		--max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)" \
 		--no-store-grh-checkpoints --checkpoint-dir "$(GRHSIM_XIANGSHAN_BENCH_GENERATION_DIR)" \
 		--emit-cpp-dir "$(GRHSIM_XIANGSHAN_BENCH_GENERATION_DIR)/model" >"$(GRHSIM_XIANGSHAN_BENCH_GENERATION_DIR)/run.log" 2>&1

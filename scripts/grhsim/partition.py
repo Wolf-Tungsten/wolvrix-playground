@@ -27,6 +27,7 @@ EVENT_TWO_LAYER_STEPS = ("cones", "coarsen", "merge", "verify-events", "stats")
 DEFAULT_CAPACITY = 12288
 DEFAULT_ACTIVITY_DRIVEN_OUTPUTS = True
 PARTITION_MODES = ("legacy", "equal", "adjacent", "graph", "pack", "semantic")
+PARTITION_MODE_CHOICES = (*PARTITION_MODES, EVENT_TWO_LAYER_MODE)
 
 
 def partition_arguments(capacity, *, fixed_cost=0, boundary_cost=None, partition_mode=None,
@@ -119,8 +120,13 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                     args = [f"-top={top}", f"-threads={threads}"]
                     if in_memory:
                         args.append("-in-memory")
-                    if name == "cones" and activity_driven_outputs:
-                        args.append("-activity-driven-outputs=1")
+                    if name == "cones":
+                        if partition_mode is not None:
+                            args.append(f"-partition-mode={partition_mode}")
+                        if event_two_layer:
+                            args.append(f"-capacity={capacity}")
+                        if activity_driven_outputs:
+                            args.append("-activity-driven-outputs=1")
                     elif name == "merge":
                         args.extend(partition_arguments(
                             capacity, fixed_cost=fixed_cost, boundary_cost=boundary_cost,
@@ -172,7 +178,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                 timing["checkpoint"] = str(output / CHECKPOINT)
             (work / MODEL).replace(output / MODEL)
             if verify_events and not event_two_layer:
-                verify_event_schedule(session, passes, top, threads, verify_events_diagnostic_limit)
+                verify_event_schedule(session, passes, top, threads, verify_events_diagnostic_limit,
+                                      in_memory=in_memory)
             if legacy_verifier_report is not None:
                 write_legacy_verifier_report(session, top, threads, in_memory, legacy_verifier_report)
             timing["success"] = True
@@ -343,10 +350,10 @@ def check_determinism(sources, args):
 def main():
     parser = argparse.ArgumentParser(description="Run and verify the GRHSIM partition passes")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
+    parser.add_argument("--capacity", type=int)
     parser.add_argument("--fixed-cost", type=int, default=0)
     parser.add_argument("--boundary-cost", type=int)
-    parser.add_argument("--partition-mode", choices=(*PARTITION_MODES, EVENT_TWO_LAYER_MODE))
+    parser.add_argument("--partition-mode", choices=PARTITION_MODE_CHOICES)
     parser.add_argument("--partition-profile", type=Path)
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
@@ -393,6 +400,8 @@ def main():
         else:
             command.add_argument("--inputs", type=Path, nargs="+", required=True)
     args = parser.parse_args()
+    if args.capacity is None:
+        args.capacity = 1 if args.partition_mode == EVENT_TWO_LAYER_MODE else DEFAULT_CAPACITY
     if args.threads < 1 or args.capacity < 1:
         parser.error("--threads and --capacity must be positive")
     args.partition_options = {

@@ -110,7 +110,7 @@ else ifneq ($(filter $(LOGPERF_ROUTE),event-staged event),)
 	    --no-roundtrip-verify --no-store-grh-checkpoints --no-inspection-artifacts \
 	    --emit-cpp-dir "$(LOGPERF_MODEL)/model" \
 	    $(if $(filter event-staged,$(LOGPERF_ROUTE)),\
-	        $(GRHSIM_EVENT_ENTRY_FLAGS) --checkpoint-dir "$(LOGPERF_MODEL)" --max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)" \
+	        $(GRHSIM_EVENT_ENTRY_FLAGS) --checkpoint-dir "$(LOGPERF_MODEL)" \
 	        --event-staged-duplicate-epsilon 0 --max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)",\
 	        --simulation-model event --flatten-threads "$(GRHSIM_PIPELINE_THREADS)" $(ROB_FRONTIER_FLAGS))
 	@test -s "$(LOGPERF_MODEL)/model/grhsim_LogPerfEndpoint.hpp"

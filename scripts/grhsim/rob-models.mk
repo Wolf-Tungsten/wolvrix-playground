@@ -87,7 +87,7 @@ rob_model_generate-event-staged: private ROB_EVENT_PACKAGE = $(abspath $(WOLVRIX
 rob_model_generate-event-staged: private ROB_EVENT_FLAGS = $(GRHSIM_EVENT_ENTRY_FLAGS) --checkpoint-dir "$(ROB_EVENT_ROOT)" \
 	$(if $(filter-out 0,$(GRHSIM_PARTITION_FIXED_COST)),--event-staged-fixed-cost "$(GRHSIM_PARTITION_FIXED_COST)") \
 	$(if $(GRHSIM_PARTITION_DUPLICATE_EPSILON),--event-staged-duplicate-epsilon "$(GRHSIM_PARTITION_DUPLICATE_EPSILON)") \
-	$(if $(strip $(GRHSIM_EVENT_PARTITION_CAPACITY)),--max-supernode-nodes "$(GRHSIM_EVENT_PARTITION_CAPACITY)") --max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)" $(ROB_CANDIDATE_FLAGS)
+	--max-round "$(GRHSIM_EVENT_MAX_EVAL_ROUNDS)" $(ROB_CANDIDATE_FLAGS)
 rob_model_generate-event: private ROB_EVENT_ROOT = $(ROB_MODEL_ROOT_event)
 rob_model_generate-event: private ROB_EVENT_PACKAGE = $(abspath $(ROB_FRONTIER_PACKAGE))
 rob_model_generate-event: private ROB_EVENT_FLAGS = --simulation-model event --flatten-threads "$(GRHSIM_PIPELINE_THREADS)" \
