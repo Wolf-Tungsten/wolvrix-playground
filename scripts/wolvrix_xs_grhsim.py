@@ -189,7 +189,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--event-staged-partition-profile", type=Path,
                         help="measured execution frequencies for partition experiments")
     parser.add_argument("--event-staged-event-contract", type=int, choices=(0, 1),
-                        help="enable B1 data contraction")
+                        help="enable B1 data contraction (default: enabled at K > 1 in event-two-layer)")
     parser.add_argument("--event-staged-semantic-ownership-output", type=Path,
                         help="write first-layer Compute ownership in event-two-layer mode")
     parser.add_argument("--event-staged-unbounded-same-source", action="store_true",

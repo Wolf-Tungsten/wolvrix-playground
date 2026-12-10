@@ -601,7 +601,8 @@ def add_partition_options(parser):
     parser.add_argument("--boundary-cost", type=int)
     parser.add_argument("--partition-mode", choices=partition.PARTITION_MODE_CHOICES)
     parser.add_argument("--partition-profile", type=Path)
-    parser.add_argument("--event-contract", type=int, choices=(0, 1), help="enable B1 data contraction")
+    parser.add_argument("--event-contract", type=int, choices=(0, 1),
+                        help="enable B1 data contraction (default: enabled at K > 1 in event-two-layer)")
     parser.add_argument("--unbounded-same-source", action="store_true")
     parser.add_argument("--unbounded-writes", action="store_true")
     parser.add_argument("--exact-wake-sources", action="store_true",
