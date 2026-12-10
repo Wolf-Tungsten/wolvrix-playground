@@ -1955,6 +1955,205 @@ class CleanFlowTests(unittest.TestCase):
             self.assertGreater(summary['mapped_compute_ops'], 0)
             self.assertGreater(summary['mapped_commit_write_ops'], 0)
 
+    def test_sparse_accumulate_bank_roundtrip_and_pgo_hooks(self):
+        """End-to-end verification of sparse accumulate_bank (nonzero bitset + producer supernode
+        row ordering): covers cold zero rows, sparse 0/1 pulsing rows, multi-cycle held nonzero
+        increments across idle producer supernodes, multi-bit variable increments, mid-run clear,
+        on-demand display reads, bit-exact parity vs dense bank, and native PGO probe roundtrip."""
+        import shutil
+        import subprocess
+        from grhsim32_pgo_probe import build_pgo_probe_stage, merge_raw_counts_to_pgo_profile
+
+        frontend = flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend'
+        partition = flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_partition'
+        if not (frontend.is_file() and partition.is_file()):
+            self.skipTest('grhsim32 native tools not built')
+        cxx = flow.compiler()
+        ar = shutil.which('llvm-ar') or shutil.which('ar')
+        objcopy = shutil.which('llvm-objcopy') or shutil.which('objcopy')
+        if not (cxx and ar and objcopy):
+            self.skipTest('C++ compiler / ar / objcopy not available')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sv_lines = [
+                'module AccTop(',
+                '  input logic clock,',
+                '  input logic reset,',
+                '  input logic [7:0] stim,',
+                '  input logic hold_flag,',
+                '  input logic dump_en,',
+                '  output logic [7:0] obs',
+                ');',
+                '  logic [7:0] pipe_r;',
+                '  always_ff @(posedge clock) begin',
+                '    if (reset) pipe_r <= 8\'d0;',
+                '    else pipe_r <= stim ^ 8\'h3c;',
+                '  end',
+                '  assign obs = pipe_r;',
+            ]
+            # 80 64-bit accumulate-bank counters (>= 64 -> 2 uint64_t nonzero words):
+            # - 0..49: always-zero cold counters (never fire)
+            # - 50..69: sparse pulsing 0/1 counters
+            # - 70..75: multi-cycle held nonzero counters driven by hold_flag (idle producer supernode!)
+            # - 76..79: multi-bit variable increment counters (0..7)
+            for i in range(80):
+                sv_lines.append(f'  logic [63:0] cnt_{i};')
+                if i < 50:
+                    cond = f'(stim == 8\'hff) && (pipe_r == 8\'d{i})'
+                    inc_expr = '64\'d1'
+                elif i < 70:
+                    cond = f'(stim[3:0] == 4\'d{i - 50})'
+                    inc_expr = '64\'d1'
+                elif i < 76:
+                    cond = 'hold_flag'
+                    inc_expr = f'64\'d{(i - 69)}'
+                else:
+                    cond = f'((stim[2:0] ^ 3\'d{i - 76}) != 3\'d0)'
+                    inc_expr = f'{{61\'d0, (stim[2:0] ^ 3\'d{i - 76})}}'
+                sv_lines += [
+                    '  always_ff @(posedge clock) begin',
+                    f'    if (reset) cnt_{i} <= 64\'d0;',
+                    f'    else if ({cond}) cnt_{i} <= cnt_{i} + {inc_expr};',
+                    '  end',
+                    f'  always_ff @(posedge clock) if (dump_en) $display("ACC_{i}=%0d", cnt_{i});',
+                ]
+            sv_lines += [
+                'endmodule',
+            ]
+            sv = tdir / 'acc_top.sv'
+            sv.write_text('\n'.join(sv_lines) + '\n')
+            mem_grhb = tdir / 'memory.grhb'
+            subprocess.run([str(frontend), str(mem_grhb), 'AccTop', str(sv)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ig_dir = tdir / 'ig'
+            subprocess.run([str(flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_initial_graph'),
+                            str(mem_grhb), str(ig_dir), 'clock', '--pre-bank-accumulate'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            num_atoms = int((ig_dir / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            # Keep almost all atoms in part 0 so part 0 has >= 64 banked rows, while part 1 exercises repcut!
+            assign_path = tdir / 'assign.txt'
+            assign_lines = ['0'] * num_atoms
+            if num_atoms >= 2:
+                assign_lines[0] = '1'
+            assign_path.write_text('\n'.join(assign_lines) + '\n')
+            k_parts = '2' if num_atoms >= 2 else '1'
+
+            driver_cpp = tdir / 'driver.cpp'
+            driver_cpp.write_text(
+                '#include "grhsim_AccTop.hpp"\n'
+                '#include <cstdio>\n'
+                '#include <cstdint>\n'
+                'int main() {\n'
+                '  GrhSIM_AccTop sim;\n'
+                '  sim.init();\n'
+                '  sim.clock = 0;\n'
+                '  sim.reset = 1;\n'
+                '  sim.stim = 0;\n'
+                '  sim.hold_flag = 0;\n'
+                '  sim.dump_en = 0;\n'
+                '  sim.eval();\n'
+                '  for (int cyc = 0; cyc < 180; ++cyc) {\n'
+                '    const bool rst = (cyc < 3) || (cyc == 60);\n'
+                '    const uint8_t stim = static_cast<uint8_t>((cyc * 5 + 3) & 0x7f);\n'
+                '    // Hold hold_flag=1 across cycles 20..26, 0 across 27..39, 1 across 40..44, 1 across 90..95\n'
+                '    const bool hf = (cyc >= 20 && cyc <= 26) || (cyc >= 40 && cyc <= 44) || (cyc >= 90 && cyc <= 95);\n'
+                '    const bool dmp = (cyc == 15) || (cyc == 30) || (cyc == 59) || (cyc == 62) || (cyc == 100) || (cyc == 179);\n'
+                '    sim.reset = rst ? 1 : 0;\n'
+                '    sim.stim = stim;\n'
+                '    sim.hold_flag = hf ? 1 : 0;\n'
+                '    sim.dump_en = dmp ? 1 : 0;\n'
+                '    sim.clock = 1;\n'
+                '    sim.eval();\n'
+                '    sim.clock = 0;\n'
+                '    sim.eval();\n'
+                '    if (dmp) std::printf("CYC %d obs=%u\\n", cyc, static_cast<unsigned>(sim.obs));\n'
+                '  }\n'
+                '  return 0;\n'
+                '}\n'
+            )
+
+            def _emit_build_run(tag: str, extra_env: dict[str, str], pgo_hooks: bool):
+                st = tdir / tag
+                pkg = st / 'package'
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith(('WOLVRIX_GRHSIM_', 'WOLVRIX_REPCUT_'))}
+                env.update(extra_env)
+                cmd = [
+                    str(partition), 'replay', str(mem_grhb), str(st), k_parts, str(assign_path),
+                    '--emit-package', str(pkg), '--no-store-json',
+                ]
+                if pgo_hooks:
+                    cmd.append('--emit-pgo-probe-hooks')
+                emit_res = subprocess.run(cmd, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                subprocess.run(['make', '-C', str(pkg), '-j4', f'CXX={cxx}', f'AR={ar}',
+                                'CXXFLAGS=-std=c++20 -O1 -pthread'],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                exe = st / 'sim'
+                subprocess.run([cxx, '-std=c++20', '-O1', '-pthread', '-I', str(pkg),
+                                str(driver_cpp), str(pkg / 'libgrhsim_AccTop.a'), '-o', str(exe)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                run_res = subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                return st, pkg, emit_res.stderr, run_res.stdout
+
+            dense_env = {
+                'WOLVRIX_GRHSIM_ACCUMULATE_BANK': '1',
+                'WOLVRIX_GRHSIM_SPARSE_ACCUMULATE_BANK': '0',
+                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
+            }
+            sparse_env = dict(dense_env, WOLVRIX_GRHSIM_SPARSE_ACCUMULATE_BANK='1')
+
+            _, _, _, dense_out = _emit_build_run('dense', dense_env, pgo_hooks=False)
+            sp_stage, sp_pkg, sp_stderr, sp_out = _emit_build_run('sparse', sparse_env, pgo_hooks=True)
+
+            # 1. Bit-exact parity across all 150 cycles including held nonzero, clear, and multi-bit increments!
+            self.assertIn('ACC_0=0', dense_out)
+            self.assertIn('ACC_70=', dense_out)
+            self.assertNotIn('ACC_70=0\n', dense_out.split('CYC 100')[-1])
+            self.assertEqual(sp_out, dense_out)
+
+            # 2. Confirm sparse accumulate nonzero bitset emitted cleanly
+            self.assertIn('[GRHSIM_SPARSE_ACCUMULATE_BANK] enabled=1', sp_stderr)
+            hdr_text = (sp_pkg / 'grhsim_Gpart_0_model.hpp').read_text()
+            self.assertIn('accumulate_nonzero_words_', hdr_text)
+            sched_texts = ''.join(f.read_text() for f in sp_pkg.glob('grhsim_Gpart_0_model_sched_*.cpp'))
+            self.assertIn('__builtin_ctzll(grhsim_acc_m)', sched_texts)
+
+            # 3. Confirm native PGO probe overlay still builds and collects cleanly with sparse accumulate_bank
+            def _build_acc_harness(pstage: Path) -> Path:
+                out_bin = pstage / 'acc_probe'
+                subprocess.run([
+                    cxx, '-std=c++20', '-O1', '-pthread',
+                    '-I', str(pstage / 'package'),
+                    str(driver_cpp), str(pstage / 'package/libgrhsim_AccTop.a'),
+                    '-o', str(out_bin),
+                ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return out_bin
+
+            probe_stage = tdir / 'acc_pgo_probe'
+            built = build_pgo_probe_stage(
+                sp_stage, probe_stage,
+                cxx=cxx, ar=ar, objcopy=objcopy,
+                align_object_fn=lambda _p, _o: None,
+                harness_fn=_build_acc_harness,
+                env=dict(os.environ),
+                jobs=2, num_buckets=1,
+            )
+            raw_dump = tdir / 'acc_raw.bin'
+            subprocess.run([str(built['emu'])], check=True, env=dict(
+                os.environ,
+                WOLVRIX_PGO_RAW_OUT=str(raw_dump),
+                WOLVRIX_PGO_WARMUP_CYCLES='10',
+                WOLVRIX_PGO_SAMPLE_CYCLES='100',
+            ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            summary = merge_raw_counts_to_pgo_profile(
+                [{'label': 'acc', 'raw_path': raw_dump}],
+                built['manifest'],
+                tdir / 'acc_prof.bin',
+            )
+            self.assertEqual(summary['sampled_cycles'], 100)
+            self.assertGreater(summary['mapped_commit_write_ops'], 0)
+
     def test_model_flags_backend_probe_fallback_ladder(self):
         import grhsim_compiler as gc
         gc.model_flags.cache_clear()

@@ -151,18 +151,22 @@ struct CalibrateOptions
 {
     double lambda = 0.05;
     double bankedRowOps = 0.5;
+    bool autoBankedRowOps = true; // empirically calibrate pgoBankedRowOps via joint bounded ridge regression
     bool autoGammaDpic = true;
     double fixedGammaDpic = 1.4;
     double gammaEmp = 0.75; // bounded Stage-1 empirical CPI transfer weight [0.0, 1.0] (auto-damped to 0 on noisy hosts via noiseTrust)
     bool autoCommScale = true; // empirically calibrate pgoRecvCommScale & pgoSendCommScale via joint bounded ridge regression
 };
 
-bool solve3x3(std::array<std::array<double, 3>, 3> A, std::array<double, 3> b, std::array<double, 3> &out)
+template <std::size_t N>
+bool solveLinearSystem(std::array<std::array<double, N>, N> A,
+                       std::array<double, N> b,
+                       std::array<double, N> &out)
 {
-    for (int col = 0; col < 3; ++col)
+    for (std::size_t col = 0; col < N; ++col)
     {
-        int piv = col;
-        for (int r = col + 1; r < 3; ++r)
+        std::size_t piv = col;
+        for (std::size_t r = col + 1; r < N; ++r)
             if (std::abs(A[r][col]) > std::abs(A[piv][col])) piv = r;
         if (std::abs(A[piv][col]) < 1e-18) return false;
         if (piv != col)
@@ -170,21 +174,26 @@ bool solve3x3(std::array<std::array<double, 3>, 3> A, std::array<double, 3> b, s
             std::swap(A[col], A[piv]);
             std::swap(b[col], b[piv]);
         }
-        for (int r = col + 1; r < 3; ++r)
+        for (std::size_t r = col + 1; r < N; ++r)
         {
             const double f = A[r][col] / A[col][col];
-            for (int c = col; c < 3; ++c) A[r][c] -= f * A[col][c];
+            for (std::size_t c = col; c < N; ++c) A[r][c] -= f * A[col][c];
             b[r] -= f * b[col];
         }
     }
-    for (int r = 2; r >= 0; --r)
+    for (std::size_t r = N; r-- > 0;)
     {
         double s = b[r];
-        for (int c = r + 1; c < 3; ++c) s -= A[r][c] * out[c];
+        for (std::size_t c = r + 1; c < N; ++c) s -= A[r][c] * out[c];
         out[r] = s / A[r][r];
         if (!std::isfinite(out[r])) return false;
     }
     return true;
+}
+
+bool solve3x3(std::array<std::array<double, 3>, 3> A, std::array<double, 3> b, std::array<double, 3> &out)
+{
+    return solveLinearSystem<3>(A, b, out);
 }
 
 struct CalibrateStats
@@ -208,6 +217,7 @@ struct CalibrateStats
     bool usedCleanPartTiming = false;
     bool usedCalibratedCommScale = false;
     bool usedRidgeCommRegression = false;
+    bool usedCalibratedBankedOps = false;
     double baseRtlPearsonR = 0.0;
     double dpiTotalMs = 0.0;
     double dpiTotalWorkAdded = 0.0;
@@ -729,8 +739,20 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         sumUpMs += prof.partUpdatePushMs[p];
     }
 
+    double sumBanked = 0.0;
+    for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+    {
+        if (prof.partEvalMs[p] > 0.0)
+            sumBanked += static_cast<double>(pgoSum.parts[p].banked);
+    }
+
+    const bool fitBanked = !pureStaticTest && opts.autoBankedRowOps && sumBanked > 0.0;
     ObjectiveParams zeroDpiCompParams = defaultObjectiveParamsForModel(out);
     zeroDpiCompParams.gammaDpic = 0.0;
+    if (fitBanked)
+    {
+        zeroDpiCompParams.bankedRowOps = 0.0;
+    }
     if (opts.autoCommScale)
     {
         zeroDpiCompParams.pgoRecvCommScale = 0.0;
@@ -740,12 +762,13 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         pgoSum.parts, bundled.words, isolatedCount, zeroDpiCompParams, pgoSum.activeTotalWordUnits);
 
     // 4a. Joint bounded non-negative ridge regression of Stage-1 total non-DPI time
-    //     (rtl_eval_ms + input_apply_ms + update_push_ms) onto [rtlComp, rawRecvComm, rawSendComm].
-    //     Captures BOTH explicit input_apply/update_push cost AND indirect eval-side L2/L3 cache-line
-    //     coherency / dirty-wakeup cost, while yielding pure-compute kappaScaleFactor for direct DPI.
+    //     (rtl_eval_ms + input_apply_ms + update_push_ms) onto [rtlComp, rawRecvComm, rawSendComm, bankedRows].
+    //     Captures explicit input_apply/update_push cost, indirect eval-side L2/L3 cache-line coherency,
+    //     and true empirical accumulate-bank per-row cost (dense or sparse), while yielding pure-compute
+    //     kappaPureScaleFactor for direct DPI calibration.
     constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
     std::vector<double> baseX0, baseYRtl;
-    double sumX0 = 0.0, sumX1 = 0.0, sumX2 = 0.0, sumYRtl = 0.0;
+    double sumX0 = 0.0, sumX1 = 0.0, sumX2 = 0.0, sumX3 = 0.0, sumYRtl = 0.0;
     uint32_t validOrdParts = 0;
     for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
     {
@@ -757,12 +780,14 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
                         + 0.20 * static_cast<double>(pm.unbundledRecvWords);
         const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
+        const double x3 = static_cast<double>(pm.banked);
         const double yRtl = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]);
-        baseX0.push_back(x0);
+        baseX0.push_back(x0 + (fitBanked ? opts.bankedRowOps * x3 : 0.0));
         baseYRtl.push_back(yRtl);
         sumX0 += x0;
         sumX1 += x1;
         sumX2 += x2;
+        sumX3 += x3;
         sumYRtl += yRtl;
         ++validOrdParts;
     }
@@ -779,9 +804,62 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         const double prSend = (sumUpMs > 1e-6 && sumX2 > 1.0)
             ? std::clamp((sumUpMs / sumEvalMs) * (sumX0 / sumX2), 0.10, 1.50)
             : 1.0;
+        const double prBanked = std::clamp(opts.bankedRowOps, 0.05, 6.00);
 
         bool solvedRidge = false;
-        if (validOrdParts >= 8 && sumX1 > 1.0 && sumX2 > 1.0)
+        if (fitBanked && validOrdParts >= 10 && sumX1 > 1.0 && sumX2 > 1.0 && sumX3 > 1.0)
+        {
+            const double kappa0 = sumX0 / sumYRtl;
+            const double alphaRidge = (rBase >= 0.72) ? 0.08 : 0.50;
+            const double alphaRidgeBanked = (rBase >= 0.72) ? 0.10 : 0.50;
+            std::array<std::array<double, 4>, 4> A4{};
+            std::array<double, 4> rhs4{};
+            double ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+            {
+                if (prof.partEvalMs[p] <= 0.0) continue;
+                const auto &pm = pgoSum.parts[p];
+                const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
+                const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
+                const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
+                const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
+                        + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
+                const double x3 = static_cast<double>(pm.banked);
+                const double yU = (std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]) +
+                                   prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) * kappa0;
+                const double xv[4] = {x0, x1, x2, x3};
+                for (std::size_t r = 0; r < 4; ++r)
+                {
+                    rhs4[r] += xv[r] * yU;
+                    for (std::size_t c = 0; c < 4; ++c) A4[r][c] += xv[r] * xv[c];
+                }
+                ss1 += x1 * x1;
+                ss2 += x2 * x2;
+                ss3 += x3 * x3;
+            }
+            A4[1][1] += alphaRidge * ss1;
+            rhs4[1] += alphaRidge * ss1 * prRecv;
+            A4[2][2] += alphaRidge * ss2;
+            rhs4[2] += alphaRidge * ss2 * prSend;
+            A4[3][3] += alphaRidgeBanked * ss3;
+            rhs4[3] += alphaRidgeBanked * ss3 * prBanked;
+
+            std::array<double, 4> beta4{};
+            if (solveLinearSystem<4>(A4, rhs4, beta4) && beta4[0] > 0.30)
+            {
+                const double b0Clamped = std::clamp(beta4[0], 0.55, 1.25);
+                kappaPureScaleFactor = 1.0 / b0Clamped;
+                out.pgoRecvCommScale = std::clamp(beta4[1] / beta4[0], std::max(0.15, prRecv), 1.00);
+                out.pgoSendCommScale = std::clamp(beta4[2] / beta4[0], std::max(0.20, prSend), 2.25);
+                out.pgoBankedRowOps = std::clamp(beta4[3] / beta4[0], 0.05, 6.00);
+                stats.usedCalibratedCommScale = true;
+                stats.usedRidgeCommRegression = true;
+                stats.usedCalibratedBankedOps = true;
+                solvedRidge = true;
+            }
+        }
+        if (!solvedRidge && validOrdParts >= 8 && sumX1 > 1.0 && sumX2 > 1.0)
         {
             const double kappa0 = sumX0 / sumYRtl;
             // Stronger ridge shrinkage when host contention degrades Stage-1 RTL timing correlation
@@ -794,7 +872,8 @@ ModelData calibratePostcutModel(const ModelData &inModel,
             {
                 if (prof.partEvalMs[p] <= 0.0) continue;
                 const auto &pm = pgoSum.parts[p];
-                const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
+                const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p]
+                                + (fitBanked ? opts.bankedRowOps * static_cast<double>(pm.banked) : 0.0);
                 const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
                 const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
                 const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
@@ -840,6 +919,38 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 out.pgoSendCommScale = prSend;
                 stats.usedCalibratedCommScale = true;
             }
+        }
+    }
+    else if (fitBanked && validOrdParts >= 10 && sumX0 > 1.0 && sumX3 > 1.0 && sumYRtl > 1e-3)
+    {
+        const double kappa0 = sumX0 / sumYRtl;
+        const double alphaRidgeBanked = (rBase >= 0.72) ? 0.10 : 0.50;
+        const double prBanked = std::clamp(opts.bankedRowOps, 0.05, 6.00);
+        std::array<std::array<double, 2>, 2> A2{};
+        std::array<double, 2> rhs2{};
+        double ss3 = 0.0;
+        for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+        {
+            if (prof.partEvalMs[p] <= 0.0) continue;
+            const auto &pm = pgoSum.parts[p];
+            const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
+            const double x3 = static_cast<double>(pm.banked);
+            const double yU = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]) * kappa0;
+            A2[0][0] += x0 * x0;
+            A2[0][1] += x0 * x3;
+            A2[1][0] += x3 * x0;
+            A2[1][1] += x3 * x3;
+            rhs2[0] += x0 * yU;
+            rhs2[1] += x3 * yU;
+            ss3 += x3 * x3;
+        }
+        A2[1][1] += alphaRidgeBanked * ss3;
+        rhs2[1] += alphaRidgeBanked * ss3 * prBanked;
+        std::array<double, 2> beta2{};
+        if (solveLinearSystem<2>(A2, rhs2, beta2) && beta2[0] > 0.30)
+        {
+            out.pgoBankedRowOps = std::clamp(beta2[1] / beta2[0], 0.05, 6.00);
+            stats.usedCalibratedBankedOps = true;
         }
     }
     stats.fittedRecvCommScale = out.pgoRecvCommScale;
@@ -1258,6 +1369,7 @@ void writeCalibrationReport(const std::filesystem::path &reportPath,
     os << "  \"pgo_send_comm_scale\": " << pgoModel.pgoSendCommScale << ",\n";
     os << "  \"used_calibrated_comm_scale\": " << (stats.usedCalibratedCommScale ? "true" : "false") << ",\n";
     os << "  \"used_ridge_comm_regression\": " << (stats.usedRidgeCommRegression ? "true" : "false") << ",\n";
+    os << "  \"used_calibrated_banked_ops\": " << (stats.usedCalibratedBankedOps ? "true" : "false") << ",\n";
     os << "  \"base_rtl_pearson_r\": " << stats.baseRtlPearsonR << ",\n";
     os << "  \"used_direct_dpi_timing\": " << (stats.usedDirectDpiTiming ? "true" : "false") << ",\n";
     os << "  \"used_clean_part_timing\": " << (stats.usedCleanPartTiming ? "true" : "false") << ",\n";
@@ -2794,6 +2906,154 @@ int runSelfTest()
                 throw std::runtime_error("self-test failed: kMemoryWritePort commit work did not exceed grouped scalar register write work");
             }
         }
+        // Test 10: 4x4 ridge calibration self-calibrates pgoBankedRowOps for both dense and sparse accumulate banks
+        {
+            constexpr uint32_t kNParts = 15; // part 0 isolated, parts 1..14 ordinary
+            ModelData mBnk;
+            mBnk.atomCount = kNParts;
+            mBnk.atomSinkCount.assign(kNParts, 0u);
+            mBnk.atomBankedCount.assign(kNParts, 0u);
+            mBnk.atomDpicCalls.assign(kNParts, 0u);
+            mBnk.atomDpicOperandBits.assign(kNParts, 0u);
+            mBnk.atomDpicResultBits.assign(kNParts, 0u);
+            mBnk.atomHgrWeights.assign(kNParts, {100, 100, 100, 100, 100, 100});
+            mBnk.ownerOffsets = {0};
+            mBnk.pieceOffsets = {0};
+            mBnk.demandOffsets.push_back(0);
+            OpTableData tabBnk;
+            tabBnk.atomCount = kNParts;
+            tabBnk.demandCount = kNParts - 1;
+            PgoProfileData profBnkDense;
+            profBnkDense.warmupCycles = 1000;
+            profBnkDense.sampledCycles = 4000;
+            profBnkDense.hasCleanPartTiming = true;
+            std::vector<uint32_t> assignBnk(kNParts);
+            for (uint32_t p = 0; p < kNParts; ++p) assignBnk[p] = p;
+
+            // Create synthetic cut values between adjacent ordinary parts so recv/send comm vary independently
+            mBnk.valueReaderOffsets.push_back(0);
+            for (uint32_t p = 1; p < kNParts; ++p)
+            {
+                const uint32_t d = p - 1;
+                mBnk.demandAtoms.push_back(p);
+                mBnk.demandOffsets.push_back(static_cast<uint32_t>(mBnk.demandAtoms.size()));
+                constexpr uint32_t kOpsPerDem = 16u;
+                const uint32_t compOps = kOpsPerDem * (1600u + 400u * ((p * 5u) % 7u));
+                const uint32_t bankedRows = 200u + 700u * ((p * 3u) % 6u);
+                mBnk.atomBankedCount[p] = bankedRows;
+                mBnk.demandStaticFull.push_back(compOps);
+                mBnk.demandFixedRaw0.push_back(compOps);
+                mBnk.demandFixedRaw1.push_back(0u);
+                mBnk.demandFixedLeg0.push_back(compOps / 2u);
+                mBnk.demandFixedLeg1.push_back(0u);
+                mBnk.demandFixedExp0.push_back(static_cast<uint64_t>(compOps) * 32ULL);
+                mBnk.demandFixedExp1.push_back(0ULL);
+
+                // Emit 16 compute ops per demand with realistic emittedStmtQ4 so x0 (~25k..60k)
+                // matches XiangShan partition scale relative to bankedRows (200..3700).
+                const uint16_t stmtQ4 = static_cast<uint16_t>(16u * (2000u + 450u * ((p * 5u) % 7u)));
+                const uint32_t firstOpRec = static_cast<uint32_t>(tabBnk.ops.size());
+                for (uint32_t k = 0; k < kOpsPerDem; ++k)
+                {
+                    OpTableRecord opR{};
+                    opR.opSymHash = fnv1a64("_bnk_op_" + std::to_string(p) + "_" + std::to_string(k));
+                    opR.demandId = d;
+                    opR.condItemIdx = -1;
+                    opR.bodyWork = compOps / kOpsPerDem;
+                    opR.staticPrior = 0.5f;
+                    opR.fixedMask = 1u;
+                    opR.flags = static_cast<uint8_t>(OpPgoClass::kCompute);
+                    opR.staticExpWork = (compOps / kOpsPerDem) * 32u;
+                    tabBnk.ops.push_back(opR);
+                    profBnkDense.opSamples.push_back(MappedOpSample{
+                        .opSymHash = opR.opSymHash,
+                        .minFires = 2000,
+                        .maxFires = 2000,
+                        .isCommitEn = 0,
+                        .copyCount = 1,
+                        .emittedStmtQ4 = stmtQ4,
+                        .sumFires = 2000});
+                }
+
+                const uint32_t dstP = (p % (kNParts - 1)) + 1u;
+                const uint32_t width = 64u * (80u + 40u * (p % 4u));
+                ValueEntry ve{.key = 100ULL + p, .writerAtom = p, .inferredOwner = wolvrix::lib::transform::kRepcutNoAtom, .width = width};
+                mBnk.values.push_back(ve);
+                mBnk.valueReaderAtoms.push_back(dstP);
+                mBnk.valueReaderOffsets.push_back(static_cast<uint32_t>(mBnk.valueReaderAtoms.size()));
+                const uint64_t vHash = fnv1a64("_bnk_val_" + std::to_string(p));
+                ValueTableRecord vr{};
+                vr.valSymHash = vHash;
+                vr.writerOpRec = firstOpRec;
+                vr.readerOffset = 0u;
+                vr.readerCount = 0u;
+                vr.staticTau = 0.25f;
+                tabBnk.values.push_back(vr);
+                profBnkDense.valSliceSamples.push_back(MappedValSliceSample{.valSymHash = vHash, .minFires = 1000u + 200u * (p % 5u)});
+            }
+            tabBnk.valueCount = static_cast<uint32_t>(tabBnk.values.size());
+
+            // Compute exact baseline features and generate noise-free dense (3.2 ops/row) and sparse (0.12 ops/row) timings
+            PgoProfileData profBnkSparse = profBnkDense;
+            CalibrateOptions probeOpts{};
+            probeOpts.autoCommScale = false;
+            probeOpts.autoBankedRowOps = false;
+            probeOpts.bankedRowOps = 0.0;
+            probeOpts.gammaEmp = 0.0;
+            probeOpts.autoGammaDpic = false;
+            probeOpts.fixedGammaDpic = 0.0;
+            const auto mRef = calibratePostcutModel(mBnk, tabBnk, profBnkDense, assignBnk, 1, 256, probeOpts);
+            const auto refSum = evaluateFull(mRef, assignBnk, 1);
+            const auto refCommEval = buildCommunicationEvaluator(mRef);
+            std::map<uint64_t, std::string> refDummyOrigins;
+            for (const auto &v : refCommEval.model().values) refDummyOrigins.emplace(v.key, "all");
+            const auto refBund = grhsim32::cutExposure(refCommEval.evaluate(assignBnk, kMaxParts), 256, refDummyOrigins);
+            ObjectiveParams zp = defaultObjectiveParamsForModel(mRef);
+            zp.bankedRowOps = 0.0;
+            zp.pgoRecvCommScale = 0.0;
+            zp.pgoSendCommScale = 0.0;
+            const auto zsc = computePhaseScores(refSum.parts, refBund.words, 1, zp, refSum.activeTotalWordUnits);
+            constexpr double kScaleMs = 0.05; // 20 units/ms
+            for (uint32_t p = 1; p < kNParts; ++p)
+            {
+                const auto &pm = refSum.parts[p];
+                const double x0 = zsc.load0[p] + zsc.load1[p];
+                const double actR = static_cast<double>(pm.activeRecvWordUnits) / static_cast<double>(kFlipRateScale);
+                const double actS = static_cast<double>(pm.activeSentWordUnits) / static_cast<double>(kFlipRateScale);
+                const double x1 = 10.0 * actR + 1.8 * static_cast<double>(pm.bundledRecvWords) + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                const double x2 = 4.0 * actS + 0.20 * static_cast<double>(pm.uniqueSentWords);
+                const double x3 = static_cast<double>(pm.banked);
+                profBnkDense.partEvalMs[p] = kScaleMs * (x0 + 3.2 * x3);
+                profBnkDense.partInputApplyMs[p] = kScaleMs * (0.6 * x1);
+                profBnkDense.partUpdatePushMs[p] = kScaleMs * (0.5 * x2);
+                profBnkSparse.partEvalMs[p] = kScaleMs * (x0 + 0.12 * x3);
+                profBnkSparse.partInputApplyMs[p] = kScaleMs * (0.6 * x1);
+                profBnkSparse.partUpdatePushMs[p] = kScaleMs * (0.5 * x2);
+            }
+
+            CalibrateOptions fitOpts{};
+            fitOpts.gammaEmp = 0.0;
+            fitOpts.autoGammaDpic = false;
+            fitOpts.fixedGammaDpic = 0.0;
+            fitOpts.autoCommScale = true;
+            fitOpts.autoBankedRowOps = true;
+            fitOpts.bankedRowOps = 0.5;
+            CalibrateStats stDense{}, stSparse{};
+            const auto mDense = calibratePostcutModel(mBnk, tabBnk, profBnkDense, assignBnk, 1, 256, fitOpts, &stDense);
+            const auto mSparse = calibratePostcutModel(mBnk, tabBnk, profBnkSparse, assignBnk, 1, 256, fitOpts, &stSparse);
+            if (!stDense.usedCalibratedBankedOps || mDense.pgoBankedRowOps < 2.2 || mDense.pgoBankedRowOps > 4.0)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: 4x4 ridge did not recover dense bankedRowOps (~3.2), got " +
+                                         std::to_string(mDense.pgoBankedRowOps));
+            }
+            if (!stSparse.usedCalibratedBankedOps || mSparse.pgoBankedRowOps < 0.05 || mSparse.pgoBankedRowOps > 0.35)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: 4x4 ridge did not recover sparse bankedRowOps (~0.12), got " +
+                                         std::to_string(mSparse.pgoBankedRowOps));
+            }
+        }
     }
     std::filesystem::remove_all(tmpDir);
 
@@ -2878,7 +3138,7 @@ int main(int argc, char **argv)
                       << " calibrate <in_postcut_model.bin> <op_table.bin> <pgo_profile.bin>"
                       << " <stage1_assign.txt> <isolated_count> <max_bundle_bits>"
                       << " <out_postcut_model_pgo.bin> <report.json>"
-                      << " [--lambda 0.05] [--banked-ops 0.5] [--gamma-dpic auto|<val>]\n"
+                      << " [--lambda 0.05] [--banked-ops auto|<val>] [--gamma-dpic auto|<val>]\n"
                       << "  " << argv[0]
                       << " reweight-hgr <in_postcut_model_pgo.bin> <out_dir>"
                       << " [--partitions 32] [--epsilon 5/100] [--static-blend 0.45]"
@@ -2906,7 +3166,12 @@ int main(int argc, char **argv)
                 return argv[++i];
             };
             if (arg == "--lambda") opts.lambda = std::stod(needVal());
-            else if (arg == "--banked-ops") opts.bankedRowOps = std::stod(needVal());
+            else if (arg == "--banked-ops")
+            {
+                const std::string v = needVal();
+                if (v == "auto") opts.autoBankedRowOps = true;
+                else { opts.autoBankedRowOps = false; opts.bankedRowOps = std::stod(v); }
+            }
             else if (arg == "--gamma-emp") opts.gammaEmp = std::stod(needVal());
             else if (arg == "--comm-scale")
             {
