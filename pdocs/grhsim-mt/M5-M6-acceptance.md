@@ -44,3 +44,58 @@ P22D 默认保留声明符号，仍允许合并未受保护的状态。冻结香
 默认模型单独复测八次，均通过 100,000 周期 DiffTest。墙钟中位数 21.32 秒，吞吐 **4.69 kcycles/s**，`part_0` 在八次均为最慢分区，求值中位数 95.36 µs。早先 5.24 kcycles/s 模型的 `part_0` 生成源码相同，因此跨批耗时差还需用同轮交替对照确认。[默认模型复测](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-default-benchmark.log)
 
 分区局部的扩大合并可用 `XS_P22D_ARGS='--model-option WOLVRIX_REPCUT_REG_TO_MEM_MERGE_DECLARED=1'` 重现。小型原生重放分别验证了默认保留和带 PGO 标识的显式合并。原生执行计划检查接受固定行写入，并能处理带语义树的 FIRRTL 检查点。[选项回归](../../ptmp/grhsim-mt/M6-reg-to-mem/test-declared-mode-final.log) · [执行计划回归](../../ptmp/grhsim-mt/M6-reg-to-mem/test-schedule-plan.log)
+
+### 固定分区的提交阶段排查
+
+M0 和默认 seed 2 各采样两次，交替运行。按 `cycles:u` 采样周期加权，`part_0` 提交阶段从 M0 的 4.68–6.93 Gcycles 增至 seed 2 的 16.85–19.67 Gcycles，其中有序写口占 4.33–4.67 Gcycles。整机样本中 52.5%–58.7% 落在等待完成 epoch 的自旋指令，整机采样比例受分区间等待时间影响。两对采样的墙钟结果也未给出相同的快慢顺序。[采样数据](../../ptmp/grhsim-mt/M6-profile/)
+
+相邻有序写口共享一次已采样的事件判断，保持 `writerOrder`、逐写口使能和读者激活。固定 seed 2 重放通过 `grh.verify`，`part_0` 的 1,152 个上升沿判断合并为一个。8,035 个翻译单元中有 7 个求值文件变化。交错事件和数组写序回归通过。首次 32 线程整机运行通过 100,000 周期 DiffTest，退休 238,535 条指令。[重放日志](../../ptmp/grhsim-mt/M6-profile/seed2-event-guard-replay.log) · [定向回归](../../ptmp/grhsim-mt/M6-reg-to-mem/ordered-event-focused.log) · [DiffTest](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-event-guard/runs/difftest.log)
+
+三组模型在同一批内轮换运行，每组八次。24 次均使用 32 线程、关闭绑核、通过 100,000 周期 DiffTest，各退休 238,535 条指令。共享事件判断的吞吐在这一批内变化约 −1.0%。[交替测速](../../ptmp/grhsim-mt/M6-profile/event-guard-benchmark.log)
+
+| 模型 | 墙钟中位数（秒） | 吞吐（kcycles/s） | `part_0` 求值中位数（µs） |
+| --- | ---: | ---: | ---: |
+| M0 重跑 | 13.33 | 7.50 | 51.16 |
+| 默认 seed 2 | 16.20 | 6.17 | 66.63 |
+| seed 2，共享有序写口事件判断 | 16.37 | 6.11 | 68.00 |
+
+M0 和 seed 2 的 `part_0` 都使用融合求值，且原子分区固定。每轮扫描的八字节激活组由 70 增至 71。旧模型对 7,033 个标量写口生成了 1,737 个同读者提交组。迁移后普通 `grh.registerWritePort` 隐式使用全掩码，现有 matcher 只识别 `grh.registerWriteMaskPort`，`part_0` 的分组数为零。[原有分组逻辑](../../wolvrix/lib/emit/grhsim_cpp.cpp)
+
+允许隐式全掩码的标量写口进入原有分组后，`part_0` 的 6,860 个写口形成 1,627 组。定向执行计划回归覆盖显式全掩码、隐式全掩码、部分掩码及提交时计算的数据。与共享事件判断的模型交替各跑八次，16 次 DiffTest 全过。墙钟中位数由 20.875 变为 21.28 秒，吞吐由 4.79 变为 4.70 kcycles/s，`part_0` 求值由 89.63 变为 93.25 µs。分组恢复了旧代码生成路径，实测吞吐没有提升。[重放日志](../../ptmp/grhsim-mt/M6-profile/seed2-same-reader-replay.log) · [交替测速](../../ptmp/grhsim-mt/M6-profile/same-reader-benchmark.log)
+
+冷分支布局也接纳隐式全掩码的标量写口。另一个实验利用已采样的事件和读者活动位图决定是否继续求值，从 `part_0` 的六个常规提交批次省去 12,678 处标记写入。该实验的定向仿真覆盖派生时钟在同一次 `eval()` 内传播、边沿只消费一次，以及无事件锁存器触发下一轮求值。[冷分支 DiffTest](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-cold-guards/runs/difftest.log) · [活动位图 DiffTest](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-continuation/runs/difftest.log)
+
+四个模型各运行八次，轮换运行顺序。32 次 100,000 周期 DiffTest 均通过，各退休 238,535 条指令。三个迁移模型均记录 100,058 次分派和 100,046 个融合对。[交替测速和逐轮计时](../../ptmp/grhsim-mt/M6-profile/cold-continuation-benchmark.log)
+
+| 模型 | 墙钟中位数（秒） | 吞吐（kcycles/s） | `part_0` 求值中位数（µs） |
+| --- | ---: | ---: | ---: |
+| M0 重跑 | 13.300 | 7.52 | 51.86 |
+| 同读者分组 | 15.980 | 6.26 | 66.87 |
+| 同读者分组、冷分支提示 | 13.740 | **7.28** | 53.63 |
+| 同读者分组、冷分支提示、活动位图实验 | 14.445 | 6.92 | 58.37 |
+
+该轮冷分支版本的吞吐为 M0 的 96.8%，距正式 7.47 kcycles/s 验收线差 0.19 kcycles/s。活动位图实验结束后撤回。冷分支版本的 Wolvrix 全量回归通过 127/127。[全量回归](../../ptmp/grhsim-mt/M6-profile/test-wolvrix.log)
+
+对共享同一事件的有序数组写口沿用冷分支提示，保持 `writerOrder` 和逐口读者激活。固定 seed 2 的重放只需重新编译 8,035 个翻译单元中的一个，`part_0` 产生 1,152 处数组使能提示。M0、原冷分支版本和增加数组提示的版本各运行八次，24 次均通过 100,000 周期 DiffTest。三个版本的吞吐中位数分别为 7.22、6.83 和 7.04 kcycles/s。数组版本相对同轮原冷分支版本提升 3.1%，达到同轮 M0 的 97.5%。该批次的绝对吞吐仍低于 7.47 kcycles/s。[重放日志](../../ptmp/grhsim-mt/M6-profile/seed2-ordered-cold-replay.log) · [交替测速](../../ptmp/grhsim-mt/M6-profile/ordered-cold-benchmark.log)
+
+第二轮对照验证了按连续 4 或 8 个同事件布尔使能跳过全禁用的写口块。`part_0` 生成 145 个块，覆盖 1,036 个写口；定向测试覆盖混合边沿、全禁用和部分启用的重叠写入。M0、数组提示版本和使能块版本各运行八次，24 次 DiffTest 均通过，吞吐分别为 7.23、7.28 和 7.13 kcycles/s。数组提示版本的 `part_0` 求值为 52.81 µs，使能块版本为 53.79 µs。工作区保留数组提示，撤回使能块实验。[定向回归](../../ptmp/grhsim-mt/M6-profile/ordered-array-block-fixture/candidate-fixture.log) · [交替测速](../../ptmp/grhsim-mt/M6-profile/ordered-blocks-benchmark.log)
+
+保留冷分支提示，单独关闭标量同读者分组再测。M0、当前 seed 2 和关闭分组的模型各运行八次，24 次 100,000 周期 DiffTest 全部通过。吞吐中位数分别为 7.40、7.19 和 7.19 kcycles/s，维持 P22D 的同读者分组设置。[交替测速](../../ptmp/grhsim-mt/M6-profile/cold-no-same-reader-benchmark.log)
+
+### 正式吞吐验收
+
+最终 seed 2 保留标量分组、相邻有序写口共用事件判断和冷分支提示。M0、最终 seed 2 和仅在冻结生成源码中试验的宽写口扫描原型各运行八次。24 次均使用 32 线程、关闭绑核，通过 100,000 周期 NEMU DiffTest。每次退休 238,535 条指令，核内周期为 99,996，结束 PC 为 `0x80000cde`。[交替测速及逐轮计时](../../ptmp/grhsim-mt/M6-profile/ordered-affine/benchmark.log)
+
+| 模型 | 墙钟中位数（秒） | 吞吐（kcycles/s） | `part_0` 求值中位数（µs） |
+| --- | ---: | ---: | ---: |
+| M0 重跑 | 12.915 | 7.743 | 51.276 |
+| 最终 seed 2 | 13.155 | **7.602** | 55.650 |
+| 宽写口扫描原型 | 13.055 | 7.660 | 53.656 |
+
+最终 seed 2 高于 7.47 kcycles/s 的正式验收线，达到同轮 M0 的 98.18%。八次墙钟分别为 17.07、12.79、13.23、13.16、13.01、13.01、13.15、13.55 秒。宽写口扫描原型只改动一个生成的翻译单元，吞吐提高 0.77%，保留为实验产物。[原型记录](../../ptmp/grhsim-mt/M6-profile/agent-analysis.md)
+
+用包含 M7 有序写口拆分的最终发射器重新重放 seed 2，`grh.verify` 通过。将新旧生成包按文件逐字节比较，8,134 个生成文件全部一致，包括 8,035 个 C++ 翻译单元和构建清单。仍有 32 个单元，其中 30 个单次求值，跨单元下降沿边为零。测速包与最终发射器在同一冻结输入和配置下产出相同源码。[最终重放](../../ptmp/grhsim-mt/M6-profile/seed2-final-replay.log)
+
+### HDLBits 原生入口
+
+`make run_hdlbits_grhsim` 通过 `hdlbits-grhsim` 原生程序执行摄入、调度和发射。移除了 Python 的 `Session.emit_grhsim_cpp`。全部 162 项 HDLBits GrhSIM 用例与 9 项 Python 摄入用例通过。DUT 119 开启波形与求值 profiling 后，生成的 C++、头文件、Makefile 和 GRH JSON 与原流程逐字节一致。[完整回归](../../ptmp/grhsim-mt/M6-hdlbits-native/all.log) · [Python 回归](../../ptmp/grhsim-mt/M6-hdlbits-native/python-bindings.log) · [波形与 profiling](../../ptmp/grhsim-mt/M6-hdlbits-native/wave-perf.log)

@@ -425,4 +425,12 @@ SplitNodes 的共享逐样本等价断言位于 `tests/transform/test_f32_split_
 ## 后续衔接
 
 - `firrtl-widths` 和 `firrtl-aggregate` 的小型 GRH 解释器没有 GrhSIM 依赖，继续覆盖原有算术与聚合语义。
+- `transform-grh-passes` 恢复了 M1-B3 清单中的完整数组地址、四态加减乘、两态收窄、形状切片和递归 mux 观察。原四态算术的后端投影项现核对常量分析后的原图和改写图仍精确保留 X。旧转换后的 SemanticTree 不变量与已经删除的转换绑定。[通用变换回归](../../ptmp/grhsim-mt/M6-profile/test-m1-b3-transform-grh-passes.log)
+- `transform-f32-split-unknown-literals` 在 SplitNodes 前、SplitNodes 后和 DCE 后逐位核对 X、Z、0、1，覆盖组合常量、显式状态初值和默认全 X 初值。[四态拆分回归](../../ptmp/grhsim-mt/M7-four-state/f32-split-unknown-literals/tests/test.log)
+- `transform-f33-constant-analysis` 恢复该文件登记的 13 条观察，包括数组写序、越界保持、四态字面量、DCE 和别名改写。[覆盖记录](../../ptmp/grhsim-mt/M7-four-state/f33-agent.md) · [定向回归](../../ptmp/grhsim-mt/M7-four-state/f33-constant-analysis/tests/test.log)
+- FIRRTL 和混合摄入清单中的端口与副作用已逐项核对。带时钟的存储器碰撞用例在新生成模型、原始 GRH 和 JSON 重载图上验证相同读值，GRH 检查还要求精确四态位型。[覆盖审计](../../ptmp/grhsim-mt/M7-four-state/firrtl-coverage.md) · [定向回归](../../ptmp/grhsim-mt/M7-four-state/memory-four-state-final.log)
+- F33 和 F34 中直接摄入 FIRRTL 的四项变换用例通过新后端。内联 GRH 夹具中尚缺的行为观察见源文件对照表。[F33 定向回归](../../ptmp/grhsim-mt/M7-four-state/f33-pipeline/tests/test.log) · [F34 定向回归](../../ptmp/grhsim-mt/M7-four-state/f34-firrtl/tests/test.log) · [剩余覆盖](../../ptmp/grhsim-mt/M7-four-state/f33-f34-audit.md)
+- F32 和单元素状态轴中直接摄入 FIRRTL 的四项用例已恢复行为检查。GRH、XMR、DCE 和其余 F32 条目逐测试族记录了现有覆盖、待补的输出和状态轨迹，以及已退役的转换接口。[F32 和单元素轴](../../ptmp/grhsim-mt/M7-four-state/f32-source-fixtures/tests/test.log) · [SplitNodes 轨迹](../../ptmp/grhsim-mt/M7-four-state/f32-state-writer-demand-retry/split-nodes/tests/test.log) · [审计记录](../../ptmp/grhsim-mt/M7-four-state/remaining-generic-audit.md)
 - M1-B3 删除了仍供纯仿真目标使用的 `grhsim_oracle.hpp` 与旧仿真库源文件。M1-B4 将 `test_firrtl_comb`、`test_firrtl_state`、`test_firrtl_memory`、`test_firrtl_effects`、`test_firrtl_target` 和 `test_ingest_mixed` 改为执行本地检查；原来的 `run.mk` 驱动可从上列原版本恢复。
+
+尚待补齐的通用 GRH 行为回归包括四态数组折叠和 DCE、广义 UsedBits 与 SplitNodes 的原输入矩阵、F33 的状态和分时钟轨迹，以及 F34 的内联别名、模式和公共表达式用例。这些测试保留图结构和变换检查。旧 oracle 的收敛轮次、旧 `converted` 阶段和私有 execution-clone 属性对应已退役接口。[GRH 和 F32 审计](../../ptmp/grhsim-mt/M7-four-state/remaining-generic-audit.md) · [F33/F34 审计](../../ptmp/grhsim-mt/M7-four-state/f33-f34-audit.md)

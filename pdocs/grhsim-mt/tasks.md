@@ -77,8 +77,8 @@
 | --- | --- | --- |
 | M4 | `repcut`、局部 pass 和打包运行时；小设计多分区对拍；[形状状态合并](M4-reg-to-mem.md) | 小设计对拍通过，香山分区内恢复 3,880 组形状状态 |
 | M5 | 原生工具、DiffTest harness、第一阶段及两阶段 PGO；[验收记录](M5-M6-acceptance.md) | SV 第一阶段及最终模型均通过 16,000 周期 DiffTest |
-| M6 | 8 次 100,000 周期 DiffTest；同 M0 对比，并清理文档 | 默认模型复测通过 8/8，4.69 kcycles/s，未达 7.47 kcycles/s |
-| M7 | 语义树与 `combArrayUpdate` 支持；GRHB 扩展；FIRRTL 仿真断言及[香山整机对拍](M7-firrtl-acceptance.md) | 整机 32 线程通过 16,000 周期，单线程通过 100,000 周期，FIRRTL 摄入及冻结模块仿真通过 |
+| M6 | 8 次 100,000 周期 DiffTest；同 M0 对比，并清理文档 | 最终 seed 2 通过 8/8，7.602 kcycles/s，超过 7.47 kcycles/s |
+| M7 | 语义树与 `combArrayUpdate` 支持；GRHB 扩展；FIRRTL 仿真断言及[香山整机对拍](M7-firrtl-acceptance.md) | FIRRTL 两阶段 PGO 和最终 32 线程 100,000 周期 DiffTest 通过；FIRRTL 输入夹具的行为检查已恢复 |
 
 ## 进度记录
 
@@ -168,3 +168,11 @@
 - 2026-12-09 固定非重叠行写入改回普通提交批次，wolvrix 提交 `0adee922`。八次 DiffTest 全过，`part_26` 求值降至 59.49 µs，`part_0` 成为最慢分区。扩大合并的吞吐为 4.19 kcycles/s，低于默认声明保留的 5.24 kcycles/s，默认继续保留声明。[静态行复测](M5-M6-acceptance.md#静态非重叠行写入)
 
 - 2026-12-09 重建默认 seed 2 后八次 DiffTest 全过，吞吐中位数为 4.69 kcycles/s。原始香山 FIRRTL 检查点也已按相同 SHA-256 重建，32 线程 16,000 周期及单线程 100,000 周期结果与 SV 一致。[默认模型测速](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-default-benchmark.log) · [FIRRTL 验收](M7-firrtl-acceptance.md)
+
+- 2026-12-09 固定 seed 2 复测将 `part_0` 的性能差距定位到提交阶段。恢复隐式全掩码写口的冷分支布局后，吞吐由同轮的 6.26 增至 7.28 kcycles/s，`part_0` 求值由 66.87 降至 53.63 µs。四组交替测试的 32 次 DiffTest 全过。HDLBits 已切换到原生入口，通过 162/162。[M6 验收记录](M5-M6-acceptance.md#固定分区的提交阶段排查)
+
+- 2026-12-10 香山 FIRRTL 的生产 P22D 完成 Stage 1、16,000 周期预热与 84,000 周期 PGO 采样、八组 P2 求解和最终编译。发射器把 `part_0` 的 132,068 个有序写口拆成 65 个翻译单元，拆分前后 PGO 映射一致。最终选择容量可行的 seed 4，32 线程通过 100,000 周期 DiffTest，退休 238,535 条指令，结束 PC `0x80000cde`。[M7 验收记录](M7-firrtl-acceptance.md#生产-pgo-流程)
+
+- 2026-12-10 M6 正式测速通过。最终 seed 2 八次均通过 100,000 周期 DiffTest，吞吐为 7.602 kcycles/s，同轮 M0 为 7.743 kcycles/s。宽写口扫描只保留在实验产物中。Wolvrix 有序写口发射与跨文件写序回归提交 `0aab4ad6`，HDLBits 原生入口提交 `87351b1e`。[M6 验收记录](M5-M6-acceptance.md#正式吞吐验收)
+
+- 2026-12-10 恢复 FIRRTL 四态存储器、F32/F33/F34 变换及单元素状态轴的输入夹具。Wolvrix 提交 `f5c131d3`、`46a7eecd`、`901356ec`。内联 GRH 夹具中尚未恢复的通用行为观察已在 M1 清单登记，作为后续回归工作。[FIRRTL 断言及验证](M7-firrtl-acceptance.md#恢复的仿真检查) · [M1 清单](M1-disabled-assertions.md#后续衔接)

@@ -14,12 +14,34 @@ GRHB v3 保存语义树、值与操作的成员关系、语义边界和源绑定
 
 香山 DiffTest 的启动过程先在时钟低电平采样 `reset=0`，再保持时钟低电平驱动 `reset=1`，随后执行原有复位脉冲。低相复位上升沿使异步同步器在首个时钟上升沿前更新。四次直接以 `reset=1` 求值仍触发断言，单次 `0→1` 复位通过启动检查。[对照日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/functional-build/reset-variants/diff-0-4-16.log) · [修正后启动日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/functional-build/reset-variants/diff-1-1-16.log)
 
-DiffTest 提交 `e4708f8b0` 使用同一启动序列。全 `-O3` 模型运行 32 个线程，通过 16,000 周期 CoreMark DiffTest。FIRRTL 与 SV 均退休 6,896 条指令，核内周期数均为 15,996，结束 PC 均为 `0x80000e76`。FIRRTL 验收采用原生初始图、静态 seed 0 求解和分区重放。两阶段 PGO 整机验收覆盖 SV 输入。[FIRRTL 日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/source-reset/diff-16000-32.log) · [SV 日志](../../ptmp/grhsim-mt/M5-driver/logs/capacity-difftest.log)
+DiffTest 提交 `e4708f8b0` 使用同一启动序列。静态 seed 0 的全 `-O3` 模型运行 32 个线程，通过 16,000 周期 CoreMark DiffTest。FIRRTL 与 SV 均退休 6,896 条指令，核内周期数均为 15,996，结束 PC 均为 `0x80000e76`。[FIRRTL 日志](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/source-reset/diff-16000-32.log) · [SV 日志](../../ptmp/grhsim-mt/M5-driver/logs/capacity-difftest.log)
 
 同一 FIRRTL 模型以单线程通过 100,000 周期 CoreMark DiffTest。FIRRTL 与 SV 均退休 238,535 条指令，核内周期均为 99,996，结束 PC 均为 `0x80000cde`。[FIRRTL 长跑](../../ptmp/grhsim-mt/M7-frontend/whole-chip-seed0/source-reset/diff-100000-1.log) · [SV 长跑](../../ptmp/grhsim-mt/M6-reg-to-mem/seed2-disjoint/runs/difftest.log)
 
+## 生产 PGO 流程
+
+生产流程重用已核对 SHA-256 的 FIRRTL 检查点。六轴初始图重新提取出 103,931 个 ASC 节点和 271,639 条超边。Stage 1 选用满足容量约束的 seed 1，km1 为 25,641,946。[生产日志](../../ptmp/grhsim-mt/M7-pgo/logs/full.log) · [Stage 1 seed 选择](../../ptmp/grhsim-mt/M7-pgo/out/postcut-seed-selection.json)
+
+在仓库根目录可用 `make -f ptmp/grhsim-mt/M7-pgo/Makefile full tools="$PWD/ptmp/grhsim-mt/M7-pgo/prebuilt-split"` 续跑同一冻结输入。该 Makefile 的 `verify` 目标核对采样、P2 容量和最终 DiffTest，使用相同的 `tools` 参数。[复现配方](../../ptmp/grhsim-mt/M7-pgo/Makefile)
+
+Stage 1 的 `part_0` 原先把 132,068 个有序写口放在一个 137 MB 的翻译单元里。第二次 `-O3` 编译运行约 24 分钟后仍未生成对象文件。发射器现在为超过 16,384 个有序写口的模型生成每组最多 2,048 个写口的翻译单元，按原顺序调用各组，组内共享相邻写口的采样事件检查。`part_0` 生成 65 组，最大的翻译单元为 6,044,046 字节。拆分前后的 PGO 写口 ID、权重和活动位映射全部一致。Stage 1 的 10,147 个翻译单元完成编译和链接，定向写序和执行计划回归通过 2/2。[编译对比](../../ptmp/grhsim-mt/M7-pgo/logs/resume-compile-launch.log) · [映射对比](../../ptmp/grhsim-mt/M7-pgo/logs/split-emitted-mapping.log) · [缓存记录](../../ptmp/grhsim-mt/M7-pgo/out/stage1/objcache-stats.json) · [定向回归](../../ptmp/grhsim-mt/M7-pgo/logs/split-focused-serial.log)
+
+16,385 个写口的定向夹具在两个翻译单元的交界处安排冲突写入，验证同一求值内两个事件的写序、写使能和读者激活。该夹具随最终发射器通过 Wolvrix 全量 127/127 测试。[全量回归](../../ptmp/grhsim-mt/M7-pgo/logs/test-wolvrix-split-final.log)
+
+32 线程的 PGO 采样先预热 16,000 周期，再采样 84,000 周期，共映射 1,275,706 个操作。带探针与原始模型均通过 100,000 周期 DiffTest，退休 238,535 条指令，结束 PC `0x80000cde`。原始模型的 16,000 周期计时运行也通过，退休 6,896 条指令。校准使用两次原始运行的分区计时差值，直接校准 275,202 个计算操作和 330,133 个写操作。[采样摘要](../../ptmp/grhsim-mt/M7-pgo/out/pgo/probe-summary.json) · [采样 DiffTest](../../ptmp/grhsim-mt/M7-pgo/out/pgo/probe.log) · [校准报告](../../ptmp/grhsim-mt/M7-pgo/out/pgo/calibration-report.json)
+
+P2 的八个重分配均完成，筛选后保留容量可行的 seed 4。最终 Initial 模型完成编译、链接、功能冒烟和完整验收。完整验收再次以 32 路运行 100,000 周期，退休 238,535 条指令，结束 PC `0x80000cde`，主机耗时 70,816 ms，未出现 abort、trap、mismatch 或断言失败。[P2 选择](../../ptmp/grhsim-mt/M7-pgo/out/pgo/p2-seed-selection.json) · [最终 DiffTest](../../ptmp/grhsim-mt/M7-pgo/logs/final-difftest.log) · [最终验收](../../ptmp/grhsim-mt/M7-pgo/logs/verify-final.log) · [检查点校验](../../ptmp/grhsim-mt/M7-pgo/logs/check-checkpoint-final.log)
+
 ## 恢复的仿真检查
 
-Wolvrix 全量通过 127/127，原生 P22D 工具通过 5/5。另行验收了补齐后的 `firrtl-array-update`、`firrtl-semantic-tree` 和 `ingest-mixed`。冻结 Queue2、SRAM、JTAG 和 ClockGate 的生成模型均通过 scoreboard，JTAG 同时核对非法请求的退出码及诊断。[全量日志](../../ptmp/grhsim-mt/M7-integrated/test-wolvrix.log) · [原生工具](../../ptmp/grhsim-mt/M7-integrated/native-tools.log) · [补充测试](../../ptmp/grhsim-mt/M7-firrtl-completion/final-focused.log) · [冻结模块](../../ptmp/grhsim-mt/M7-firrtl-completion/frozen-4.log)
+最终 Wolvrix 提交 `901356ec` 的 `make test_wolvrix` 通过 127/127。原生 P22D 工具通过 5/5。冻结 Queue2、SRAM、JTAG 和 ClockGate 的生成模型均通过 scoreboard，JTAG 同时核对非法请求的退出码及诊断。[全量日志](../../ptmp/grhsim-mt/M7-four-state/test-wolvrix-901356ec.log) · [原生工具](../../ptmp/grhsim-mt/M7-integrated/native-tools.log) · [冻结模块](../../ptmp/grhsim-mt/M7-firrtl-completion/frozen-4.log)
 
-数组的 X/Z 载荷在 GRH 上精确核对，生成模型检查其两态投影及未命中元素。冻结 SRAM 的 `smem` 按当前 FIRRTL lowering 的 `read-under-write=undefined` 规则核对，包括写后新值、掩码及关闭使能时的读取。M1 清单内依赖旧四态 oracle 的通用变换行为检查仍留待迁移。
+数组回归对原始 GRH 和 JSON 重载后的 72 位输出逐 lane 核对。命中元素保留 X 或 Z，其他元素保留原值，越界写入保留整组。异步复位回归沿原始 GRH 的写口事件和 `writerOrder` 核对输出。时钟上升沿写入确定数据，复位独立上升后数据为 X、有效位为 0。生成模型覆盖同一输入序列的两态投影。`firrtl-array-update` 与 `firrtl-state` 均通过。[定向日志](../../ptmp/grhsim-mt/M7-four-state/focused-final.log) · [数组回归](../../wolvrix/tests/ingest/test_firrtl_array_update.cpp) · [异步复位回归](../../wolvrix/tests/ingest/test_firrtl_state.cpp)
+
+四态存储器用例用同一上升沿推进逻辑验证原始和 JSON 重载 GRH。两级延迟读取为 91，碰撞后读取为 37，禁用读取仍为 37。三项 FIRRTL 数组、状态和存储器定向回归通过。[四态回归](../../ptmp/grhsim-mt/M7-four-state/memory-four-state-final.log) · [存储器用例](../../wolvrix/tests/ingest/test_firrtl_memory.cpp)
+
+F33 的 FIRRTL 状态和存储器用例在常量分析前后及 DCE 后运行同一十步轨迹，覆盖有无语义节点、五个输出和动态断言。F34 的三个 FIRRTL 用例核对数组别名、静态状态数组读取共享，以及不同实例的动态索引结果。[F33 回归](../../ptmp/grhsim-mt/M7-four-state/f33-pipeline/tests/test.log) · [F34 回归](../../ptmp/grhsim-mt/M7-four-state/f34-firrtl/tests/test.log)
+
+F32 的 FIRRTL 组合用例在原图及四个变换阶段分别核对 256 组输入。采样数组覆盖使能、边沿、八个 lane 和初值 X。冻结语义节点用例在 SplitNodes 前后、DCE 后及第二次拆分后比较五个端口，包括两路 128 位状态。单元素轴用例核对标量化前后的异步复位和有序写入，以及越界时按策略返回 X 或零。[F32 源夹具及单元素轴](../../ptmp/grhsim-mt/M7-four-state/f32-source-fixtures/tests/test.log) · [SplitNodes 轨迹](../../ptmp/grhsim-mt/M7-four-state/f32-state-writer-demand-retry/split-nodes/tests/test.log)
+
+冻结 SRAM 的 `smem` 按当前 FIRRTL lowering 的 `read-under-write=undefined` 规则核对，包括写后新值、掩码及关闭使能时的读取。[停用清单](M1-disabled-assertions.md)
