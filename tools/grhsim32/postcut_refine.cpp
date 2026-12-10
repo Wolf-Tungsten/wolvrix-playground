@@ -7,6 +7,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -704,7 +705,7 @@ int runSelfTest()
             {{3}, 2},
             {{4}, 2},
             {{5, 6}, 7},
-            {{7}, 31},
+            {{7}, kMaxParts - 1},
             {{2, 3}, 4},
         };
         for (const auto &[grp, dst] : testMoves)
@@ -727,7 +728,7 @@ int runSelfTest()
                     a.staticFull != b.staticFull || a.banked != b.banked || a.dpicOperandBits != b.dpicOperandBits ||
                     a.unbundledSentWords != b.unbundledSentWords || a.unbundledRecvWords != b.unbundledRecvWords ||
                     a.bundledSentWords != b.bundledSentWords || a.bundledRecvWords != b.bundledRecvWords ||
-                    a.uniqueSentWords != b.uniqueSentWords ||
+                    a.uniqueSentWords != b.uniqueSentWords || a.dilutedHgr != b.dilutedHgr ||
                     a.activeSentWordUnits != b.activeSentWordUnits || a.activeRecvWordUnits != b.activeRecvWordUnits)
                 {
                     throw std::runtime_error("self-test partition metrics mismatch on part " + std::to_string(p));
@@ -1206,9 +1207,14 @@ int main(int argc, char **argv)
                         const uint64_t moveStaticCap = (isCoalesce || m.pgoCalibrated) ? capStatic : initQ3Static;
                         const bool activeCommOk =
                             !m.pgoCalibrated || (sAfter.activeTotalWordUnits <= maxActiveCommWordUnits);
+                        // Only the destination gains HGR weight. Preserve the feasible
+                        // PGO solver seed so selection can retain the improved cut.
+                        const bool hgrOk = !m.pgoCalibrated || std::equal(
+                            pDstA.dilutedHgr.begin(), pDstA.dilutedHgr.end(),
+                            beforeSum.hgrCapacities.begin(), std::less_equal<>{});
                         const bool withinCaps =
                             (isCoalesce || isValley[dst] != 0) &&
-                            activeCommOk &&
+                            activeCommOk && hgrOk &&
                             (sAfter.unbundledTotalWords <= maxTotalCommWords) &&
                             (sAfter.bundledTotalWords <= maxBundledCommWords) &&
                             (pSrcA.unbundledSentWords <= capSent) &&
@@ -1270,6 +1276,8 @@ int main(int argc, char **argv)
 
             // Mathematical exactness assertion: verify IncrementalRefiner state matches full scratch evaluation!
             const auto afterExact = evaluateFull(m, ref.assignment(), isolated);
+            if (m.pgoCalibrated && beforeSum.hgrCapacityFeasible && !afterExact.hgrCapacityFeasible)
+                throw std::runtime_error("PGO refinement exceeded solver capacity");
             if (afterExact.unbundledTotalWords != ref.summary().unbundledTotalWords ||
                 afterExact.bundledTotalWords != ref.summary().bundledTotalWords ||
                 afterExact.activeTotalWordUnits != ref.summary().activeTotalWordUnits)

@@ -1074,6 +1074,7 @@ class Pipeline:
                 postcut_fused_barrier=self.postcut_fused_barrier,
                 pgo_calibrated=True,
                 pgo_global_repartition=True,
+                pgo_peak_part=sel_data['seeds'][best]['summary']['max_part_combined'],
                 pgo_profile=str(profile_path),
                 pgo_calibration_report=str(calib_report),
                 pgo_p2_model=str(p2_model),
@@ -1146,7 +1147,22 @@ class Pipeline:
                 replay.append('--pgo-origins')
             if not self.save_partitioned_json:
                 replay.append('--no-store-json')
-            self.run_command(replay, stage / 'replay.log')
+            emit_env = self.env.copy()
+            selection_path = self.out / 'selection.json'
+            if stage.name == 'initial' and selection_path.is_file():
+                selected = read(selection_path)
+                if (selected.get('pgo_global_repartition') and selected.get('postcut_fused_barrier')
+                        and str(labels) == selected.get('retained_assignment')):
+                    peak = selected.get('pgo_peak_part')
+                    # Checkpoints written before the peak was recorded in selection.json.
+                    scores_path = self.out / 'pgo/p2-seed-selection.json'
+                    if peak is None and scores_path.is_file():
+                        scores = read(scores_path)
+                        winner = scores['seeds'][scores['selected_materialized_index']]
+                        peak = winner['summary'].get('max_part_combined')
+                    if peak is not None:
+                        emit_env['WOLVRIX_REPCUT_PGO_PEAK_PART'] = str(peak)
+            self.run_command(replay, stage / 'replay.log', env=emit_env)
             if pgo_origins:
                 origins.touch()
             if self.resume:
