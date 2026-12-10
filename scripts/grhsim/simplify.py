@@ -87,8 +87,10 @@ def run_pass(session, steps, name, design, threads, args, **details):
                     "grhsim-partition-merge": ("partition same activity", "partition activity split",
                                                "partition split shared", "partition expression capacity"),
                     "grhsim-partition-local": ("event local plan:", "event local largest box:"),
+                    "grhsim-partition-shape": ("event shape plan:",),
                     "grhsim-partition-verify-plan": ("event verification summary:",
-                                                     "event local verification:")}.get(name)
+                                                     "event local verification:",
+                                                     "event shape verification:")}.get(name)
         if prefixes:
             for diagnostic in diagnostics:
                 if diagnostic.get("kind") == "info" and diagnostic.get("message", "").startswith(prefixes):
