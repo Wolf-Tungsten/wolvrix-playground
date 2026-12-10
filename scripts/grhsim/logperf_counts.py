@@ -99,14 +99,18 @@ def write_json(path, records):
 
 def summarize_event(model, output):
     with (model / "dynamic-count-nodes.tsv").open(newline="") as source:
-        nodes = list(csv.DictReader(source, delimiter="\t"))
+        reader = csv.DictReader(source, delimiter="\t")
+        type_field = "kind" if "kind" in (reader.fieldnames or ()) else "event"
+        if not {"node", type_field, "operations"}.issubset(reader.fieldnames or ()):
+            raise ValueError("dynamic-count-nodes.tsv must contain node, kind/event, and operations columns")
+        nodes = list(reader)
     start, start_exec, start_changed = read_snapshot(output / "counts.8000.bin", len(nodes), START)
     end, end_exec, end_changed = read_snapshot(output / "counts.latest.bin", len(nodes), END)
     evals, rounds, attempts, transitions, publications = (b - a for a, b in zip(start, end))
     if not (evals == COUNT * 2 and rounds >= evals and 0 <= transitions <= attempts and publications >= 0):
         raise ValueError(f"inconsistent event counter deltas: {start} to {end}")
 
-    columns = ("node", "kind", "members", "executions", "changed", "executed_members")
+    columns = ("node", type_field, "members", "executions", "changed", "executed_members")
     groups = defaultdict(Counter)
     with (output / "nodes.tsv").open("w", newline="") as destination:
         writer = csv.writer(destination, delimiter="\t", lineterminator="\n")
@@ -119,10 +123,10 @@ def summarize_event(model, output):
             members = int(node["operations"])
             if not (members >= 1 and 0 <= changed <= executions):
                 raise ValueError(f"invalid counts for staged node {index}")
-            writer.writerow((index, node["kind"], members, executions, changed, members * executions))
-            for kind in ("all", node["kind"]):
-                groups[kind].update(nodes=1, members=members, executions=executions, changed=changed,
-                                    executed_members=members * executions, unchanged=executions - changed)
+            writer.writerow((index, node[type_field], members, executions, changed, members * executions))
+            for group in ("all", node[type_field]):
+                groups[group].update(nodes=1, members=members, executions=executions, changed=changed,
+                                     executed_members=members * executions, unchanged=executions - changed)
     for row in groups.values():
         for field in ("executions", "changed", "unchanged", "executed_members"):
             row[field + "_per_cycle"] = row[field] / COUNT

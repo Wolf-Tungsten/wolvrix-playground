@@ -14,12 +14,19 @@ logperf_counts_cap = flock -w 120 "$(LOGPERF_R62_LOCK)" env TMPDIR="$(LOGPERF_CO
     --output "$(LOGPERF_COUNTS_OUT)/$(1).resources.json" --
 logperf_counts_note = printf -- '- %s %s\n' "$$(date '+%F %T %Z')" "$(1)" >>"$(LOGPERF_R62_ROUND)/progress.md"
 
-.PHONY: logperf_count_staged_build logperf_count_gsim_build logperf_count_run _logperf_counts_dirs
+.PHONY: logperf_count_staged_build logperf_count_gsim_build logperf_count_run test_logperf_counts_compat _logperf_counts_dirs
 .PHONY: _logperf_count_staged_prepare _logperf_count_gsim_generate _logperf_count_gsim_objects _logperf_count_gsim_tu7
 .PHONY: _logperf_count_link _logperf_count_run
 
 _logperf_counts_dirs:
 	@mkdir -p "$(LOGPERF_COUNTS_ROOT)/tmp" "$(LOGPERF_COUNTS_OUT)/event-staged" "$(LOGPERF_COUNTS_OUT)/gsim"
+
+test_logperf_counts_compat:
+	@mkdir -p "$(REPO_ROOT)/ptmp/firrtl-ingest/F58/rounds/R19"
+	@PYTHONDONTWRITEBYTECODE=1 "$(LOGPERF_PYTHON)" -S -m unittest discover \
+	    -s "$(LOGPERF_SCRIPTS)" -p test_logperf_counts.py \
+	    >"$(REPO_ROOT)/ptmp/firrtl-ingest/F58/rounds/R19/logperf-counts-test.log" 2>&1 || \
+	    { cat "$(REPO_ROOT)/ptmp/firrtl-ingest/F58/rounds/R19/logperf-counts-test.log"; exit 1; }
 
 logperf_count_staged_build: _logperf_counts_dirs
 	+@$(call logperf_counts_cap,staged-generate,300,$(LOGPERF_TASK_MEMORY)) \
