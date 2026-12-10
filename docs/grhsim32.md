@@ -1,14 +1,29 @@
 # XiangShan Wolvrix GrhSIM RepCut build
 
-The current all-RTL P22D entry points are `make xs_grhsim_p22d`,
-`make grhsim32_p22d_plan`, and `make run_xs_grhsim_p22d`. See the
-[migration task record](../pdocs/grhsim-mt/tasks.md) for validation on the
-current XiangShan revision. The P22D preset estimates work for shared equality
-decoders using the supported upper bound. Pass `XS_P22D_FIRRTL_MANIFEST` with
-the prepared FIRRTL source manifest to select mixed FIRRTL input.
+## Current all-RTL workflow
 
-The design notes below describe the December 8
-P22D source branch, including its experimental CModel routes.
+From the repository root with `env.sh` configured, inspect the P22D plan, build
+the simulator, and run it with the matching configuration.
+
+```bash
+source ./env.sh
+make grhsim32_p22d_plan
+make xs_grhsim_p22d
+make run_xs_grhsim_p22d
+```
+
+The P22D preset estimates work for shared equality decoders using the supported
+upper bound. Use `make xs_firrtl_inputs` to prepare a mixed FIRRTL source
+manifest and set `XS_P22D_FIRRTL_MANIFEST` to that manifest when planning,
+building, or rerunning. The acceptance records give the corresponding XiangShan
+input and observed results.
+[Migration task record](../pdocs/grhsim-mt/tasks.md) · [FIRRTL acceptance](../pdocs/grhsim-mt/M7-firrtl-acceptance.md)
+
+## Archived December 8 workflow
+
+The commands, defaults, and measurements below describe the December 8 P22D
+source branch, including its experimental CModel routes.
+[Source checkout `5c32e0c`](https://github.com/Wolf-Tungsten/wolvrix-playground/tree/5c32e0ceb120c9b384295158867b8f2a74552eae) · [Wolvrix `e3f7586`](https://github.com/Wolf-Tungsten/wolvrix/tree/e3f7586ecb0c71ec7e2274fbc560f34a7d8a319d)
 
 From the repository root:
 
@@ -22,7 +37,7 @@ for the default pipeline. No `env.sh`,
 optimization environment variables, previous experiment outputs, partition labels,
 or historical regression executable are required.
 
-## Prerequisites
+### Prerequisites
 
 Use an x86-64 Linux machine with at least 32 available logical CPUs and enough RAM
 for the XiangShan design. The full model needs tens of GB during individual
@@ -48,7 +63,7 @@ not silently reuse that older RTL. This needs the JDK / Scala / mill prerequisit
 [XiangShan's README](../testcase/xiangshan/README.md). The selected XiangShan
 submodule supplies the CoreMark image and NEMU shared library used at the end.
 
-## Experimental ROB writeback metadata
+### Experimental ROB writeback metadata
 
 `XS_ROB_WB_META_MODEL` selects how the single-core DefaultConfig simulator
 updates `Rob.debug_lqIdx`, `debug_sqIdx`, and `debug_exuData`. It defaults to
@@ -59,7 +74,7 @@ for all 320 half-entries through aliases into the committed state. The C++ bound
 passes the 592-bit request vector and returns a 64-bit winner mask (`indexed-wb-v1`)
 driving 95 sparse array write ports. The build records the
 source hashes in `rob-wb-meta/binding.json`.
-[Update function](../tools/rob_wb_meta/writeback.cpp) · [RTL binding](../scripts/xs_rob_wb_meta.py)
+[Archived update function](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/tools/rob_wb_meta/writeback.cpp) · [Archived RTL binding](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/scripts/xs_rob_wb_meta.py)
 
 The ROB and BPU selectors are independent. For the paired experiment use
 
@@ -78,7 +93,7 @@ RTL against the C++ implementation locally, run
 python3 tools/rob_wb_meta/check.py --rtl "$rtl" --output build/rob-wb-check
 ```
 
-## Dispatch issue-queue selection
+### Dispatch issue-queue selection
 
 `XS_DISPATCH_MODEL=cpp` selects the registered eight-slot `uopSelIQ` choice
 in the frozen DefaultConfig. The default is `rtl`. The C++ implementation
@@ -87,9 +102,9 @@ handshake. IQ occupancy, sorting and payload arbitration continue in RTL.
 The native single-thread driver accepts the same setting via `--dispatch-model`.
 The three-arm experiment fixes BPU v2 and binds the archived indexed sparse
 ROB implementation with its original archive hash. Its build script selects
-that specific ROB version. [Three-arm experiment](../pdocs/draft/dispatch-cmodel-20261201.md)
+that specific ROB version. [Three-arm experiment](../pdocs/xs_grhsim32_opt/TNO0014_dispatch_uop_sel_iq_cmodel_20261201.md)
 
-## SSIT valid array
+### SSIT valid array
 
 `XS_SSIT_VALID_MODEL` selects the 1,024-entry, one-bit valid table in the Store
 Set ID Table. The default is `rtl`. Set it to `cpp` for one indexed table per
@@ -108,10 +123,10 @@ The native single-thread driver accepts `--ssit-valid-model rtl|cpp`. The
 RepCut build, plan and run targets all accept the Make variable and select
 separate output directories. The binding checks the bank and table sources
 and records their hashes and the C++ archive hash in `ssit-valid/binding.json`.
-[RTL binding](../scripts/xs_ssit_valid.py) · [C++ table](../tools/ssit_valid/valid_array.cpp) ·
-[Paired node030 wall times with BPU v2 and sparse ROB writeback](../pdocs/draft/ssit-valid-cmodel-20261130.md)
+[Archived RTL binding](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/scripts/xs_ssit_valid.py) · [Archived C++ table](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/tools/ssit_valid/valid_array.cpp) ·
+[Paired node030 wall times with BPU v2 and sparse ROB writeback](../pdocs/xs_grhsim32_opt/TNO0010_ssit_valid_cmodel_20261130.md)
 
-## Simulation BPU
+### Simulation BPU
 
 For single-core `DefaultConfig`, both `make xs_grhsim` and `make xs_grhsim_perf`
 accept `XS_BPU_MODEL=rtl` (default), `rtl-no-probes`, and `cpp`. The two
@@ -124,8 +139,8 @@ port declaration of the frozen `Bpu.sv`, validates its signature and emits the
 pin map and DPI shell. Each archive has a JSON manifest with the handwritten
 sources, compiler flags and hashes. The `cpp` build uses `chisel-cmodel-v2`,
 which combines both rounds of behavioral changes and the RAS predecessor-pointer fix.
-[CModel source guide](../tools/bpu/cmodel/README.md) ·
-[Paired timings against the RAS-only fix and pure RTL](../pdocs/draft/bpu-cmodel-v2-performance-20261127.md)
+[Archived CModel source guide](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/tools/bpu/cmodel/README.md) ·
+[Paired timings against the RAS-only fix and pure RTL](../pdocs/xs_grhsim32_opt/TNO0005_bpu_cmodel_v2_performance_20261127.md)
 
 To compare the direct C++ pin interface with Verilator RTL, run
 
@@ -168,8 +183,8 @@ the CPU and thread count every 0.5 s, and audits resident file and anonymous
 pages about every 5 s. System loader and kernel mappings are reported separately.
 Smoke, seed-0/1 DiffTest traces and warmup precede eight alternating timed
 pairs. The placement rules and the original paired measurements are recorded in
-[TNO0387](../pdocs/grhsim_opt_thj/TNO0387_native_single_thread_slp_local_numa_measurement_20261030.md)
-and [TNO0022](../pdocs/kunminghu_v3_grhsim_merge_20261110/TNO0022_grhsim_cpu96_followup_20261111.md).
+[TNO0387](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/pdocs/grhsim_opt_thj/TNO0387_native_single_thread_slp_local_numa_measurement_20261030.md)
+and [TNO0022](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/pdocs/kunminghu_v3_grhsim_merge_20261110/TNO0022_grhsim_cpu96_followup_20261111.md).
 
 Use `--wait-idle` on a shared node030. The driver waits for both CPU96 and
 its SMT sibling CPU288. During each timed run it compares the emulator's credited
@@ -227,7 +242,7 @@ with `--resume`. The driver keeps completed pairs, archives both sides of an
 interrupted pair, and prepares fresh node-local files and a new warmup for
 the remaining timings. Each new result records the runtime manifest it used.
 
-## Default pipeline
+### Default pipeline
 
 1. Build the current Wolvrix sources and native pipeline tools. Fetch and build
    the pinned Mt-KaHyPar multi-constraint sources with the checked-in fallback patch.
@@ -247,7 +262,7 @@ does not hash or compare intermediate inputs against prior records, and does not
 run an execution-plan validation phase.
 Ordinary compiler/dependency caches are separate from design outputs.
 
-The complete settings are in [config/grhsim32.json](../config/grhsim32.json).
+The complete settings are in the [archived config/grhsim32.json](https://github.com/Wolf-Tungsten/wolvrix-playground/blob/5c32e0ceb120c9b384295158867b8f2a74552eae/config/grhsim32.json).
 This configuration retains the current controlled memory stage: the same three
 XiangShan memories and `row_limit=2`, applied anew to the current Verilog. It is
 not a structural memory-selection experiment. No source/destination partition
@@ -260,7 +275,7 @@ worker threads or enable code-page remapping unless the caller explicitly sets
 those controls. The default flow performs no walltime search or post-run
 repartition; `migration/result.json` records that migration is disabled.
 
-## Performance exploration pipeline
+### Performance exploration pipeline
 
 The same `scripts/grhsim32.py` pipeline has an explicit measurement mode for
 later performance exploration. It keeps the current 32-thread GrhSIM protocol:
@@ -287,7 +302,7 @@ python3 scripts/grhsim32.py --clean --performance \
   --output build/xs/grhsim32-perf
 ```
 
-## Outputs and reruns
+### Outputs and reruns
 
 The default output is `build/xs/grhsim32/`:
 
@@ -327,7 +342,7 @@ Changing the workload's memory names or top module requires a corresponding
 configuration. A different machine using the same XiangShan input uses the
 default configuration without editing it.
 
-## Static initial partition selection
+### Static initial partition selection
 
 The six vertex weight columns describe the RTL compute load. Piece-sharing nets keep their original weights. A directed state or effect-result net gets `min(65535, 1 + floor(bit_width * state_edge_word_scale / 64))`. A writer-free register or latch contributes its possible voting readers to the static net. The assignment evaluator resolves its actual owner using distinct reader-part votes per user and the lowest partition ID on ties. Memory reads follow the existing ownership and co-location rules.
 
@@ -337,7 +352,7 @@ The default selects unit-weight state cuts and minimum km1 among feasible assign
 
 The XiangShan generator emits one print per log entry. To elaborate the historical thousand-entry grouping, set `XS_LOGPERF_PRINTF_GROUP_SIZE=1000` during RTL generation.
 
-## RepCut boundary transfers
+### RepCut boundary transfers
 
 The performance configuration enables receiver input change tracking. The GrhSIM package also tracks changes at the sender. Each sender compares its settled output locally, then publishes each changed value to the receiving partitions. The first evaluation after each `init()` synchronizes every eligible connection, including nonzero initial values. A receiver with aliased ports or multiple writers uses the existing destination-side comparison path.
 
@@ -345,10 +360,10 @@ Set `max_boundary_bundle_bits` in the build configuration to change the physical
 
 For a controlled comparison, set `WOLVRIX_GRHSIM_OUTPUT_DIRTY_TRACKING` to `"0"` or `"1"` under the configuration's `options` key. That switch controls package emission, so the generated simulator must be rebuilt. The raw replay command accepts the cap after the assignment filename.
 
-## Optional RTL critical-path report
+### Optional RTL critical-path report
 
 After a successful clean build, `make xs_wolf_grhsim_repcut_critical_path` creates an
 independent diagnostic package and an interactive RTL/batch report. It leaves
 the default build and production executable alone. See the
-[critical-path analysis and AST rewrite guide](../wolvrix/docs/emit/grhsim-critical-path.md)
+[archived critical-path analysis and AST rewrite guide](https://github.com/Wolf-Tungsten/wolvrix/blob/e3f7586ecb0c71ec7e2274fbc560f34a7d8a319d/docs/emit/grhsim-critical-path.md)
 for sampling, source-mapping limits, page-mode control and validation commands.

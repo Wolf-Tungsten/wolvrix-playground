@@ -26,7 +26,7 @@
 - Do not copy or manually assemble the underlying `cmake`, `ctest`, `pip`, compiler, or linker commands from the examples or build logs. Find and use the corresponding existing `Makefile` target; when none exists, add one before running the workflow.
 - Keep command logs and temporary workflow artifacts under the repository's `ptmp/` directory; do not write task output to `/tmp` or other paths outside the project.
 - HDLBits flow: `make run_hdlbits_test DUT=001` (or `make run_all_hdlbits_tests`) builds the parser, emits SV/JSON, and runs Verilator; needs Verilator in PATH.
-- GrhSIM flows use `make run_hdlbits_grhsim DUT=001` and `make run_all_hdlbits_grhsim_tests` for HDLBits, and `make xs_grhsim_p22d` for threaded XiangShan. Use `make grhsim32_p22d_plan` to inspect the selected stages and set `XS_P22D_FIRRTL_MANIFEST` to select mixed FIRRTL input.
+- `make run_hdlbits_grhsim DUT=001` and `make run_all_hdlbits_grhsim_tests` build and run the native GrhSIM emitter for HDLBits. Use `make xs_grhsim_p22d` for threaded XiangShan, `make grhsim32_p22d_plan` to inspect the selected stages, and `XS_P22D_FIRRTL_MANIFEST` to select mixed FIRRTL input.
 - For Python package setup or script workflows, use the repository's `make py_install` and relevant Makefile target; direct `python3`/`pip` invocation is prohibited for build, test, or install work.
 
 ## Helper Implementation Performance

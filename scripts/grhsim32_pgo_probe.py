@@ -50,6 +50,8 @@ _DPIC_KINDS = frozenset(("grh.dpicCall", "kDpicCall"))
 _ORDERED_WRITES_RE = re.compile(
     r"^void GrhSIM_Gpart_\d+_model::commit_ordered_writes\(\)\n\{.*?^\}", re.M | re.S
 )
+_ORDERED_WRITE_CHUNK_CALL_RE = re.compile(r"^    commit_ordered_writes_chunk_(\d+)\(\);$", re.M)
+_ACTIVE_WORD_RE = re.compile(r"supernode_active_curr_\[(\d+)u\]")
 _PART_TIMING_LOG_RE = re.compile(
     r"\[WOLVI\]\[part-timing\]\s+part=part_(\d+)\s+steps=(\d+)\s+total=([0-9.]+)\s+ms\s+"
     r"avg=[0-9.]+\s+us\s+input_apply=([0-9.]+)\s+us\s+eval=([0-9.]+)\s+us\s+update_push=([0-9.]+)\s+us"
@@ -184,8 +186,12 @@ def _parse_part_worker(args: tuple[str, int]):
     return _parse_and_instrument_partition(Path(args[0]), args[1])
 
 
+def _max_active_word(source: str) -> int:
+    return max((int(match[1]) for match in _ACTIVE_WORD_RE.finditer(source)), default=0)
+
+
 def _parse_and_instrument_partition(package_dir: Path, part: int):
-    """Parse compute supernode bits and instrument commit guards + eval.cpp for one partition."""
+    """Parse compute supernode bits and instrument commit guards for one partition."""
     bit_to_ops: dict[int, list[int]] = {}
     bit_to_op_stmts: dict[int, list[int]] = {}
     bit_to_val_slices: dict[int, list[int]] = {}
@@ -193,9 +199,9 @@ def _parse_and_instrument_partition(package_dir: Path, part: int):
     guard_to_op_stmts: list[list[int]] = []
     dpi_sites: list[int] = []
     instrumented_files: list[tuple[str, str]] = []
-    max_word = 0
     eval_path = package_dir / f"grhsim_Gpart_{part}_model_eval.cpp"
     eval_txt = eval_path.read_text()
+    max_word = _max_active_word(eval_txt)
     batch_calls = re.findall(r"this->eval_compute_batch_\d+\(\);", eval_txt)
     guarded_calls = list(_BATCH_CALL_IF_RE.finditer(eval_txt))
     instrument_at_batch_entry = len(batch_calls) == len(guarded_calls)
@@ -266,11 +272,13 @@ def _parse_and_instrument_partition(package_dir: Path, part: int):
         lambda match: _instrument_commits(match.group(), part, guard_to_ops, guard_to_op_stmts),
         eval_txt,
     )
-
-    for w_str in re.findall(r"supernode_active_curr_\[(\d+)u\]", eval_txt):
-        w_val = int(w_str)
-        if w_val > max_word:
-            max_word = w_val
+    for chunk in _ORDERED_WRITE_CHUNK_CALL_RE.findall(eval_txt):
+        path = package_dir / f"grhsim_Gpart_{part}_model_state_ordered_write_{chunk}.cpp"
+        source = path.read_text()
+        max_word = max(max_word, _max_active_word(source))
+        patched = _instrument_commits(source, part, guard_to_ops, guard_to_op_stmts)
+        if source != patched:
+            instrumented_files.append((path.name, '#include "grhsim_pgo_probe_state.hpp"\n' + patched))
 
     # Pad compute bit array by +16 bytes (128 bits) and align to 64 bits for safe 8-byte active_group indexing
     num_compute_bits = ((max_word + 16) * 8 + 63) & ~63
@@ -585,7 +593,7 @@ def build_pgo_probe_stage(
     jobs: int = 32,
     num_parts: int = 32,
 ) -> dict:
-    """Create a fast overlay probe stage by recompiling only eval.cpp + commit sched + common.cpp."""
+    """Create a probe overlay by recompiling instrumented model and wrapper sources."""
     if probe_stage.exists():
         shutil.rmtree(probe_stage)
     pkg_src = source_stage / "package"

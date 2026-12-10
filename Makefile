@@ -224,6 +224,7 @@ HDLBITS_VERILATOR_PREFIX := Vdut_$(DUT)
 HDLBITS_TB_SOURCES := $(wildcard $(HDLBITS_ROOT)/tb/tb_*.cpp)
 HDLBITS_DUTS := $(sort $(patsubst tb_%,%,$(basename $(notdir $(HDLBITS_TB_SOURCES)))))
 HDLBITS_GRHSIM_BUILD_DIR ?= $(BUILD_DIR)/hdlbits-grhsim
+HDLBITS_GRHSIM_NATIVE := $(abspath $(WOLVRIX_BUILD_DIR))/bin/hdlbits-grhsim
 HDLBITS_GRHSIM_SCRIPT := $(REPO_ROOT)/scripts/wolvrix_hdlbits_grhsim.py
 HDLBITS_GRHSIM_PYTHON = $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
 HDLBITS_GRHTB_SOURCES := $(wildcard $(HDLBITS_ROOT)/grhtb/grhtb_*.cpp)
@@ -2536,14 +2537,19 @@ run_all_hdlbits_tests:
 		$(MAKE) --no-print-directory run_hdlbits_test DUT=$$dut SKIP_PY_INSTALL=1 || exit $$?; \
 	done
 
-.PHONY: run_hdlbits_grhsim run_all_hdlbits_grhsim_tests
+.PHONY: build_hdlbits_grhsim run_hdlbits_grhsim run_all_hdlbits_grhsim_tests
+build_hdlbits_grhsim:
+	@mkdir -p "$(WOLVRIX_TEST_TMP)" "$(WOLVRIX_TEST_CCACHE)"
+	TMPDIR="$(WOLVRIX_TEST_TMP)" CCACHE_DIR="$(WOLVRIX_TEST_CCACHE)" \
+		$(MAKE) --no-print-directory build WOLVRIX_BUILD_TARGETS=hdlbits-grhsim
+
 run_hdlbits_grhsim:
 ifneq ($(strip $(DUT)),)
   ifeq ($(DUT),$(filter $(DUT),$(HDLBITS_GRHSIM_DUTS)))
-	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then \
-		$(MAKE) --no-print-directory py_install || exit $$?; \
+	@if [ "$(SKIP_WOLF_BUILD)" != "1" ]; then \
+		$(MAKE) --no-print-directory build_hdlbits_grhsim || exit $$?; \
 	fi
-	@$(MAKE) --no-print-directory -C "$(HDLBITS_ROOT)" run_grhtb \
+	@HDLBITS_GRHSIM_NATIVE="$(HDLBITS_GRHSIM_NATIVE)" $(MAKE) --no-print-directory -C "$(HDLBITS_ROOT)" run_grhtb \
 		DUT="$(DUT)" PYTHON="$(HDLBITS_GRHSIM_PYTHON)" CC="$(CC)" CXX="$(CXX)" \
 		BUILD_DIR="$(abspath $(HDLBITS_GRHSIM_BUILD_DIR))" \
 		GRHSIM_SCRIPT="$(HDLBITS_GRHSIM_SCRIPT)" \
@@ -2558,12 +2564,12 @@ endif
 
 run_all_hdlbits_grhsim_tests:
 	@test -n "$(HDLBITS_GRHSIM_DUTS)" || { echo "No GrhSIM testbenches in $(HDLBITS_ROOT)/grhtb"; exit 1; }
-	@if [ "$(SKIP_PY_INSTALL)" != "1" ]; then \
-		$(MAKE) --no-print-directory py_install || exit $$?; \
+	@if [ "$(SKIP_WOLF_BUILD)" != "1" ]; then \
+		$(MAKE) --no-print-directory build_hdlbits_grhsim || exit $$?; \
 	fi
 	@for dut in $(HDLBITS_GRHSIM_DUTS); do \
 		echo "==== Running GrhSIM DUT=$$dut ===="; \
-		$(MAKE) --no-print-directory run_hdlbits_grhsim DUT=$$dut SKIP_PY_INSTALL=1 || exit $$?; \
+		$(MAKE) --no-print-directory run_hdlbits_grhsim DUT=$$dut SKIP_WOLF_BUILD=1 || exit $$?; \
 	done
 
 ifneq ($(strip $(SKIP_WOLF_BUILD)),1)
