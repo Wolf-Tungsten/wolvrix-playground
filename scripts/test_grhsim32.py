@@ -1707,6 +1707,254 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(sum(b['cycles'] for b in summary['buckets']), 100)
             self.assertTrue(prof_out.read_bytes().startswith(probe.PGO_PROFILE_MAGIC_V3))
 
+    def test_p0_cold_sink_dirty_and_sparse_commit_roundtrip(self):
+        import shutil
+        import grhsim32_pgo_probe as probe
+
+        artifacts = flow.ROOT / 'wolvrix/build/artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='grhsim32-p0-', dir=artifacts) as temp:
+            root = Path(temp)
+            rtl = root / 'p0_top.sv'
+            sv_lines = [
+                'module P0Top(',
+                '  input bit clock, reset,',
+                '  input bit [7:0] stim,',
+                '  input bit en_small, en_giant, mem_we0, mem_we1,',
+                '  input bit [3:0] mem_waddr0, mem_waddr1, mem_raddr,',
+                '  output bit [31:0] out_hash,',
+                '  output bit [127:0] out_wide,',
+                '  output bit [15:0] out_mem',
+                ');',
+                '  bit [7:0] stage0 [0:15];',
+                '  bit [7:0] stage1 [0:15];',
+                '  bit [127:0] wide_r;',
+                '  bit [7:0] small_r [0:3];',
+                '  bit [7:0] giant_r [0:129];',
+                '  bit [7:0] big_always [0:139];',
+                '  bit [15:0] sram [0:15];',
+                '  bit [15:0] sram_q;',
+                '  wire const_one = 1\'b1;',
+                '  wire cond_bool = (!reset) && ((stim == 8\'h11) || (stim == 8\'h22) || (stim == 8\'h23) || (stim == 8\'h24));',
+                '  wire [31:0] cond_u32 = (!reset && (stim == 8\'h33 || stim == 8\'h44)) ? {20\'d0, stim, 4\'d0} : 32\'d0;',
+                '  wire en_small_int = en_small && !reset;',
+                '  wire en_giant_int = en_giant && !reset;',
+                '  wire we0_int = mem_we0 && !reset;',
+                '  wire we1_int = mem_we1 && !reset;',
+                '  always_ff @(posedge clock) begin',
+                '    if (cond_bool) $display("COLD_BOOL stim=%0d", stim);',
+                '    if (cond_u32 != 32\'d0) $display("COLD_U32 val=%0d", cond_u32);',
+                '  end',
+                '  always_ff @(posedge clock) begin',
+                '    if (reset) begin',
+                '      wide_r <= 128\'h0123_4567_89ab_cdef_fedc_ba98_7654_3210;',
+                '    end else if (const_one) begin',
+                '      if (stim[0]) wide_r <= {wide_r[119:0], stim};',
+                '    end',
+                '  end',
+            ]
+            # 2-stage shift pipeline + always-enabled writes
+            for i in range(16):
+                sv_lines.append(
+                    f'  always_ff @(posedge clock) if (reset) stage0[{i}] <= 8\'d{i}; '
+                    f'else if (stim[1]) stage0[{i}] <= stage0[{i}] + stim + 8\'d{i + 1};'
+                )
+                sv_lines.append(
+                    f'  always_ff @(posedge clock) if (reset) stage1[{i}] <= 8\'d0; '
+                    f'else stage1[{i}] <= stage0[{i}] ^ 8\'h5a;'
+                )
+            # Small dynamic gated group (tests en=0 while data changes, then en=1)
+            for i in range(4):
+                sv_lines.append(
+                    f'  always_ff @(posedge clock) if (reset) small_r[{i}] <= 8\'d{i}; '
+                    f'else if (en_small_int) small_r[{i}] <= stage0[{i}] + 8\'d{i + 3};'
+                )
+            # Giant dynamic gated group (130 regs -> triggers >= 128 sub-chunking)
+            for i in range(130):
+                src = f'stage0[{i % 16}]'
+                hot = 'stim' if i < 8 else '8\'d0'
+                sv_lines.append(
+                    f'  always_ff @(posedge clock) if (reset) giant_r[{i}] <= 8\'d{i & 0xff}; '
+                    f'else if (en_giant_int) giant_r[{i}] <= {src} + {hot} + 8\'d{i & 0xff};'
+                )
+            # 140 always-enabled registers under const_one (triggers >= 128 commit helper splitting)
+            for i in range(140):
+                sv_lines.append(
+                    f'  always_ff @(posedge clock) if (reset) big_always[{i}] <= 8\'d{i & 0xff}; '
+                    f'else if (const_one) big_always[{i}] <= stage1[{i % 16}] + 8\'d{i & 0xff};'
+                )
+            # Dual-port SRAM (tests en_only memory writes + exact write-after-write order)
+            sv_lines += [
+                '  always_ff @(posedge clock) begin',
+                '    if (we0_int) sram[mem_waddr0] <= {8\'h10, stim};',
+                '    if (we1_int) sram[mem_waddr1] <= {8\'h20, stim ^ 8\'hff};',
+                '    sram_q <= sram[mem_raddr];',
+                '  end',
+                '  wire [31:0] fold_big = {big_always[0] ^ big_always[70] ^ big_always[139], '
+                'giant_r[0] ^ giant_r[64] ^ giant_r[129], '
+                'small_r[0] ^ small_r[3] ^ stage1[7], '
+                'stage0[3] ^ stage1[15]};',
+                '  assign out_hash = fold_big;',
+                '  assign out_wide = wide_r;',
+                '  assign out_mem = sram_q;',
+                'endmodule',
+            ]
+            rtl.write_text('\n'.join(sv_lines) + '\n')
+            mem_grhb = root / 'memory.grhb'
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_frontend',
+                            mem_grhb, 'P0Top', rtl], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ig_dir = root / 'ig'
+            subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_initial_graph',
+                            mem_grhb, ig_dir, 'clock'], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            num_atoms = int((ig_dir / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            assign_path = root / 'assign2.txt'
+            assign_path.write_text('\n'.join(str(i % 2) for i in range(num_atoms)) + '\n')
+
+            driver_cpp = root / 'p0_driver.cpp'
+            driver_cpp.write_text(
+                '#include <cstdio>\n'
+                '#include <cstdint>\n'
+                '#include "grhsim_P0Top.hpp"\n'
+                'int main() {\n'
+                '  GrhSIM_P0Top dut;\n'
+                '  dut.init();\n'
+                '  dut.reset = 1; dut.stim = 0; dut.en_small = 0; dut.en_giant = 0;\n'
+                '  dut.mem_we0 = 0; dut.mem_we1 = 0; dut.mem_waddr0 = 0; dut.mem_waddr1 = 0; dut.mem_raddr = 0;\n'
+                '  for (int i = 0; i < 4; ++i) {\n'
+                '    dut.clock = 0; dut.eval();\n'
+                '    dut.clock = 1; dut.eval();\n'
+                '  }\n'
+                '  dut.reset = 0;\n'
+                '  const std::uint8_t special[10] = {0x00, 0x11, 0x00, 0x22, 0x23, 0x24, 0x00, 0x33, 0x44, 0x11};\n'
+                '  for (int c = 0; c < 180; ++c) {\n'
+                '    if (c >= 20 && c < 30) dut.stim = special[c - 20];\n'
+                '    else if (c == 60) dut.stim = 0x11;\n'
+                '    else if (c == 70) dut.stim = 0x33;\n'
+                '    else dut.stim = static_cast<std::uint8_t>((c % 11 == 0) ? ((c * 5 + 3) & 0xff) : 0x00);\n'
+                '    // Change stage0 while en_small=0, then assert en_small while stage0 is quiet!\n'
+                '    dut.en_small = (c == 14 || c == 15 || c == 16 || c == 55 || (c % 17 == 0)) ? 1 : 0;\n'
+                '    dut.en_giant = (c == 12 || c == 13 || c == 40 || c == 80 || (c % 23 == 0)) ? 1 : 0;\n'
+                '    // Dual-port same-address collision on c % 9 == 0; single-port otherwise\n'
+                '    dut.mem_we0 = (c % 3 == 0) ? 1 : 0;\n'
+                '    dut.mem_we1 = (c % 5 == 0 || c % 9 == 0) ? 1 : 0;\n'
+                '    dut.mem_waddr0 = static_cast<std::uint8_t>(c & 0xf);\n'
+                '    dut.mem_waddr1 = static_cast<std::uint8_t>((c % 9 == 0) ? (c & 0xf) : ((c + 5) & 0xf));\n'
+                '    dut.mem_raddr = static_cast<std::uint8_t>((c - 1) & 0xf);\n'
+                '    dut.clock = 0; dut.eval();\n'
+                '    dut.clock = 1; dut.eval();\n'
+                '    std::printf("C=%d H=%08x W=%016llx:%016llx M=%04x\\n",\n'
+                '                c, static_cast<unsigned>(dut.out_hash),\n'
+                '                static_cast<unsigned long long>(dut.out_wide[1]),\n'
+                '                static_cast<unsigned long long>(dut.out_wide[0]),\n'
+                '                static_cast<unsigned>(dut.out_mem));\n'
+                '  }\n'
+                '  return 0;\n'
+                '}\n'
+            )
+
+            cxx = flow.compiler()
+            ar = shutil.which('llvm-ar') or shutil.which('ar') or 'ar'
+
+            def _emit_build_run(tag: str, extra_env: dict, pgo_hooks: bool = False):
+                st = root / tag
+                pkg = st / 'package'
+                env = dict(os.environ, **extra_env)
+                cmd = [flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_partition',
+                       'replay', mem_grhb, st, '2', assign_path,
+                       '--emit-package', pkg, '--no-store-json']
+                if pgo_hooks:
+                    cmd.append('--emit-pgo-probe-hooks')
+                emit_res = subprocess.run(cmd, env=env, check=True,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                subprocess.run(['make', '-C', str(pkg), '-j4', f'CXX={cxx}', f'AR={ar}',
+                                'CXXFLAGS=-std=c++20 -O1 -pthread'],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                out_bin = st / 'run_p0'
+                subprocess.run([cxx, '-std=c++20', '-O1', '-pthread',
+                                '-I', str(pkg), str(driver_cpp),
+                                str(pkg / 'libgrhsim_P0Top.a'), '-o', str(out_bin)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                run_res = subprocess.run([str(out_bin)], check=True,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                return st, pkg, emit_res.stderr, run_res.stdout
+
+            base_env = {
+                'WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS': '1',
+                'WOLVRIX_GRHSIM_COLD_SINK_DIRTY': '0',
+                'WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY': '0',
+                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
+                'WOLVRIX_REPCUT_INPUT_SUMMARY': '1',
+            }
+            p0_env = dict(base_env,
+                          WOLVRIX_GRHSIM_COLD_SINK_DIRTY='1',
+                          WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY='1')
+
+            _, _, _, base_out = _emit_build_run('base', base_env, pgo_hooks=False)
+            p0_stage, p0_pkg, p0_stderr, p0_out = _emit_build_run('p0', p0_env, pgo_hooks=True)
+
+            # 1. Bit-exact parity across all 180 cycles + all cold $display events!
+            self.assertIn('COLD_BOOL stim=17', base_out)
+            self.assertIn('COLD_BOOL stim=34', base_out)
+            self.assertIn('COLD_BOOL stim=35', base_out)
+            self.assertIn('COLD_BOOL stim=36', base_out)
+            self.assertIn('COLD_U32 val=816', base_out)
+            self.assertIn('COLD_U32 val=1088', base_out)
+            self.assertEqual(p0_out, base_out)
+
+            # 2. Confirm P0-A dirty cold-sink dispatch & P0-B sparse commit + split helpers fired!
+            self.assertIn('[GRHSIM_COLD_SINK_DIRTY] enabled=1', p0_stderr)
+            self.assertIn('[GRHSIM_SPARSE_COMMIT_DIRTY] enabled=1', p0_stderr)
+            helper_files = list(p0_pkg.glob('*_sched_commit_helper_*.cpp'))
+            self.assertGreater(len(helper_files), 0)
+            cold_files = list(p0_pkg.glob('*_cold_sinks_0.cpp'))
+            self.assertGreater(len(cold_files), 0)
+            self.assertTrue(any('dispatch_cold_event_sinks_ev0_' in f.read_text() for f in cold_files))
+
+            # 3. Confirm native PGO probe overlay works seamlessly with split commit helper TUs!
+            def _build_p0_harness(pstage: Path) -> Path:
+                out_bin = pstage / 'p0_probe'
+                subprocess.run([
+                    cxx, '-std=c++20', '-O1', '-pthread',
+                    '-I', str(pstage / 'package'),
+                    str(driver_cpp), str(pstage / 'package/libgrhsim_P0Top.a'),
+                    '-o', str(out_bin),
+                ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return out_bin
+
+            probe_stage = root / 'p0_pgo_probe'
+            built = probe.build_pgo_probe_stage(
+                p0_stage,
+                probe_stage,
+                cxx=cxx,
+                ar=ar,
+                objcopy='true',
+                align_object_fn=lambda _obj, _oc: None,
+                harness_fn=_build_p0_harness,
+                env=dict(os.environ),
+                jobs=4,
+                num_buckets=4,
+            )
+            raw_dump = root / 'p0_raw.bin'
+            subprocess.run(
+                [str(built['emu'])],
+                env=dict(os.environ,
+                         WOLVRIX_PGO_RAW_OUT=str(raw_dump),
+                         WOLVRIX_PGO_WARMUP_CYCLES='10',
+                         WOLVRIX_PGO_SAMPLE_CYCLES='100'),
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            prof_out = root / 'p0_profile.bin'
+            summary = probe.merge_raw_counts_to_pgo_profile(
+                [{'label': 'p0', 'raw_path': raw_dump}],
+                built['manifest'],
+                prof_out,
+            )
+            self.assertEqual(summary['sampled_cycles'], 100)
+            self.assertGreater(summary['mapped_compute_ops'], 0)
+            self.assertGreater(summary['mapped_commit_write_ops'], 0)
+
     def test_model_flags_backend_probe_fallback_ladder(self):
         import grhsim_compiler as gc
         gc.model_flags.cache_clear()
