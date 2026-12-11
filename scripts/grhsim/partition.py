@@ -114,12 +114,12 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
             if replay or not top:
                 top = session.graph_metadata(design=simplify.DESIGN, top=top)["symbol"]
             timing["top"] = top
-            if partition_mode not in ("pack", EVENT_TWO_LAYER_MODE):
+            guide_source = os.environ.get("GRHSIM_GUIDE_SOURCE")
+            sample_prefix = os.environ.get("GRHSIM_GUIDE_SAMPLE_PREFIX")
+            if partition_mode != "pack" and (not event_two_layer or guide_source or sample_prefix):
                 guide_args = [f"-top={top}"]
-                guide_source = os.environ.get("GRHSIM_GUIDE_SOURCE")
                 if guide_source:
                     guide_args.append(f"-source={guide_source}")
-                sample_prefix = os.environ.get("GRHSIM_GUIDE_SAMPLE_PREFIX")
                 if sample_prefix:
                     guide_args.append(f"-sample-signatures={Path(sample_prefix).resolve()}")
                 simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args)

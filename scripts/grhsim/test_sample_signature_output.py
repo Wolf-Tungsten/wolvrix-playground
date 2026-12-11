@@ -51,7 +51,7 @@ def compare_outputs(serial, parallel):
         ".signatures.windows.tsv",
     )
     activity_suffixes = tuple(
-        f".{name}{suffix}" for name in ("need", "tru") for suffix in suffixes[3:]
+        f".{name}{suffix}" for name in ("need", "tru", "state") for suffix in suffixes[3:]
     )
     for suffix in suffixes + activity_suffixes:
         left = Path(f"{serial_prefix}{suffix}").read_bytes()
@@ -69,6 +69,8 @@ def compare_outputs(serial, parallel):
         "need": {"o:6": "001010001010", "o:9": "000000000000", "o:10": "001010001010",
                  "o:12": "011111011111"},
         "tru": {"v:3": None, "v:4": "110011110011", "v:11": "010101010101"},
+        "state": {"o:1": "010001010001", "o:3": "000001010001", "o:5": "010001010001",
+                  "o:13": None},
     }
     for name, expected in activity_expected.items():
         for key, bits in expected.items():
