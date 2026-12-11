@@ -178,6 +178,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--simulation-model", choices=("single-clock", "event", "event-staged"),
                         help="select the FIRRTL execution model; checkpoints retain their model")
     parser.add_argument("--event-staged-max-function-ops", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--event-staged-segment-max-ops", type=int, default=argparse.SUPPRESS,
+                        help="maximum operations per event-two-layer supernode segment")
     parser.add_argument("--event-staged-max-tu-functions", type=int, default=argparse.SUPPRESS,
                         help="limit functions or activity tables per translation unit in the skeleton plan")
     parser.add_argument("--event-staged-fixed-cost", type=int, default=argparse.SUPPRESS,
@@ -253,7 +255,8 @@ def parse_args(argv=None) -> argparse.Namespace:
             parser.error("--emit-waveform requires event or single-clock")
         if args.dump_pre_simplify_json or args.dump_post_conversion_json or args.dump_pre_partition_json:
             parser.error("Legacy pass checkpoint dump switches require event or single-clock")
-        for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions"):
+        for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions",
+                     "event_staged_segment_max_ops"):
             if hasattr(args, name) and not 1 <= getattr(args, name) <= 2147483647:
                 parser.error(f"--{name.replace('_', '-')} must be a positive int32")
         if getattr(args, "event_staged_fixed_cost", 0) < 0:
@@ -295,7 +298,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--event-staged-dispatch requires --simulation-model=event-staged")
     elif args.event_staged_round_continuation is not None:
         parser.error("--event-staged-round-continuation requires --simulation-model=event-staged")
-    elif any(hasattr(args, name) for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions")):
+    elif any(hasattr(args, name) for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions",
+                                               "event_staged_segment_max_ops")):
         parser.error("--event-staged-max-* switches require --simulation-model=event-staged")
     if args.sources_manifest and args.dump_pre_simplify_json:
         parser.error("--dump-pre-simplify-json is only supported by the SV route; "
@@ -450,6 +454,7 @@ def run_event_staged(args) -> int:
         activity_word_registers=args.event_staged_activity_word_registers,
         elide_perf_counters=args.event_staged_elide_perf_counters,
         segment_large_supernodes=args.event_staged_segment_large_supernodes,
+        segment_max_ops=getattr(args, "event_staged_segment_max_ops", None),
     )
     try:
         generate_from_existing_entry(

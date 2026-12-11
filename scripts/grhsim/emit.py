@@ -62,6 +62,9 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                              f"-max-eval-rounds={args.max_eval_rounds}"],
                 "emit": [f"-output={model_dir}"],
             }
+            segment_max_ops = getattr(args, "segment_max_ops", None)
+            if segment_max_ops is not None:
+                options["shape"].append(f"-segment-max-ops={segment_max_ops}")
             if getattr(args, "dynamic_counts", False):
                 for name in ("shape", "skeleton", "emit"):
                     options[name].append("-dynamic-counts=1")
@@ -395,6 +398,9 @@ def run_worker(args, case, source, output, capacity, *, kind, top):
                "--max-function-ops", str(args.max_function_ops), "--max-tu-functions", str(args.max_tu_functions),
                "--max-eval-rounds", str(args.max_eval_rounds), "--cxx", args.cxx,
                f"--cxxflags={args.cxxflags}", "--compile-jobs", str(args.compile_jobs)]
+    segment_max_ops = getattr(args, "segment_max_ops", None)
+    if segment_max_ops is not None:
+        command.extend(["--segment-max-ops", str(segment_max_ops)])
     if args.dynamic_counts:
         command.append("--dynamic-counts")
     if args.model == "event-staged":
@@ -623,6 +629,8 @@ def main():
     parser.add_argument("--capacity", type=int)
     add_partition_options(parser)
     parser.add_argument("--max-function-ops", type=int, default=64)
+    parser.add_argument("--segment-max-ops", type=int,
+                        help="maximum operations per event-two-layer supernode segment")
     parser.add_argument("--max-tu-functions", type=int, default=32,
                         help="limit functions or activity tables per translation unit in the skeleton plan")
     parser.add_argument("--max-eval-rounds", type=int, default=256)
@@ -675,6 +683,8 @@ def main():
                  "max_eval_rounds", "compile_jobs", "case_jobs"):
         if getattr(args, name, 1) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.segment_max_ops is not None and args.segment_max_ops < 1:
+        parser.error("--segment-max-ops must be positive")
     if args.command == "hdlbits" and (len(set(args.duts)) != len(args.duts) or
                                        any(len(dut) != 3 or not dut.isascii() or not dut.isdecimal()
                                            for dut in args.duts)):
