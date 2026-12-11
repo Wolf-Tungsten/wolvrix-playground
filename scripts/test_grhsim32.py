@@ -1500,6 +1500,12 @@ class CleanFlowTests(unittest.TestCase):
             sel_meta2 = flow.read(p2_out / 'selection.json')
             self.assertTrue(sel_meta2['pgo_calibrated'])
             self.assertTrue(sel_meta2['pgo_global_repartition'])
+            self.assertFalse(sel_meta2['pgo_release_isolation'])
+            self.assertEqual(sel_meta2['ccx_groups'], 4)
+            ccx_rep = flow.read(Path(sel_meta2['ccx_cluster_report']))
+            self.assertEqual(ccx_rep['groups'], 4)
+            self.assertEqual(ccx_rep['host_lane'], 9)
+            self.assertEqual(sorted(ccx_rep['old_to_new']), list(range(32)))
             self.assertEqual(sel_meta2['pgo_p2_seeds'], 4)
             self.assertEqual(len(sel_meta2['p2_attempts']), 4)
 

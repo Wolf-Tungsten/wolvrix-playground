@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1252,6 +1253,269 @@ inline void writeSummaryJson(std::ostream &os,
     os << "}";
 }
 
+struct CcxClusterResult
+{
+    uint32_t groups = 4;
+    uint32_t groupSize = 8;
+    uint32_t hostLane = 9;
+    uint32_t hostLaneOrigPart = 0;
+    double totalActiveComm = 0.0;
+    double totalStaticComm = 0.0;
+    double intraActiveBefore = 0.0;
+    double intraActiveAfter = 0.0;
+    double intraStaticBefore = 0.0;
+    double intraStaticAfter = 0.0;
+    std::array<uint32_t, kMaxParts> oldToNew{};
+    std::array<uint32_t, kMaxParts> newToOld{};
+};
+
+CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
+                                         std::span<const uint32_t> assign,
+                                         uint32_t groups,
+                                         uint32_t hostLane)
+{
+    if (groups < 2 || kMaxParts % groups != 0)
+        throw std::runtime_error("cluster-ccx groups must divide 32 and be >= 2");
+    if (hostLane >= kMaxParts)
+        throw std::runtime_error("cluster-ccx host-lane out of range [0..31]");
+
+    const uint32_t groupSize = kMaxParts / groups;
+    const auto sum = evaluateFull(m, assign, /*isolatedCount=*/0u);
+    const auto objParams = defaultObjectiveParamsForModel(m);
+    const auto ps = computePhaseScores(
+        sum.parts, sum.bundledTotalWords, /*isolatedCount=*/0u, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
+    std::array<double, kMaxParts> partLoad{};
+    for (uint32_t p = 0; p < kMaxParts; ++p)
+        partLoad[p] = ps.load0[p] + ps.load1[p];
+
+    // Resolve inferred owners identically to evaluateFull
+    std::vector<uint32_t> infPart(m.inferredOwners.size(), 0u);
+    for (std::size_t idx = 0; idx < m.inferredOwners.size(); ++idx)
+    {
+        std::array<uint32_t, kMaxParts> votes{};
+        for (const auto &ua : m.inferredOwners[idx].userAtoms)
+        {
+            uint32_t pmask = 0u;
+            for (uint32_t a : ua) pmask |= (1u << assign[a]);
+            while (pmask)
+            {
+                const uint32_t p = static_cast<uint32_t>(__builtin_ctz(pmask));
+                pmask &= (pmask - 1u);
+                ++votes[p];
+            }
+        }
+        uint32_t best = 0u;
+        for (uint32_t p = 1; p < kMaxParts; ++p)
+            if (votes[p] > votes[best]) best = p;
+        infPart[idx] = best;
+    }
+
+    double actW[kMaxParts][kMaxParts]{};
+    double statW[kMaxParts][kMaxParts]{};
+    double optW[kMaxParts][kMaxParts]{};
+    double totalAct = 0.0, totalStat = 0.0;
+    for (uint32_t v = 0; v < m.valueCount(); ++v)
+    {
+        const auto &ve = m.values[v];
+        const uint32_t wp = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                                ? assign[ve.writerAtom]
+                                : infPart.at(ve.inferredOwner);
+        const double words = static_cast<double>((ve.width + 63u) / 64u);
+        const double tau = (v < m.valueFlipRateQ.size())
+                               ? (static_cast<double>(m.valueFlipRateQ[v]) / static_cast<double>(kFlipRateScale))
+                               : 0.25;
+        uint32_t rmask = 0u;
+        for (uint32_t r : m.valueReaders(v))
+            rmask |= (1u << assign[r]);
+        rmask &= ~(1u << wp);
+        while (rmask)
+        {
+            const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rmask));
+            rmask &= (rmask - 1u);
+            const double wa = words * tau;
+            const double wo = wa + 0.05 * words;
+            actW[wp][rp] += wa;
+            actW[rp][wp] += wa;
+            statW[wp][rp] += words;
+            statW[rp][wp] += words;
+            optW[wp][rp] += wo;
+            optW[rp][wp] += wo;
+            totalAct += wa;
+            totalStat += words;
+        }
+    }
+
+    auto sumIntra = [&](const std::array<uint32_t, kMaxParts> &grp, const double M[kMaxParts][kMaxParts]) {
+        double acc = 0.0;
+        for (uint32_t i = 0; i < kMaxParts; ++i)
+            for (uint32_t j = i + 1; j < kMaxParts; ++j)
+                if (grp[i] == grp[j]) acc += M[i][j];
+        return acc;
+    };
+
+    std::array<uint32_t, kMaxParts> curGrp{};
+    for (uint32_t p = 0; p < kMaxParts; ++p) curGrp[p] = p / groupSize;
+    std::array<uint32_t, kMaxParts> bestGrp = curGrp;
+    double bestOpt = sumIntra(bestGrp, optW);
+
+    // Deterministic multi-start SA + exhaustive 2-swap Kernighan-Lin polish (< 10 ms for 32 nodes)
+    if (totalAct > 0.0 || totalStat > 0.0)
+    {
+        const double scaleTemp = std::max(1.0, (totalAct + 0.05 * totalStat) / 40.0);
+        std::mt19937_64 rng(0x574F4C5643435834ULL);
+        for (int trial = 0; trial < 200; ++trial)
+        {
+            std::array<uint32_t, kMaxParts> g = curGrp;
+            if (trial > 0) std::shuffle(g.begin(), g.end(), rng);
+            double curVal = sumIntra(g, optW);
+
+            for (int step = 0; step < 2500; ++step)
+            {
+                const uint32_t a = static_cast<uint32_t>(rng() & (kMaxParts - 1u));
+                const uint32_t b = static_cast<uint32_t>(rng() & (kMaxParts - 1u));
+                if (g[a] == g[b]) continue;
+                const uint32_t ga = g[a], gb = g[b];
+                double delta = 0.0;
+                for (uint32_t k = 0; k < kMaxParts; ++k)
+                {
+                    if (k == a || k == b) continue;
+                    if (g[k] == ga) delta += optW[b][k] - optW[a][k];
+                    else if (g[k] == gb) delta += optW[a][k] - optW[b][k];
+                }
+                const double temp = scaleTemp * std::pow(0.001, static_cast<double>(step) / 2500.0);
+                if (delta >= 0.0 ||
+                    std::uniform_real_distribution<double>(0.0, 1.0)(rng) < std::exp(delta / temp))
+                {
+                    std::swap(g[a], g[b]);
+                    curVal += delta;
+                }
+            }
+            bool improved = true;
+            while (improved)
+            {
+                improved = false;
+                double bestD = 1e-9;
+                int ba = -1, bb = -1;
+                for (uint32_t a = 0; a < kMaxParts; ++a)
+                {
+                    for (uint32_t b = a + 1; b < kMaxParts; ++b)
+                    {
+                        if (g[a] == g[b]) continue;
+                        const uint32_t ga = g[a], gb = g[b];
+                        double delta = 0.0;
+                        for (uint32_t k = 0; k < kMaxParts; ++k)
+                        {
+                            if (k == a || k == b) continue;
+                            if (g[k] == ga) delta += optW[b][k] - optW[a][k];
+                            else if (g[k] == gb) delta += optW[a][k] - optW[b][k];
+                        }
+                        if (delta > bestD)
+                        {
+                            bestD = delta;
+                            ba = static_cast<int>(a);
+                            bb = static_cast<int>(b);
+                        }
+                    }
+                }
+                if (ba >= 0)
+                {
+                    std::swap(g[static_cast<uint32_t>(ba)], g[static_cast<uint32_t>(bb)]);
+                    curVal += bestD;
+                    improved = true;
+                }
+            }
+            if (curVal > bestOpt + 1e-9)
+            {
+                bestOpt = curVal;
+                bestGrp = g;
+            }
+        }
+    }
+
+    // Collect members per CCX group
+    std::vector<std::vector<uint32_t>> members(groups);
+    for (uint32_t p = 0; p < kMaxParts; ++p)
+        members[bestGrp[p]].push_back(p);
+
+    // Put the globally lightest partition on hostLane (by assigning its CCX group to hostGroup)
+    uint32_t pLight = 0u;
+    for (uint32_t p = 1; p < kMaxParts; ++p)
+    {
+        if (partLoad[p] + 1e-9 < partLoad[pLight]) pLight = p;
+    }
+    const uint32_t hostGroupSlot = hostLane / groupSize;
+    const uint32_t lightOrigGroup = bestGrp[pLight];
+
+    std::vector<uint32_t> otherGroups;
+    for (uint32_t g = 0; g < groups; ++g)
+        if (g != lightOrigGroup) otherGroups.push_back(g);
+    std::sort(otherGroups.begin(), otherGroups.end(), [&](uint32_t a, uint32_t b) {
+        return *std::min_element(members[a].begin(), members[a].end()) <
+               *std::min_element(members[b].begin(), members[b].end());
+    });
+
+    std::vector<uint32_t> orderedGroups(groups, 0u);
+    orderedGroups[hostGroupSlot] = lightOrigGroup;
+    std::size_t cursor = 0;
+    for (uint32_t slot = 0; slot < groups; ++slot)
+    {
+        if (slot == hostGroupSlot) continue;
+        orderedGroups[slot] = otherGroups[cursor++];
+    }
+
+    CcxClusterResult res{};
+    res.groups = groups;
+    res.groupSize = groupSize;
+    res.hostLane = hostLane;
+    res.hostLaneOrigPart = pLight;
+    res.totalActiveComm = totalAct;
+    res.totalStaticComm = totalStat;
+    res.intraActiveBefore = sumIntra(curGrp, actW);
+    res.intraStaticBefore = sumIntra(curGrp, statW);
+
+    std::array<uint32_t, kMaxParts> finalGrp{};
+    for (uint32_t slot = 0; slot < groups; ++slot)
+    {
+        auto grpMembers = members[orderedGroups[slot]];
+        std::sort(grpMembers.begin(), grpMembers.end(), [&](uint32_t a, uint32_t b) {
+            if (std::abs(partLoad[a] - partLoad[b]) > 1e-9) return partLoad[a] < partLoad[b];
+            return a < b;
+        });
+        const uint32_t baseLane = slot * groupSize;
+        if (slot == hostGroupSlot)
+        {
+            const uint32_t hostOffset = hostLane - baseLane;
+            std::vector<uint32_t> rest;
+            rest.reserve(groupSize - 1);
+            for (uint32_t p : grpMembers)
+                if (p != pLight) rest.push_back(p);
+            std::size_t rIdx = 0;
+            for (uint32_t off = 0; off < groupSize; ++off)
+            {
+                const uint32_t newLane = baseLane + off;
+                const uint32_t origP = (off == hostOffset) ? pLight : rest[rIdx++];
+                res.newToOld[newLane] = origP;
+                res.oldToNew[origP] = newLane;
+                finalGrp[origP] = slot;
+            }
+        }
+        else
+        {
+            for (uint32_t off = 0; off < groupSize; ++off)
+            {
+                const uint32_t newLane = baseLane + off;
+                const uint32_t origP = grpMembers[off];
+                res.newToOld[newLane] = origP;
+                res.oldToNew[origP] = newLane;
+                finalGrp[origP] = slot;
+            }
+        }
+    }
+    res.intraActiveAfter = sumIntra(finalGrp, actW);
+    res.intraStaticAfter = sumIntra(finalGrp, statW);
+    return res;
+}
+
 int runSelfTest()
 {
     ModelData m;
@@ -1527,6 +1791,62 @@ int runSelfTest()
         if (!(psAfter.objective < psMid.objective && slackAfter < 1e-6))
             throw std::runtime_error("self-test complementary swap did not collapse Jensen barrier slack to zero");
     }
+    // 5. Verify 4x8 CCX communication clustering recovers 4 disjoint cliques to 100% intra-CCX
+    //    and places the globally lightest partition onto host_lane=9.
+    {
+        ModelData mCcx;
+        mCcx.pgoCalibrated = true;
+        mCcx.atomCount = kMaxParts;
+        mCcx.atomSinkCount.assign(kMaxParts, 1u);
+        mCcx.atomBankedCount.assign(kMaxParts, 0u);
+        mCcx.atomDpicCalls.assign(kMaxParts, 0u);
+        mCcx.atomDpicOperandBits.assign(kMaxParts, 0u);
+        mCcx.atomDpicResultBits.assign(kMaxParts, 0u);
+        mCcx.atomHgrWeights.assign(kMaxParts, {10, 10, 10, 10, 10, 10});
+        mCcx.ownerOffsets = {0};
+        mCcx.pieceOffsets = {0};
+        mCcx.demandOffsets.push_back(0);
+        mCcx.valueReaderOffsets.push_back(0);
+        std::vector<uint32_t> assignCcx(kMaxParts);
+        for (uint32_t p = 0; p < kMaxParts; ++p)
+        {
+            assignCcx[p] = p;
+            mCcx.demandAtoms.push_back(p);
+            mCcx.demandOffsets.push_back(static_cast<uint32_t>(mCcx.demandAtoms.size()));
+            // Make part 23 the lightest partition
+            const uint32_t work = (p == 23u) ? 200u : (1000u + 10u * p);
+            mCcx.demandStaticFull.push_back(work);
+            mCcx.demandFixedRaw0.push_back(work);
+            mCcx.demandFixedRaw1.push_back(0u);
+            mCcx.demandFixedLeg0.push_back(work);
+            mCcx.demandFixedLeg1.push_back(0u);
+            mCcx.demandFixedExp0.push_back(static_cast<uint64_t>(work) * 64ULL);
+            mCcx.demandFixedExp1.push_back(0ULL);
+        }
+        // True cliques are mod-4 residue classes: {0,4,8,...}, {1,5,9,...}, {2,6,10,...}, {3,7,11,...}
+        uint64_t vk = 1;
+        for (uint32_t p = 0; p < kMaxParts; ++p)
+        {
+            for (uint32_t q = 0; q < kMaxParts; ++q)
+            {
+                if (p == q || (p % 4u) != (q % 4u)) continue;
+                mCcx.values.push_back(ValueEntry{
+                    .key = vk++, .writerAtom = p, .inferredOwner = wolvrix::lib::transform::kRepcutNoAtom, .width = 128});
+                mCcx.valueReaderAtoms.push_back(q);
+                mCcx.valueReaderOffsets.push_back(static_cast<uint32_t>(mCcx.valueReaderAtoms.size()));
+                mCcx.valueFlipRateQ.push_back(512u);
+            }
+        }
+        const auto res = clusterPartitionsForCcx(mCcx, assignCcx, /*groups=*/4u, /*hostLane=*/9u);
+        if (res.intraActiveAfter + 1e-6 < res.totalActiveComm)
+            throw std::runtime_error("self-test cluster-ccx did not recover 100% intra-CCX on 4 disjoint cliques");
+        if (res.newToOld[9] != 23u || res.oldToNew[23u] != 9u)
+            throw std::runtime_error("self-test cluster-ccx did not place lightest partition on host_lane=9");
+        std::array<uint8_t, kMaxParts> seen{};
+        for (uint32_t p = 0; p < kMaxParts; ++p) seen[res.oldToNew[p]] = 1u;
+        for (uint32_t p = 0; p < kMaxParts; ++p)
+            if (!seen[p]) throw std::runtime_error("self-test cluster-ccx permutation is not a bijection");
+    }
     std::cout << "PASS postcut_refine self-test" << std::endl;
     return 0;
 }
@@ -1547,13 +1867,75 @@ int main(int argc, char **argv)
                 "  postcut_refine self-test\n"
                 "  postcut_refine audit <model.bin> <isolated> <max_bundle_bits> <assign.txt> <out.json>\n"
                 "  postcut_refine select-seed <model.bin> <isolated> <max_bundle_bits> <out.json> <seed0.txt> [...]\n"
-                "  postcut_refine refine <model.bin> <isolated> <max_bundle_bits> <in.txt> <out.txt> <report.json> [options]");
+                "  postcut_refine refine <model.bin> <isolated> <max_bundle_bits> <in.txt> <out.txt> <report.json> [options]\n"
+                "  postcut_refine cluster-ccx <model.bin> <isolated> <in.txt> <out.txt> <report.json> [--groups 4] [--host-lane 9]");
         }
 
         const std::string_view mode(argv[1]);
         const auto tStart = std::chrono::steady_clock::now();
         const ModelData m = readBinaryModel(argv[2]);
         const uint32_t isolated = static_cast<uint32_t>(std::stoul(argv[3]));
+        if (mode == "cluster-ccx")
+        {
+            if (argc < 7)
+                throw std::runtime_error("cluster-ccx requires <model.bin> <isolated> <in.txt> <out.txt> <report.json> [--groups 4] [--host-lane 9]");
+            const std::filesystem::path inPath(argv[4]);
+            const std::filesystem::path outPath(argv[5]);
+            const std::filesystem::path repPath(argv[6]);
+            uint32_t groups = 4u;
+            uint32_t hostLane = 9u;
+            for (int i = 7; i < argc; ++i)
+            {
+                const std::string_view arg(argv[i]);
+                if (arg == "--groups" && i + 1 < argc) groups = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--host-lane" && i + 1 < argc) hostLane = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else throw std::runtime_error("unknown cluster-ccx option: " + std::string(arg));
+            }
+            const auto inAssign = readAssignmentFile(inPath, m.atomCount);
+            const auto res = clusterPartitionsForCcx(m, inAssign, groups, hostLane);
+            std::vector<uint32_t> outAssign(m.atomCount);
+            for (uint32_t a = 0; a < m.atomCount; ++a)
+                outAssign[a] = res.oldToNew[inAssign[a]];
+            writeAssignmentFile(outPath, outAssign);
+
+            const double beforeActPct = (res.totalActiveComm > 0.0) ? (100.0 * res.intraActiveBefore / res.totalActiveComm) : 0.0;
+            const double afterActPct = (res.totalActiveComm > 0.0) ? (100.0 * res.intraActiveAfter / res.totalActiveComm) : 0.0;
+            const double crossBefore = std::max(0.0, res.totalActiveComm - res.intraActiveBefore);
+            const double crossAfter = std::max(0.0, res.totalActiveComm - res.intraActiveAfter);
+            const double crossRedPct = (crossBefore > 1e-9) ? (100.0 * (crossBefore - crossAfter) / crossBefore) : 0.0;
+            const double beforeStatPct = (res.totalStaticComm > 0.0) ? (100.0 * res.intraStaticBefore / res.totalStaticComm) : 0.0;
+            const double afterStatPct = (res.totalStaticComm > 0.0) ? (100.0 * res.intraStaticAfter / res.totalStaticComm) : 0.0;
+
+            std::filesystem::create_directories(repPath.parent_path());
+            std::ofstream os(repPath, std::ios::trunc);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+            os << std::fixed << std::setprecision(4);
+            os << "{\n";
+            os << "  \"elapsed_s\": " << sec << ",\n";
+            os << "  \"isolated_input\": " << isolated << ",\n";
+            os << "  \"groups\": " << res.groups << ",\n";
+            os << "  \"group_size\": " << res.groupSize << ",\n";
+            os << "  \"host_lane\": " << res.hostLane << ",\n";
+            os << "  \"host_lane_orig_part\": " << res.hostLaneOrigPart << ",\n";
+            os << "  \"total_active_comm\": " << res.totalActiveComm << ",\n";
+            os << "  \"intra_ccx_active_before_pct\": " << beforeActPct << ",\n";
+            os << "  \"intra_ccx_active_after_pct\": " << afterActPct << ",\n";
+            os << "  \"cross_ccx_active_reduction_pct\": " << crossRedPct << ",\n";
+            os << "  \"intra_ccx_static_before_pct\": " << beforeStatPct << ",\n";
+            os << "  \"intra_ccx_static_after_pct\": " << afterStatPct << ",\n";
+            os << "  \"old_to_new\": [";
+            for (uint32_t p = 0; p < kMaxParts; ++p) os << (p ? ", " : "") << res.oldToNew[p];
+            os << "],\n  \"new_to_old\": [";
+            for (uint32_t p = 0; p < kMaxParts; ++p) os << (p ? ", " : "") << res.newToOld[p];
+            os << "]\n}\n";
+            std::cout << "CLUSTER_CCX_DONE elapsed_s=" << sec
+                      << " groups=" << res.groups
+                      << " intra_act=" << beforeActPct << "%->" << afterActPct << "%"
+                      << " cross_red=" << crossRedPct << "%"
+                      << " host_lane=" << res.hostLane << "(orig P" << res.hostLaneOrigPart << ")"
+                      << std::endl;
+            return 0;
+        }
         const uint32_t maxBundleBits = static_cast<uint32_t>(std::stoul(argv[4]));
         const auto commEval = buildCommunicationEvaluator(m);
         ObjectiveParams objParams = defaultObjectiveParamsForModel(m);

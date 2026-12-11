@@ -1970,29 +1970,39 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             const double ev2 = extractBurstPc(cov2, pc2);
             if (ev2 > 1e-12) fillCenteredBurstAxis(5, pc2);
         }
+    }
 
-        // Ensure auxiliary axes 1..5 never cause an Axis-0-feasible atom to exceed single-partition
-        // capacity when preserve-isolation is active.
-        if (!opts.forceIsolated.empty() && opts.partitions > opts.forceIsolated.size() + 1)
+    // Ensure auxiliary balance axes (1..5: static footprint, workload/comm, burst PC) never cause
+    // an Axis-0-feasible atom (whose true PGO dynamic runtime fits comfortably in one lane) to be
+    // spuriously isolated onto its own dedicated core. Two passes guarantee post-clamp totals remain
+    // strictly feasible under selectOversizedNodesPgo while preserving strong auxiliary balancing.
+    if (opts.partitions > opts.forceIsolated.size() + 1)
+    {
+        std::vector<uint8_t> isForceIsoAll(nAtoms, 0u);
+        for (uint32_t node : opts.forceIsolated)
+            if (node < nAtoms) isForceIsoAll[node] = 1u;
+
+        const uint64_t ordLanes = opts.partitions - static_cast<uint64_t>(opts.forceIsolated.size());
+        uint64_t ordTot0 = 0;
+        for (uint32_t a = 0; a < nAtoms; ++a)
+            if (!isForceIsoAll[a]) ordTot0 += weights[a][0];
+        const uint64_t ceilAvg0 = (ordTot0 + ordLanes - 1u) / ordLanes;
+        const uint64_t cap0 = (ceilAvg0 * (opts.epsilonDen + opts.epsilonNum)) / opts.epsilonDen;
+        for (int pass = 0; pass < 2; ++pass)
         {
-            const uint64_t ordLanes = opts.partitions - static_cast<uint64_t>(opts.forceIsolated.size());
-            uint64_t ordTot0 = 0;
-            for (uint32_t a = 0; a < nAtoms; ++a)
-                if (!isForceIso[a]) ordTot0 += weights[a][0];
-            const uint64_t ceilAvg0 = (ordTot0 + ordLanes - 1u) / ordLanes;
-            const uint64_t cap0 = (ceilAvg0 * (opts.epsilonDen + opts.epsilonNum)) / opts.epsilonDen;
             for (std::size_t ax = 1; ax < 6; ++ax)
             {
                 uint64_t ordTot = 0;
                 for (uint32_t a = 0; a < nAtoms; ++a)
-                    if (!isForceIso[a]) ordTot += weights[a][ax];
+                    if (!isForceIsoAll[a]) ordTot += weights[a][ax];
                 if (ordTot == 0) continue;
                 const uint64_t ceilAvg = (ordTot + ordLanes - 1u) / ordLanes;
-                const uint64_t maxSafeAtom = (ceilAvg * (opts.epsilonDen + opts.epsilonNum)) / opts.epsilonDen * 92u / 100u;
+                const uint64_t maxSafeAtom =
+                    (ceilAvg * (opts.epsilonDen + opts.epsilonNum)) / opts.epsilonDen * 90u / 100u;
                 if (maxSafeAtom == 0) continue;
                 for (uint32_t a = 0; a < nAtoms; ++a)
                 {
-                    if (!isForceIso[a] && weights[a][0] <= cap0 && weights[a][ax] > maxSafeAtom)
+                    if (!isForceIsoAll[a] && weights[a][0] <= cap0 && weights[a][ax] > maxSafeAtom)
                         weights[a][ax] = maxSafeAtom;
                 }
             }
@@ -3052,6 +3062,56 @@ int runSelfTest()
                 std::filesystem::remove_all(tmpDir);
                 throw std::runtime_error("self-test failed: 4x4 ridge did not recover sparse bankedRowOps (~0.12), got " +
                                          std::to_string(mSparse.pgoBankedRowOps));
+            }
+        }
+        // Test 11: Stage-2 isolation release keeps cold huge-static atom unisolated while isolating genuinely hot oversized atom
+        {
+            constexpr uint32_t kNA = 32;
+            ModelData mRel;
+            mRel.pgoCalibrated = true;
+            mRel.atomCount = kNA;
+            mRel.atomSinkCount.assign(kNA, 1u);
+            mRel.atomBankedCount.assign(kNA, 0u);
+            mRel.atomDpicCalls.assign(kNA, 0u);
+            mRel.atomDpicOperandBits.assign(kNA, 0u);
+            mRel.atomDpicResultBits.assign(kNA, 0u);
+            mRel.atomHgrWeights.assign(kNA, {100, 100, 100, 100, 100, 100});
+            mRel.ownerOffsets = {0};
+            mRel.pieceOffsets = {0};
+            mRel.valueReaderOffsets = {0};
+            mRel.demandOffsets.push_back(0);
+            for (uint32_t a = 0; a < kNA; ++a)
+            {
+                mRel.demandAtoms.push_back(a);
+                mRel.demandOffsets.push_back(static_cast<uint32_t>(mRel.demandAtoms.size()));
+                // Atom 0: huge static footprint (8x avg) but cold dynamic work (0.4x avg) -> must NOT be isolated!
+                const uint32_t sf = (a == 0) ? 8000u : 1000u;
+                const uint32_t dyn = (a == 0) ? 400u : 1000u;
+                mRel.demandStaticFull.push_back(sf);
+                mRel.demandFixedRaw0.push_back(sf);
+                mRel.demandFixedRaw1.push_back(0u);
+                mRel.demandFixedLeg0.push_back(dyn);
+                mRel.demandFixedLeg1.push_back(0u);
+                mRel.demandFixedExp0.push_back(static_cast<uint64_t>(dyn) * 64ULL);
+                mRel.demandFixedExp1.push_back(0ULL);
+            }
+            ReweightHgrOptions rwRel{};
+            rwRel.partitions = 8;
+            rwRel.epsilonNum = 5;
+            rwRel.epsilonDen = 100;
+            const auto stRel = reweightHgrFromPgoModel(mRel, tmpDir / "rw_rel_cold", rwRel);
+            if (!stRel.isolated.empty())
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: cold huge-static atom was spuriously isolated");
+            }
+            // Now make atom 1 genuinely hot (> 2x lane avg on axis0) -> MUST be isolated!
+            mRel.demandFixedExp0[1] = 12000ULL * 64ULL;
+            const auto stHot = reweightHgrFromPgoModel(mRel, tmpDir / "rw_rel_hot", rwRel);
+            if (stHot.isolated.size() != 1 || stHot.isolated[0] != 1u)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: genuinely hot oversized atom was not isolated");
             }
         }
     }

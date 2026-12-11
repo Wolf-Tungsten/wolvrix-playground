@@ -70,22 +70,41 @@ def enable_generation_cpus():
 
 
 def runtime_cpus(allowed):
-    """Prefer one NUMA domain, one sibling per physical core, then fill."""
+    """Prefer one NUMA domain, complete L3 CCX domains, one sibling per physical core, then fill."""
     choices = []
     nodes = sorted(Path('/sys/devices/system/node').glob('node[0-9]*/cpulist'))
     groups = [sorted(set(cpu_list(p.read_text().strip())) & set(allowed)) for p in nodes]
     groups += [list(allowed)]
     for group in groups:
-        selected, cores = [], set()
+        # Group physical cores by (physical_package_id, first_cpu_in_L3_domain, cpu_id)
+        # so contiguous 8-lane blocks align with shared L3 CCXs.
+        phys = []
+        cores = set()
         for cpu in group:
             topology = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
             try:
-                key = ((topology / 'physical_package_id').read_text(), (topology / 'core_id').read_text())
-            except OSError:
+                pkg = int((topology / 'physical_package_id').read_text().strip())
+                core = int((topology / 'core_id').read_text().strip())
+                key = (pkg, core)
+            except (OSError, ValueError):
+                pkg = 0
                 key = cpu
             if key not in cores:
-                selected.append(cpu)
                 cores.add(key)
+                l3_path = Path(f'/sys/devices/system/cpu/cpu{cpu}/cache/index3/id')
+                try:
+                    l3 = int(l3_path.read_text().strip())
+                except (OSError, ValueError):
+                    l3 = -1
+                phys.append((cpu, pkg, l3))
+        l3_first = {}
+        for cpu, pkg, l3 in phys:
+            if l3 >= 0:
+                prev = l3_first.get((pkg, l3))
+                if prev is None or cpu < prev:
+                    l3_first[(pkg, l3)] = cpu
+        phys.sort(key=lambda item: (item[1], l3_first.get((item[1], item[2]), item[0]), item[0]))
+        selected = [cpu for cpu, _, _ in phys]
         selected += [cpu for cpu in group if cpu not in selected]
         if len(selected) >= 32:
             choices.append(selected[:32])
@@ -290,6 +309,12 @@ class Pipeline:
         self.pgo_envelope_floor = 0.70 if raw_env_floor is None else float(raw_env_floor)
         raw_pgo_buckets = getattr(args, 'pgo_buckets', None)
         self.pgo_buckets = 32 if raw_pgo_buckets is None else int(raw_pgo_buckets)
+        raw_pgo_rel_iso = getattr(args, 'pgo_release_isolation', None)
+        self.pgo_release_isolation = False if raw_pgo_rel_iso is None else bool(raw_pgo_rel_iso)
+        raw_ccx_groups = getattr(args, 'ccx_groups', None)
+        self.ccx_groups = 4 if raw_ccx_groups is None else int(raw_ccx_groups)
+        if self.ccx_groups not in (0, 1, 2, 4, 8, 16):
+            raise ValueError('--ccx-groups must be 0, 1, 2, 4, 8, or 16')
         if self.pgo_global_repartition and not self.pgo_calibrate:
             raise ValueError('--pgo-global-repartition requires --pgo-calibrate')
         if (self.pgo_profile is not None or self.pgo_from_stage is not None) and not self.pgo_calibrate:
@@ -867,6 +892,7 @@ class Pipeline:
             self.run_command(reweight_cmd, self.out / 'logs/pgo-p2-reweight-hgr.log')
             p2_isolation = read(p2_graph_dir / 'isolation_pgo.json')
             p2_isolated = p2_isolation['isolated']
+            refine_isolated = 0 if self.pgo_release_isolation else len(p2_isolated)
             p2_reduced = p2_graph_dir / 'reduced_pgo.hgr'
             groups = solver_groups(self.cpus, self.pgo_p2_seeds)
 
@@ -905,7 +931,7 @@ class Pipeline:
                     ref_r = s_dir / 'refine-report.json'
                     self.run_command(
                         [self.bin / 'grhsim32_postcut_refine', 'refine',
-                         p2_model, len(p2_isolated), cap,
+                         p2_model, refine_isolated, cap,
                          row['assignment'], ref_a, ref_r,
                          *postcut_extra],
                         s_dir / 'refine.log',
@@ -921,7 +947,7 @@ class Pipeline:
             p2_sel = pgo_dir / 'p2-seed-selection.json'
             self.run_command(
                 [self.bin / 'grhsim32_postcut_refine', 'select-seed',
-                 p2_model, len(p2_isolated), cap, p2_sel,
+                 p2_model, refine_isolated, cap, p2_sel,
                  *postcut_extra, *cand_paths],
                 self.out / 'logs/pgo-p2-postcut-select.log',
             )
@@ -938,19 +964,35 @@ class Pipeline:
                 shutil.copyfile(selected['refined_assignment'], refined_assign)
                 shutil.copyfile(selected['refine_report'], refined_dir / 'report.json')
                 chosen_path = refined_assign
+            ccx_report_path = None
+            if self.ccx_groups >= 2:
+                ccx_dir = chosen_path.parent
+                pre_ccx = ccx_dir / 'assignment_pre_ccx.txt'
+                shutil.copyfile(chosen_path, pre_ccx)
+                ccx_report_path = ccx_dir / 'ccx-cluster-report.json'
+                self.run_command(
+                    [self.bin / 'grhsim32_postcut_refine', 'cluster-ccx',
+                     p2_model, refine_isolated, pre_ccx, chosen_path, ccx_report_path,
+                     '--groups', str(self.ccx_groups), '--host-lane', '9'],
+                    self.out / 'logs/pgo-p2-cluster-ccx.log',
+                )
             save(self.out / 'selection.json', dict(
                 prev_selection,
                 stage1_selected=prev_selection.get('selected'),
                 stage1_retained_assignment=str(stage1_labels),
                 selected=selected,
                 attempts=self._solve_attempts,
-                isolated=p2_isolated,
+                isolated=[] if self.pgo_release_isolation else p2_isolated,
+                mtk_isolated=p2_isolated,
                 stage1_isolated=self._isolated_atoms,
                 p2_attempts=p2_results,
                 postcut_refined=self.postcut_local_refine,
                 postcut_fused_barrier=self.postcut_fused_barrier,
                 pgo_calibrated=True,
                 pgo_global_repartition=True,
+                pgo_release_isolation=self.pgo_release_isolation,
+                ccx_groups=self.ccx_groups,
+                ccx_cluster_report=str(ccx_report_path) if ccx_report_path else None,
                 pgo_p2_seeds=self.pgo_p2_seeds,
                 pgo_profile=str(profile_path),
                 pgo_calibration_report=str(calib_report),
@@ -1822,6 +1864,10 @@ def main():
                         help='conservative envelope floor in (0, 1] for multi-workload PGO merge: max(mean, floor * max) (default: 0.70)')
     parser.add_argument('--pgo-buckets', type=int, default=32,
                         help='total steady-state activity buckets for barrier-slack PGO calibration (0 or 1 disables bucketing; default: 32)')
+    parser.add_argument('--pgo-release-isolation', action=argparse.BooleanOptionalAction, default=False,
+                        help='experimental opt-in: keep Mt-KaHyPar isolation during Stage-2 solve, then release isolated lanes during POSTCUT4 refinement (default: disabled)')
+    parser.add_argument('--ccx-groups', type=int, default=4,
+                        help='number of equal-size L3 CCX groups for communication-aware partition label clustering (default: 4; 0 or 1 disables)')
     parser.add_argument('--pre-bank-accumulate', action=argparse.BooleanOptionalAction, default=None,
                         help='run accumulate_bank before initial 6-axis HGR extraction')
     parser.add_argument('--repcut-fuse-load-epoch', action=argparse.BooleanOptionalAction, default=None,
