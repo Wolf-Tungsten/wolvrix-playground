@@ -1456,7 +1456,8 @@ class CleanFlowTests(unittest.TestCase):
             self.assertTrue((pgo_out / 'initial_graph/postcut_op_table.bin').is_file())
             self.assertTrue((pgo_out / 'initial_graph/postcut_model_pgo.bin').is_file())
             self.assertIn((pgo_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16],
-                          (b'GRHSIM_POSTCUT2\0', b'GRHSIM_POSTCUT3\0'))
+                          (b'GRHSIM_POSTCUT2\0', b'GRHSIM_POSTCUT3\0',
+                           b'GRHSIM_POSTCUT2R', b'GRHSIM_POSTCUT3R'))
             self.assertTrue((pgo_out / 'pgo/calibration-report.json').is_file())
             calib_rep = flow.read(pgo_out / 'pgo/calibration-report.json')
             self.assertTrue(calib_rep['used_calibrated_comm_scale'])
@@ -1545,10 +1546,10 @@ class CleanFlowTests(unittest.TestCase):
             pipe4.solver = flow.ROOT / 'build/grhsim32-deps/solver-build-host/mt-kahypar/application/MtKaHyPar'
             pipe4.solver_config = flow.ROOT / 'build/grhsim32-deps/mt-kahypar/config/default_preset.ini'
             selected_p4 = pipe4.solve()
-            self.assertEqual((p4_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16],
-                             b'GRHSIM_POSTCUT4\0')
-            self.assertEqual((p4_out / 'pgo/p2_graph/postcut_model_pgo_p2.bin').read_bytes()[:16],
-                             b'GRHSIM_POSTCUT4\0')
+            self.assertIn((p4_out / 'initial_graph/postcut_model_pgo.bin').read_bytes()[:16],
+                          (b'GRHSIM_POSTCUT4\0', b'GRHSIM_POSTCUT4R'))
+            self.assertIn((p4_out / 'pgo/p2_graph/postcut_model_pgo_p2.bin').read_bytes()[:16],
+                          (b'GRHSIM_POSTCUT4\0', b'GRHSIM_POSTCUT4R'))
             calib_rep4 = flow.read(p4_out / 'pgo/calibration-report.json')
             self.assertEqual(calib_rep4['pgo_workload_count'], 2)
             self.assertEqual(calib_rep4['pgo_bucket_count'], 4)

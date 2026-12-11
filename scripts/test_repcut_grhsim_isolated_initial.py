@@ -35,6 +35,19 @@ class IsolationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reduce_graph(source, output, [])
 
+    def test_restore_labels_with_contracted_groups(self):
+        # 10 nodes, node 2 isolated (-> part 0), two contracted groups [0, 1, 3] and [4, 5],
+        # remaining uncontracted nodes [6, 7, 8, 9] -> 6 reduced vertices for 3 remaining parts {0, 1, 2}.
+        groups = [[0, 1, 3], [4, 5]]
+        restored = restore_labels([0, 1, 2, 0, 1, 2], 10, [2], 4, contracted_groups=groups)
+        self.assertEqual(restored, [1, 1, 0, 1, 2, 2, 3, 1, 2, 3])
+        # Overlapping node between isolated and contracted group must fail
+        with self.assertRaises(ValueError):
+            restore_labels([0, 1, 2, 0, 1, 2], 10, [2], 4, contracted_groups=[[0, 2], [4, 5]])
+        # Wrong reduced length must fail
+        with self.assertRaises(ValueError):
+            restore_labels([0, 1, 2, 0, 1], 10, [2], 4, contracted_groups=groups)
+
 
 if __name__ == '__main__':
     unittest.main()

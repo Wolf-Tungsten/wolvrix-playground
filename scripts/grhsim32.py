@@ -633,9 +633,14 @@ class Pipeline:
             graph_command.extend(['--export-postcut-model', str(folder / 'postcut_model.bin')])
             if self.pgo_calibrate:
                 graph_command.extend(['--export-postcut-op-table', str(folder / 'postcut_op_table.bin')])
-        if self.communication_aware:
-            scale = self.communication_settings['state_edge_word_scale']
+        cut_reg_mem_reads = str(
+            self.config.get('options', {}).get('WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS', '0')
+        ).strip().lower() in ('1', 'true', 'yes', 'on')
+        if self.communication_aware or cut_reg_mem_reads:
+            scale = self.communication_settings.get('state_edge_word_scale', 16)
             graph_command.extend(['--state-edge-scale', str(scale)])
+            if not self.communication_aware:
+                graph_command.append('--no-export-communication')
         eps_fraction = Fraction(str(self.config['epsilon']))
         if eps_fraction != Fraction(5, 100):
             graph_command.extend(['--epsilon', f'{eps_fraction.numerator}/{eps_fraction.denominator}'])
@@ -683,7 +688,10 @@ class Pipeline:
             try:
                 self.run_command(command, dest / 'solver.log')
                 emitted = next(dest.glob('*.KaHyPar'))
-                labels = restore_labels(list(map(int, emitted.read_text().split())), isolation['nodes'], isolated, 32)
+                labels = restore_labels(
+                    list(map(int, emitted.read_text().split())),
+                    isolation['nodes'], isolated, 32,
+                    contracted_groups=isolation.get('contracted_groups'))
                 assignment = dest / 'assignment.txt'
                 assignment.write_text(''.join(f'{p}\n' for p in labels))
                 return dict(seed=seed, assignment=str(assignment), status='pass')
@@ -865,13 +873,15 @@ class Pipeline:
         stage1_assign_for_calib = (self.pgo_from_stage / 'assignment.txt'
                                    if (self.pgo_from_stage is not None and (self.pgo_from_stage / 'assignment.txt').is_file())
                                    else stage1_labels)
-        self.run_command(
-            [self.bin / 'grhsim32_pgo_calibrate', 'calibrate',
-             folder / 'postcut_model.bin', folder / 'postcut_op_table.bin', profile_path,
-             stage1_assign_for_calib, len(self._isolated_atoms), cap, pgo_model, calib_report,
-             '--lambda', str(self.pgo_lambda)],
-            self.out / 'logs/pgo-calibrate.log',
-        )
+        calib_cmd = [
+            self.bin / 'grhsim32_pgo_calibrate', 'calibrate',
+            folder / 'postcut_model.bin', folder / 'postcut_op_table.bin', profile_path,
+            stage1_assign_for_calib, len(self._isolated_atoms), cap, pgo_model, calib_report,
+            '--lambda', str(self.pgo_lambda),
+        ]
+        if self.pgo_global_repartition:
+            calib_cmd.extend(['--gamma-emp', '0.55', '--rho-min', '0.85', '--rho-max', '1.35'])
+        self.run_command(calib_cmd, self.out / 'logs/pgo-calibrate.log')
         postcut_extra = ['--fused-barrier'] if self.postcut_fused_barrier else []
         prev_selection = read(self.out / 'selection.json') if (self.out / 'selection.json').is_file() else {}
         if self.pgo_global_repartition:
@@ -911,7 +921,8 @@ class Pipeline:
                     emitted = next(dest.glob('*.KaHyPar'))
                     labels = restore_labels(
                         list(map(int, emitted.read_text().split())),
-                        p2_isolation['nodes'], p2_isolated, 32)
+                        p2_isolation['nodes'], p2_isolated, 32,
+                        contracted_groups=p2_isolation.get('contracted_groups'))
                     assignment = dest / 'assignment.txt'
                     assignment.write_text(''.join(f'{p}\n' for p in labels))
                     return dict(seed=seed, assignment=str(assignment), status='pass')
@@ -926,7 +937,29 @@ class Pipeline:
                 raise RuntimeError('all Phase P2 solver attempts failed; see pgo/p2_solves/seed*/solver.log')
 
             if self.postcut_local_refine:
-                def refine_p2(row):
+                refine_threads = min(len(p2_viable), max(1, self.jobs))
+                if len(p2_viable) > 1:
+                    tasks_tsv = pgo_dir / 'p2_solves/refine_tasks.tsv'
+                    task_lines = []
+                    updated = []
+                    for row in p2_viable:
+                        s_dir = Path(row['assignment']).parent
+                        ref_a = s_dir / 'refined_assignment.txt'
+                        ref_r = s_dir / 'refine-report.json'
+                        ref_l = s_dir / 'refine.log'
+                        task_lines.append(f"{row['assignment']}\t{ref_a}\t{ref_r}\t{ref_l}\n")
+                        updated.append(dict(row, refined_assignment=str(ref_a), refine_report=str(ref_r)))
+                    tasks_tsv.write_text(''.join(task_lines))
+                    self.run_command(
+                        [self.bin / 'grhsim32_postcut_refine', 'refine-batch',
+                         p2_model, refine_isolated, cap, tasks_tsv,
+                         '--threads', str(refine_threads),
+                         *postcut_extra],
+                        self.out / 'logs/pgo-p2-refine-batch.log',
+                    )
+                    p2_viable = updated
+                else:
+                    row = p2_viable[0]
                     s_dir = Path(row['assignment']).parent
                     ref_a = s_dir / 'refined_assignment.txt'
                     ref_r = s_dir / 'refine-report.json'
@@ -937,10 +970,7 @@ class Pipeline:
                          *postcut_extra],
                         s_dir / 'refine.log',
                     )
-                    return dict(row, refined_assignment=str(ref_a), refine_report=str(ref_r))
-
-                with ThreadPoolExecutor(max_workers=min(len(p2_viable), max(1, self.jobs))) as pool:
-                    p2_viable = list(pool.map(refine_p2, p2_viable))
+                    p2_viable = [dict(row, refined_assignment=str(ref_a), refine_report=str(ref_r))]
                 cand_paths = [row['refined_assignment'] for row in p2_viable]
             else:
                 cand_paths = [row['assignment'] for row in p2_viable]

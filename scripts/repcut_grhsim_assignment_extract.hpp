@@ -127,11 +127,29 @@ namespace
 
         std::vector<uint32_t> readers(grh::ValueId value) const
         {
-            std::vector<uint32_t> result;
-            for (const auto &user : g.valueUsers(value))
+            const auto users = g.valueUsers(value);
+            if (users.empty()) return {};
+            NodeId singleNode = kInvalidNode;
+            bool multiNonEmpty = false;
+            std::size_t totalHint = 0;
+            for (const auto &user : users)
             {
                 const NodeId node = a.findNode(user.operation);
                 if (node == kInvalidNode) throw std::runtime_error("unknown user operation");
+                const auto &atoms = b.nodeToAscs[node];
+                if (atoms.empty()) continue;
+                if (singleNode == kInvalidNode) singleNode = node;
+                else if (node != singleNode) multiNonEmpty = true;
+                totalHint += atoms.size();
+            }
+            if (singleNode == kInvalidNode) return {};
+            // phaseB.nodeToAscs[node] is strictly sorted and unique; skip redundant sort on single-node fanout.
+            if (!multiNonEmpty) return b.nodeToAscs[singleNode];
+            std::vector<uint32_t> result;
+            result.reserve(totalHint);
+            for (const auto &user : users)
+            {
+                const NodeId node = a.findNode(user.operation);
                 const auto &atoms = b.nodeToAscs[node];
                 result.insert(result.end(), atoms.begin(), atoms.end());
             }

@@ -162,7 +162,8 @@ def main():
             if len(outputs) != 1:
                 raise ValueError('expected exactly one partition output')
             local = list(map(int, outputs[0].read_text().split()))
-            labels = restore_labels(local, isolation['nodes'], isolation['isolated'], isolation['partitions'])
+            labels = restore_labels(local, isolation['nodes'], isolation['isolated'], isolation['partitions'],
+                                    contracted_groups=isolation.get('contracted_groups'))
             assignment = dest / 'assignment.part32'
             assignment.write_text(''.join(f'{part}\n' for part in labels))
             audits = {}

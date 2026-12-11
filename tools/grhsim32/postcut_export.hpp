@@ -2731,6 +2731,32 @@ inline ModelData buildUntruncatedPostcutModel(
                     maxC = std::max(maxC, sp.coneTau[u.index]);
                 }
             }
+            ValProv extraMemProv{};
+            if (kind == OpKind::kMemoryReadPort)
+            {
+                if (const auto memSym = detail_pre::getOpAttr<std::string>(graph, opId, "memSymbol"))
+                {
+                    if (!stateIsBanked.contains(*memSym))
+                    {
+                        const double memT = sp.stateTau.contains(*memSym) ? sp.stateTau.at(*memSym) : 0.25;
+                        maxT = std::max(maxT, memT * 0.25);
+                        maxC = std::max(maxC, memT * 0.25);
+                        if (const auto it = stateOwners.find(*memSym); it != stateOwners.end())
+                        {
+                            if (it->second < m.atomCount)
+                            {
+                                const uint32_t single = internOwners({it->second});
+                                if (stateIsNegedge.contains(*memSym)) extraMemProv.negSet = single;
+                                else extraMemProv.posSet = single;
+                            }
+                        }
+                        else
+                        {
+                            extraMemProv.fixedMask = 1u;
+                        }
+                    }
+                }
+            }
             // Cluster-level wakeup blends direct operand transition (65%) and active cone ceiling (35%)
             prior = std::clamp(0.65 * maxT + 0.35 * maxC, static_sparsity::kMinWakeupPrior, 1.0);
             if (coldOnlyOp[opId.index] != 0u && maxT <= static_sparsity::kMinSignalProb)
@@ -2739,7 +2765,7 @@ inline ModelData buildUntruncatedPostcutModel(
                 prior = static_sparsity::kMinWakeupPrior;
                 pgoIsColdDecoupled = true;
             }
-            prov = mergeValProvs(ops);
+            prov = mergeValProvs(ops, extraMemProv);
             if (prov.empty())
             {
                 prov.fixedMask = 1u;
@@ -2903,25 +2929,92 @@ inline ModelData buildUntruncatedPostcutModel(
             m.pieceWeights.push_back(static_cast<uint32_t>(std::min<uint64_t>(w, static_cast<uint64_t>(INT_MAX))));
     }
 
-    wolvrix::lib::transform::RepcutAssignmentModel commModel;
-    commModel.adapter = "grhsim32-state-cuts-v1";
-    commModel.atomCount = extract.model.atomCount;
-    commModel.featureNames = {"unused"};
-    commModel.values = extract.model.values;
-    commModel.inferredOwners = extract.model.inferredOwners;
-    wolvrix::lib::transform::RepcutAssignmentEvaluator normalized(std::move(commModel));
-    const auto &nm = normalized.model();
+    // Normalize value order and inferred owners directly without cloning all readerAtoms
+    // into a temporary RepcutAssignmentEvaluator (avoids multi-GiB redundant copies on large fanout graphs).
+    std::vector<uint32_t> valOrder(extract.model.values.size());
+    std::iota(valOrder.begin(), valOrder.end(), 0u);
+    std::sort(valOrder.begin(), valOrder.end(), [&](uint32_t a, uint32_t b) {
+        return extract.model.values[a].key < extract.model.values[b].key;
+    });
 
-    m.values.reserve(nm.values.size());
-    m.valueReaderOffsets.reserve(nm.values.size() + 1);
-    m.valueReaderOffsets.push_back(0u);
-    for (const auto &v : nm.values)
+    m.values.reserve(valOrder.size());
+    m.valueReaderSetId.reserve(valOrder.size());
+    m.readerSetOffsets.clear();
+    m.readerSetAtoms.clear();
+    m.readerSetOffsets.push_back(0u);
     {
-        m.values.push_back({v.key, v.writerAtom, v.inferredOwner, v.width});
-        m.valueReaderAtoms.insert(m.valueReaderAtoms.end(), v.readerAtoms.begin(), v.readerAtoms.end());
-        m.valueReaderOffsets.push_back(static_cast<uint32_t>(m.valueReaderAtoms.size()));
+        std::unordered_map<uint64_t, uint32_t> rsHeadByHash;
+        rsHeadByHash.reserve(std::min<std::size_t>(valOrder.size(), 262144u));
+        std::vector<uint32_t> rsNext;
+        rsNext.reserve(std::min<std::size_t>(valOrder.size(), 262144u));
+        std::vector<uint32_t> sortedReadersScratch;
+        for (std::size_t oi = 0; oi < valOrder.size(); ++oi)
+        {
+            const auto &v = extract.model.values[valOrder[oi]];
+            if (oi > 0 && extract.model.values[valOrder[oi - 1]].key == v.key)
+                throw std::runtime_error("duplicate repcut directed value key in postcut export");
+            m.values.push_back({v.key, v.writerAtom, v.inferredOwner, v.width});
+            std::span<const uint32_t> sp(v.readerAtoms.data(), v.readerAtoms.size());
+            bool strictlySorted = true;
+            for (std::size_t k = 1; k < sp.size(); ++k)
+            {
+                if (sp[k] <= sp[k - 1]) { strictlySorted = false; break; }
+            }
+            if (!strictlySorted)
+            {
+                sortedReadersScratch.assign(sp.begin(), sp.end());
+                std::sort(sortedReadersScratch.begin(), sortedReadersScratch.end());
+                sortedReadersScratch.erase(
+                    std::unique(sortedReadersScratch.begin(), sortedReadersScratch.end()),
+                    sortedReadersScratch.end());
+                sp = std::span<const uint32_t>(sortedReadersScratch.data(), sortedReadersScratch.size());
+            }
+            const uint64_t h = postcut::ModelData::hashAtomSpan(sp);
+            uint32_t found = UINT32_MAX;
+            auto it = rsHeadByHash.find(h);
+            if (it != rsHeadByHash.end())
+            {
+                for (uint32_t sid = it->second; sid != UINT32_MAX; sid = rsNext[sid])
+                {
+                    const uint32_t off = m.readerSetOffsets[sid];
+                    const uint32_t len = m.readerSetOffsets[sid + 1] - off;
+                    if (len == sp.size() &&
+                        (len == 0u || std::memcmp(m.readerSetAtoms.data() + off, sp.data(), len * sizeof(uint32_t)) == 0))
+                    {
+                        found = sid;
+                        break;
+                    }
+                }
+            }
+            if (found == UINT32_MAX)
+            {
+                const uint32_t sid = static_cast<uint32_t>(m.readerSetOffsets.size() - 1);
+                m.readerSetAtoms.insert(m.readerSetAtoms.end(), sp.begin(), sp.end());
+                m.readerSetOffsets.push_back(static_cast<uint32_t>(m.readerSetAtoms.size()));
+                if (it == rsHeadByHash.end())
+                {
+                    rsNext.push_back(UINT32_MAX);
+                    rsHeadByHash.emplace(h, sid);
+                }
+                else
+                {
+                    rsNext.push_back(it->second);
+                    it->second = sid;
+                }
+                found = sid;
+            }
+            m.valueReaderSetId.push_back(found);
+        }
     }
-    m.inferredOwners = nm.inferredOwners;
+    m.inferredOwners = extract.model.inferredOwners;
+    for (auto &owner : m.inferredOwners)
+    {
+        for (auto &user : owner.userAtoms)
+        {
+            std::sort(user.begin(), user.end());
+            user.erase(std::unique(user.begin(), user.end()), user.end());
+        }
+    }
 
     if (outOpTable != nullptr)
     {

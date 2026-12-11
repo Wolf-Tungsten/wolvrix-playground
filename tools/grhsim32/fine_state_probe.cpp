@@ -33,6 +33,7 @@ int main(int argc, char **argv) {
         bool bitHoldFix = false;
         bool fullPrimitiveWork = false;
         bool staticSparsityPrior = false;
+        bool structuralUniformOnly = false;
         bool cutRegisteredMemoryReads = []() -> bool {
             const char *v = std::getenv("WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS");
             return v != nullptr &&
@@ -41,6 +42,7 @@ int main(int argc, char **argv) {
         }();
         bool exportPostcutOnly = false;
         bool exportOpTableOnly = false;
+        bool noExportCommunication = false;
         std::optional<uint32_t> stateEdgeScale;
         uint32_t isolatePartitions = 32;
         uint64_t epsilonNum = 5;
@@ -56,8 +58,10 @@ int main(int argc, char **argv) {
             else if (arg == "--bit-hold-fix") bitHoldFix = true;
             else if (arg == "--full-primitive-work") fullPrimitiveWork = true;
             else if (arg == "--static-sparsity-prior") staticSparsityPrior = true;
+            else if (arg == "--structural-uniform-only") structuralUniformOnly = true;
             else if (arg == "--cut-registered-memory-reads") cutRegisteredMemoryReads = true;
             else if (arg == "--no-cut-registered-memory-reads") cutRegisteredMemoryReads = false;
+            else if (arg == "--no-export-communication") noExportCommunication = true;
             else if (arg == "--export-postcut-model" && i + 1 < argc && exportPostcutModelPath.empty()) {
                 exportPostcutModelPath = argv[++i];
             }
@@ -117,9 +121,22 @@ int main(int argc, char **argv) {
         }
         const std::filesystem::path out(argv[2]);
         std::filesystem::create_directories(out);
-        if (stateEdgeScale || runAblationSuite) writeCommunicationModel(extract, out);
+        if ((stateEdgeScale || runAblationSuite) && !noExportCommunication) writeCommunicationModel(extract, out);
         logTiming("extractor", extractStart);
         std::cout << "INITIAL MODEL atoms=" << extract.model.atomCount << std::endl;
+        if (structuralUniformOnly) {
+            const auto hgrStart = std::chrono::steady_clock::now();
+            InitialGraphOptions igOpts;
+            igOpts.stateEdgeScale = stateEdgeScale.value_or(0);
+            igOpts.partitions = isolatePartitions;
+            igOpts.epsilonNum = epsilonNum;
+            igOpts.epsilonDen = epsilonDen;
+            writeStructuralUniformGraph(extract, out, igOpts);
+            logTiming("weights_and_hgr", hgrStart);
+            logTiming("total", totalStart);
+            std::cout << "STRUCTURAL UNIFORM GRAPH COMPLETE" << std::endl;
+            return 0;
+        }
         const auto originStart = std::chrono::steady_clock::now();
         std::vector<uint32_t> nodePiece(extract.a.nodeToOp.size(), UINT32_MAX);
         for (uint32_t p = 0; p < extract.b.pieces.size(); ++p)

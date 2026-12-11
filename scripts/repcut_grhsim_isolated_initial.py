@@ -86,14 +86,34 @@ def reduce_graph(source: Path, destination: Path, isolated: list[int]) -> dict:
                 dimensions=len(weights[0]))
 
 
-def restore_labels(labels: list[int], nodes: int, isolated: list[int], partitions: int) -> list[int]:
-    if len(labels) != nodes - len(isolated) or set(labels) != set(range(partitions - len(isolated))):
-        raise ValueError('solver labels do not cover the remaining partition set')
+def restore_labels(labels: list[int], nodes: int, isolated: list[int], partitions: int,
+                   contracted_groups: list[list[int]] | None = None) -> list[int]:
+    groups = contracted_groups or []
     fixed = {node: part for part, node in enumerate(isolated)}
+    contracted_map: dict[int, int] = {}
+    for g_idx, group in enumerate(groups):
+        if not group:
+            raise ValueError('empty contracted group in isolation record')
+        for node in group:
+            if node < 0 or node >= nodes:
+                raise ValueError('out-of-range node in contracted group')
+            if node in fixed or node in contracted_map:
+                raise ValueError('overlapping node in isolated / contracted_groups')
+            contracted_map[node] = g_idx
+    expected_reduced = len(groups) + (nodes - len(isolated) - len(contracted_map))
+    if len(labels) != expected_reduced or set(labels) != set(range(partitions - len(isolated))):
+        raise ValueError('solver labels do not cover the remaining partition set')
+    offset = len(isolated)
+    group_parts = [labels[g_idx] + offset for g_idx in range(len(groups))]
+    cursor = iter(labels[len(groups):])
     result = []
-    cursor = iter(labels)
     for node in range(nodes):
-        result.append(fixed[node] if node in fixed else next(cursor) + len(isolated))
+        if node in fixed:
+            result.append(fixed[node])
+        elif node in contracted_map:
+            result.append(group_parts[contracted_map[node]])
+        else:
+            result.append(next(cursor) + offset)
     if set(result) != set(range(partitions)):
         raise ValueError('restored assignment has missing partitions')
     return result
@@ -123,7 +143,8 @@ def main():
     else:
         record = json.loads(args.record.read_text())
         labels = restore_labels(list(map(int, args.labels.read_text().split())),
-                                record['nodes'], record['isolated'], record['partitions'])
+                                record['nodes'], record['isolated'], record['partitions'],
+                                contracted_groups=record.get('contracted_groups'))
         args.output.write_text(''.join(f'{part}\n' for part in labels))
 
 

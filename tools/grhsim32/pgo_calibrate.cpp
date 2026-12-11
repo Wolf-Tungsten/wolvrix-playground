@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -155,6 +156,8 @@ struct CalibrateOptions
     bool autoGammaDpic = true;
     double fixedGammaDpic = 1.4;
     double gammaEmp = 0.75; // bounded Stage-1 empirical CPI transfer weight [0.0, 1.0] (auto-damped to 0 on noisy hosts via noiseTrust)
+    double rhoMin = 0.80;   // lower clamp for Stage-1 empirical CPI transfer (avoids deep downward guilt-by-association discounts)
+    double rhoMax = 1.40;   // upper clamp for Stage-1 empirical CPI transfer
     bool autoCommScale = true; // empirically calibrate pgoRecvCommScale & pgoSendCommScale via joint bounded ridge regression
 };
 
@@ -524,9 +527,9 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                                       bool isConstEn,
                                       double empRate,
                                       double empDataTau) noexcept -> double {
-        constexpr double kMemGuardOps = 2.40;
+        constexpr double kMemGuardOps = 4.20;
         constexpr double kMemMispredOps = 7.00;
-        constexpr double kMemFireOps = 6.00;
+        constexpr double kMemFireOps = 7.00;
 
         const bool isMem = (rec.flags & 0x08u) != 0u;
         if (!isMem)
@@ -539,18 +542,24 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     1.0);
                 return 0.60 * pData;
             }
+            const double enGroup = static_cast<double>(std::max<uint16_t>(1u, rec.enGroup));
+            // Non-sparse kWriteGuarded registers pay an unconditional per-cycle enable guard check
+            // amortized over same-enable commit batching (enGroup), even when the write rarely fires.
+            // Sparse-dirty-eligible writes (kWriteSparseGuarded / kWriteSparseConst) skip idle rows
+            // via 1/64 dirty-word bitmasks and pay negligible idle cost.
+            const double guardCheck = (cls == OpPgoClass::kWriteGuarded) ? (1.20 / enGroup) : 0.0;
             if (hasDirectRate)
             {
                 const double p = std::clamp(
                     (1.0 - opts.lambda) * empRate + opts.lambda * static_cast<double>(rec.staticPrior),
                     0.0,
                     1.0);
-                return 0.60 * p;
+                return guardCheck + 0.60 * p;
             }
             const double p = hasAnyRate
                 ? std::clamp((1.0 - opts.lambda) * empRate + opts.lambda * static_cast<double>(rec.staticPrior), 0.0, 1.0)
                 : std::clamp(static_cast<double>(rec.staticPrior), kPgoMinRateFloor, 1.0);
-            return 0.20 * p;
+            return guardCheck + 0.20 * p;
         }
 
         const double wWords = static_cast<double>(std::max<uint32_t>(1u, rec.bodyWork));
@@ -690,10 +699,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     }
 
     // 4. Empirically calibrate pgoGammaDpic & compute static vs PGO rank correlation against Stage-1 eval_ms
-    const auto commEval = buildCommunicationEvaluator(inModel);
-    std::map<uint64_t, std::string> dummyOrigins;
-    for (const auto &v : commEval.model().values) dummyOrigins.emplace(v.key, "all");
-    const auto bundled = grhsim32::cutExposure(commEval.evaluate(stage1Assign, kMaxParts), maxBundleBits, dummyOrigins);
+    const auto bundled = computeBundledExposureFast(inModel, stage1Assign, maxBundleBits);
 
     const auto staticSum = evaluateFull(inModel, stage1Assign, isolatedCount);
     const auto staticObj = defaultObjectiveParamsForModel(inModel);
@@ -807,14 +813,21 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         const double prBanked = std::clamp(opts.bankedRowOps, 0.05, 6.00);
 
         bool solvedRidge = false;
-        if (fitBanked && validOrdParts >= 10 && sumX1 > 1.0 && sumX2 > 1.0 && sumX3 > 1.0)
+        if (validOrdParts >= 8)
         {
             const double kappa0 = sumX0 / sumYRtl;
-            const double alphaRidge = (rBase >= 0.72) ? 0.08 : 0.50;
-            const double alphaRidgeBanked = (rBase >= 0.72) ? 0.10 : 0.50;
-            std::array<std::array<double, 4>, 4> A4{};
-            std::array<double, 4> rhs4{};
-            double ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+            // Empirical Bayes MAP regression on mean-centered (x0, x1, x2, x3, yU):
+            //   beta_j ~ N(mu_j, tau_j^2), observation noise ~ N(0, sigma2) -> lambda_j = sigma2 / tau_j^2.
+            // Unlike feature-variance-scaled penalties (alpha * ss_j), exact Bayesian lambda_j = sigma2 / tau_j^2
+            // automatically applies stronger shrinkage to low-SNR / small-variance predictors (send, banked) under
+            // real hardware CPI noise while recovering exact OLS on noise-free systems (sigma2 -> 0).
+            struct RidgeRow { double x0, x1, x2, x3, yU, yRtl; };
+            std::vector<RidgeRow> rRows;
+            rRows.reserve(validOrdParts);
+            double mx0 = 0.0, mx1 = 0.0, mx2 = 0.0, mx3 = 0.0, myU = 0.0;
+            std::vector<double> vecX3, vecYRtl;
+            vecX3.reserve(validOrdParts);
+            vecYRtl.reserve(validOrdParts);
             for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
             {
                 if (prof.partEvalMs[p] <= 0.0) continue;
@@ -823,88 +836,210 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
                 const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
                 const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
-                        + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                                + 0.20 * static_cast<double>(pm.unbundledRecvWords);
                 const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
                 const double x3 = static_cast<double>(pm.banked);
-                const double yU = (std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]) +
-                                   prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) * kappa0;
-                const double xv[4] = {x0, x1, x2, x3};
-                for (std::size_t r = 0; r < 4; ++r)
-                {
-                    rhs4[r] += xv[r] * yU;
-                    for (std::size_t c = 0; c < 4; ++c) A4[r][c] += xv[r] * xv[c];
-                }
-                ss1 += x1 * x1;
-                ss2 += x2 * x2;
-                ss3 += x3 * x3;
+                const double yRtl = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]);
+                const double yU = (yRtl + prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) * kappa0;
+                rRows.push_back({x0, x1, x2, x3, yU, yRtl});
+                vecX3.push_back(x3);
+                vecYRtl.push_back(yRtl);
+                mx0 += x0; mx1 += x1; mx2 += x2; mx3 += x3; myU += yU;
             }
-            A4[1][1] += alphaRidge * ss1;
-            rhs4[1] += alphaRidge * ss1 * prRecv;
-            A4[2][2] += alphaRidge * ss2;
-            rhs4[2] += alphaRidge * ss2 * prSend;
-            A4[3][3] += alphaRidgeBanked * ss3;
-            rhs4[3] += alphaRidgeBanked * ss3 * prBanked;
+            const double invN = 1.0 / static_cast<double>(rRows.size());
+            mx0 *= invN; mx1 *= invN; mx2 *= invN; mx3 *= invN; myU *= invN;
+            double ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+            for (const auto &rr : rRows)
+            {
+                const double d0 = rr.x0 - mx0;
+                const double d1 = rr.x1 - mx1;
+                const double d2 = rr.x2 - mx2;
+                const double d3 = rr.x3 - mx3;
+                ss0 += d0 * d0;
+                ss1 += d1 * d1;
+                ss2 += d2 * d2;
+                ss3 += d3 * d3;
+            }
+            constexpr double kTau0 = 0.15;
+            constexpr double kTau1 = 0.35;
+            constexpr double kTau2 = 0.50;
+            constexpr double kTau3 = 1.00;
+            constexpr double kTauShared = 0.50;
 
-            std::array<double, 4> beta4{};
-            if (solveLinearSystem<4>(A4, rhs4, beta4) && beta4[0] > 0.30)
-            {
-                const double b0Clamped = std::clamp(beta4[0], 0.55, 1.25);
-                kappaPureScaleFactor = 1.0 / b0Clamped;
-                out.pgoRecvCommScale = std::clamp(beta4[1] / beta4[0], std::max(0.15, prRecv), 1.00);
-                out.pgoSendCommScale = std::clamp(beta4[2] / beta4[0], std::max(0.20, prSend), 2.25);
-                out.pgoBankedRowOps = std::clamp(beta4[3] / beta4[0], 0.05, 6.00);
-                stats.usedCalibratedCommScale = true;
-                stats.usedRidgeCommRegression = true;
-                stats.usedCalibratedBankedOps = true;
-                solvedRidge = true;
-            }
-        }
-        if (!solvedRidge && validOrdParts >= 8 && sumX1 > 1.0 && sumX2 > 1.0)
-        {
-            const double kappa0 = sumX0 / sumYRtl;
-            // Stronger ridge shrinkage when host contention degrades Stage-1 RTL timing correlation
-            // (clean hosts yield rBase ~ 0.82-0.90; heavily contended hosts drop below 0.70).
-            const double alphaRidge = (rBase >= 0.72) ? 0.08 : 0.50;
-            std::array<std::array<double, 3>, 3> A{};
-            std::array<double, 3> rhs{};
-            double ss1 = 0.0, ss2 = 0.0;
-            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
-            {
-                if (prof.partEvalMs[p] <= 0.0) continue;
-                const auto &pm = pgoSum.parts[p];
-                const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p]
-                                + (fitBanked ? opts.bankedRowOps * static_cast<double>(pm.banked) : 0.0);
-                const double actRecv = static_cast<double>(pm.activeRecvWordUnits) / kFlipScale;
-                const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
-                const double x1 = 10.0 * actRecv + 1.8 * static_cast<double>(pm.bundledRecvWords)
-                        + 0.20 * static_cast<double>(pm.unbundledRecvWords);
-                const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
-                const double yU = (std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]) +
-                                   prof.partInputApplyMs[p] + prof.partUpdatePushMs[p]) * kappa0;
-                const double xv[3] = {x0, x1, x2};
-                for (int r = 0; r < 3; ++r)
+            auto estimateSharedCommPrior = [&](double sigma2, double &muRecv, double &muSend) {
+                muRecv = prRecv;
+                muSend = prSend;
+                const double mx12 = mx1 + mx2;
+                std::array<std::array<double, 2>, 2> A2{};
+                std::array<double, 2> rhs2{};
+                double ss12 = 0.0;
+                for (const auto &rr : rRows)
                 {
-                    rhs[r] += xv[r] * yU;
-                    for (int c = 0; c < 3; ++c) A[r][c] += xv[r] * xv[c];
+                    const double d0 = rr.x0 - mx0;
+                    const double dc = (rr.x1 + rr.x2) - mx12;
+                    const double dy = rr.yU - myU;
+                    A2[0][0] += d0 * d0;
+                    A2[0][1] += d0 * dc;
+                    A2[1][0] += dc * d0;
+                    A2[1][1] += dc * dc;
+                    rhs2[0] += d0 * dy;
+                    rhs2[1] += dc * dy;
+                    ss12 += dc * dc;
                 }
-                ss1 += x1 * x1;
-                ss2 += x2 * x2;
-            }
-            A[1][1] += alphaRidge * ss1;
-            rhs[1] += alphaRidge * ss1 * prRecv;
-            A[2][2] += alphaRidge * ss2;
-            rhs[2] += alphaRidge * ss2 * prSend;
+                if (ss0 <= 1.0 || ss12 <= 1.0) return;
+                const double p0 = sigma2 / (kTau0 * kTau0) + 1e-9 * ss0;
+                const double pc = sigma2 / (kTauShared * kTauShared) + 1e-9 * ss12;
+                const double c0 = 0.5 * (prRecv + prSend);
+                A2[0][0] += p0;
+                rhs2[0] += p0 * 1.0;
+                A2[1][1] += pc;
+                rhs2[1] += pc * c0;
+                std::array<double, 2> b2{};
+                if (solveLinearSystem<2>(A2, rhs2, b2) && b2[0] > 0.30)
+                {
+                    const double cSh = std::clamp(b2[1] / b2[0], 0.0, 1.20);
+                    muRecv = std::clamp(cSh, prRecv, 1.00);
+                    muSend = std::clamp(cSh, prSend, 1.20);
+                }
+            };
 
-            std::array<double, 3> beta{};
-            if (solve3x3(A, rhs, beta) && beta[0] > 0.30)
+            if (fitBanked && rRows.size() >= 10 && ss0 > 1.0 && ss1 > 1.0 && ss2 > 1.0 && ss3 > 1.0)
             {
-                const double b0Clamped = std::clamp(beta[0], 0.55, 1.25);
-                kappaPureScaleFactor = 1.0 / b0Clamped;
-                out.pgoRecvCommScale = std::clamp(beta[1] / beta[0], std::max(0.15, prRecv), 1.00);
-                out.pgoSendCommScale = std::clamp(beta[2] / beta[0], std::max(0.20, prSend), 2.25);
-                stats.usedCalibratedCommScale = true;
-                stats.usedRidgeCommRegression = true;
-                solvedRidge = true;
+                std::array<std::array<double, 4>, 4> A4Base{};
+                std::array<double, 4> rhs4Base{};
+                for (const auto &rr : rRows)
+                {
+                    const double dx[4] = {rr.x0 - mx0, rr.x1 - mx1, rr.x2 - mx2, rr.x3 - mx3};
+                    const double dy = rr.yU - myU;
+                    for (std::size_t r = 0; r < 4; ++r)
+                    {
+                        rhs4Base[r] += dx[r] * dy;
+                        for (std::size_t c = 0; c < 4; ++c) A4Base[r][c] += dx[r] * dx[c];
+                    }
+                }
+                const std::array<double, 4> ssVec{ss0, ss1, ss2, ss3};
+                // Estimate residual variance sigma2 via weakly stabilized OLS 4x4
+                auto A4Ols = A4Base;
+                for (std::size_t k = 0; k < 4; ++k) A4Ols[k][k] += 1e-6 * std::max(1.0, ssVec[k]);
+                double sigma2 = 0.0;
+                std::array<double, 4> bOls{};
+                if (solveLinearSystem<4>(A4Ols, rhs4Base, bOls))
+                {
+                    double rss = 0.0;
+                    for (const auto &rr : rRows)
+                    {
+                        const double dx[4] = {rr.x0 - mx0, rr.x1 - mx1, rr.x2 - mx2, rr.x3 - mx3};
+                        const double pred = bOls[0] * dx[0] + bOls[1] * dx[1] + bOls[2] * dx[2] + bOls[3] * dx[3];
+                        const double err = (rr.yU - myU) - pred;
+                        rss += err * err;
+                    }
+                    const double dof = std::max(1.0, static_cast<double>(rRows.size()) - 5.0);
+                    sigma2 = rss / dof;
+                }
+
+                double muRecv = prRecv, muSend = prSend;
+                estimateSharedCommPrior(sigma2, muRecv, muSend);
+
+                auto A4 = A4Base;
+                auto rhs4 = rhs4Base;
+                const std::array<double, 4> mu{1.0, muRecv, muSend, prBanked};
+                const std::array<double, 4> taus{kTau0, kTau1, kTau2, kTau3};
+                for (std::size_t k = 0; k < 4; ++k)
+                {
+                    const double lam = (sigma2 > 0.0) ? (sigma2 / (taus[k] * taus[k])) : (1e-9 * std::max(1.0, ssVec[k]));
+                    A4[k][k] += lam;
+                    rhs4[k] += lam * mu[k];
+                }
+
+                std::array<double, 4> beta4{};
+                if (solveLinearSystem<4>(A4, rhs4, beta4) && beta4[0] > 0.30)
+                {
+                    const double b0Clamped = std::clamp(beta4[0], 0.55, 1.25);
+                    kappaPureScaleFactor = 1.0 / b0Clamped;
+                    out.pgoRecvCommScale = std::clamp(beta4[1] / beta4[0], std::max(0.15, prRecv), 1.00);
+                    out.pgoSendCommScale = std::clamp(beta4[2] / beta4[0], std::max(0.20, prSend), 2.25);
+                    double effBnk = beta4[3] / beta4[0];
+                    // Suppressor-variable guard on upward bankedRowOps inflation under real noise:
+                    // Stage-1 static balance makes banked negatively correlated with x0; when banked has
+                    // near-zero marginal correlation with yRtl under non-trivial noise, damp spurious upward
+                    // inflation back toward prBanked while leaving genuine dense banks (high r3y) and
+                    // downward sparse shrinkage (effBnk <= prBanked) untouched.
+                    const double noiseFloor = 1e-6 * (myU * myU / std::max(1.0, static_cast<double>(rRows.size())));
+                    if (effBnk > prBanked && sigma2 > noiseFloor)
+                    {
+                        const double r3y = pearsonCorr(vecX3, vecYRtl);
+                        const double posEv = std::clamp((r3y - 0.05) / 0.25, 0.0, 1.0);
+                        effBnk = prBanked + posEv * (effBnk - prBanked);
+                    }
+                    out.pgoBankedRowOps = std::clamp(effBnk, 0.05, 6.00);
+                    stats.usedCalibratedCommScale = true;
+                    stats.usedRidgeCommRegression = true;
+                    stats.usedCalibratedBankedOps = true;
+                    solvedRidge = true;
+                }
+            }
+            if (!solvedRidge && rRows.size() >= 8 && ss0 > 1.0 && ss1 > 1.0 && ss2 > 1.0)
+            {
+                std::array<std::array<double, 3>, 3> ABase{};
+                std::array<double, 3> rhsBase{};
+                const double bnkPrior = fitBanked ? opts.bankedRowOps : 0.0;
+                const double mx0b = mx0 + bnkPrior * mx3;
+                double ss0b = 0.0;
+                for (const auto &rr : rRows)
+                {
+                    const double dx[3] = {(rr.x0 + bnkPrior * rr.x3) - mx0b, rr.x1 - mx1, rr.x2 - mx2};
+                    const double dy = rr.yU - myU;
+                    ss0b += dx[0] * dx[0];
+                    for (int r = 0; r < 3; ++r)
+                    {
+                        rhsBase[r] += dx[r] * dy;
+                        for (int c = 0; c < 3; ++c) ABase[r][c] += dx[r] * dx[c];
+                    }
+                }
+                const std::array<double, 3> ssVec3{ss0b, ss1, ss2};
+                auto AOls = ABase;
+                for (std::size_t k = 0; k < 3; ++k) AOls[k][k] += 1e-6 * std::max(1.0, ssVec3[k]);
+                double sigma2 = 0.0;
+                std::array<double, 3> bOls{};
+                if (solve3x3(AOls, rhsBase, bOls))
+                {
+                    double rss = 0.0;
+                    for (const auto &rr : rRows)
+                    {
+                        const double dx[3] = {(rr.x0 + bnkPrior * rr.x3) - mx0b, rr.x1 - mx1, rr.x2 - mx2};
+                        const double pred = bOls[0] * dx[0] + bOls[1] * dx[1] + bOls[2] * dx[2];
+                        const double err = (rr.yU - myU) - pred;
+                        rss += err * err;
+                    }
+                    const double dof = std::max(1.0, static_cast<double>(rRows.size()) - 4.0);
+                    sigma2 = rss / dof;
+                }
+
+                double muRecv = prRecv, muSend = prSend;
+                estimateSharedCommPrior(sigma2, muRecv, muSend);
+
+                auto A = ABase;
+                auto rhs = rhsBase;
+                const std::array<double, 3> mu{1.0, muRecv, muSend};
+                const std::array<double, 3> taus{kTau0, kTau1, kTau2};
+                for (std::size_t k = 0; k < 3; ++k)
+                {
+                    const double lam = (sigma2 > 0.0) ? (sigma2 / (taus[k] * taus[k])) : (1e-9 * std::max(1.0, ssVec3[k]));
+                    A[k][k] += lam;
+                    rhs[k] += lam * mu[k];
+                }
+
+                std::array<double, 3> beta{};
+                if (solve3x3(A, rhs, beta) && beta[0] > 0.30)
+                {
+                    const double b0Clamped = std::clamp(beta[0], 0.55, 1.25);
+                    kappaPureScaleFactor = 1.0 / b0Clamped;
+                    out.pgoRecvCommScale = std::clamp(beta[1] / beta[0], std::max(0.15, prRecv), 1.00);
+                    out.pgoSendCommScale = std::clamp(beta[2] / beta[0], std::max(0.20, prSend), 2.25);
+                    stats.usedCalibratedCommScale = true;
+                    stats.usedRidgeCommRegression = true;
+                    solvedRidge = true;
+                }
             }
         }
         if (!solvedRidge)
@@ -926,9 +1061,10 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         const double kappa0 = sumX0 / sumYRtl;
         const double alphaRidgeBanked = (rBase >= 0.72) ? 0.10 : 0.50;
         const double prBanked = std::clamp(opts.bankedRowOps, 0.05, 6.00);
-        std::array<std::array<double, 2>, 2> A2{};
-        std::array<double, 2> rhs2{};
-        double ss3 = 0.0;
+        struct Row2 { double x0, x3, yU; };
+        std::vector<Row2> rows2;
+        rows2.reserve(validOrdParts);
+        double mx0 = 0.0, mx3 = 0.0, myU = 0.0;
         for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
         {
             if (prof.partEvalMs[p] <= 0.0) continue;
@@ -936,21 +1072,37 @@ ModelData calibratePostcutModel(const ModelData &inModel,
             const double x0 = zeroDpiCompScores.load0[p] + zeroDpiCompScores.load1[p];
             const double x3 = static_cast<double>(pm.banked);
             const double yU = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]) * kappa0;
-            A2[0][0] += x0 * x0;
-            A2[0][1] += x0 * x3;
-            A2[1][0] += x3 * x0;
-            A2[1][1] += x3 * x3;
-            rhs2[0] += x0 * yU;
-            rhs2[1] += x3 * yU;
-            ss3 += x3 * x3;
+            rows2.push_back({x0, x3, yU});
+            mx0 += x0; mx3 += x3; myU += yU;
         }
-        A2[1][1] += alphaRidgeBanked * ss3;
-        rhs2[1] += alphaRidgeBanked * ss3 * prBanked;
-        std::array<double, 2> beta2{};
-        if (solveLinearSystem<2>(A2, rhs2, beta2) && beta2[0] > 0.30)
+        const double invN = 1.0 / static_cast<double>(rows2.size());
+        mx0 *= invN; mx3 *= invN; myU *= invN;
+        std::array<std::array<double, 2>, 2> A2{};
+        std::array<double, 2> rhs2{};
+        double ss3 = 0.0;
+        for (const auto &rr : rows2)
         {
-            out.pgoBankedRowOps = std::clamp(beta2[1] / beta2[0], 0.05, 6.00);
-            stats.usedCalibratedBankedOps = true;
+            const double dx0 = rr.x0 - mx0;
+            const double dx3 = rr.x3 - mx3;
+            const double dy = rr.yU - myU;
+            A2[0][0] += dx0 * dx0;
+            A2[0][1] += dx0 * dx3;
+            A2[1][0] += dx3 * dx0;
+            A2[1][1] += dx3 * dx3;
+            rhs2[0] += dx0 * dy;
+            rhs2[1] += dx3 * dy;
+            ss3 += dx3 * dx3;
+        }
+        if (ss3 > 1.0)
+        {
+            A2[1][1] += alphaRidgeBanked * ss3;
+            rhs2[1] += alphaRidgeBanked * ss3 * prBanked;
+            std::array<double, 2> beta2{};
+            if (solveLinearSystem<2>(A2, rhs2, beta2) && beta2[0] > 0.30)
+            {
+                out.pgoBankedRowOps = std::clamp(beta2[1] / beta2[0], 0.05, 6.00);
+                stats.usedCalibratedBankedOps = true;
+            }
         }
     }
     stats.fittedRecvCommScale = out.pgoRecvCommScale;
@@ -1063,7 +1215,9 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 if (pr > 1.0 && tMs > 0.0)
                 {
                     const double rawRho = (tMs / meanMs) / (pr / meanPred);
-                    partRho[p] = std::clamp((1.0 - effGammaEmp) * 1.0 + effGammaEmp * rawRho, 0.65, 1.50);
+                    const double lo = std::clamp(opts.rhoMin, 0.50, 1.0);
+                    const double hi = std::max(lo, std::clamp(opts.rhoMax, 1.0, 2.0));
+                    partRho[p] = std::clamp((1.0 - effGammaEmp) * 1.0 + effGammaEmp * rawRho, lo, hi);
                 }
             }
             for (uint32_t d = 0; d < out.demandCount(); ++d)
@@ -1341,10 +1495,7 @@ void writeCalibrationReport(const std::filesystem::path &reportPath,
     if (!reportPath.parent_path().empty())
         std::filesystem::create_directories(reportPath.parent_path());
 
-    const auto commEval = buildCommunicationEvaluator(staticModel);
-    std::map<uint64_t, std::string> dummyOrigins;
-    for (const auto &v : commEval.model().values) dummyOrigins.emplace(v.key, "all");
-    const auto bundled = grhsim32::cutExposure(commEval.evaluate(stage1Assign, kMaxParts), maxBundleBits, dummyOrigins);
+    const auto bundled = computeBundledExposureFast(staticModel, stage1Assign, maxBundleBits);
 
     const auto staticSum = evaluateFull(staticModel, stage1Assign, isolatedCount);
     const auto staticScores = computePhaseScores(
@@ -1622,6 +1773,9 @@ struct ReweightHgrStats
     std::size_t stateEdges = 0;
     uint32_t remainingNodes = 0;
     std::size_t remainingEdges = 0;
+    uint32_t contractedAtoms = 0;
+    uint32_t contractedGroups = 0;
+    double effectiveStaticBlend = 0.45;
     std::vector<uint32_t> isolated;
     std::array<uint64_t, 6> axisTotals{};
     std::array<uint64_t, 6> axisMax{};
@@ -1699,20 +1853,46 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             diluteAdd(atomHot, atoms, scaledDyn, d);
     }
 
-    // Per-atom active state-bandwidth exposure (non-fanout-amplified)
-    for (uint32_t vi = 0; vi < m.valueCount(); ++vi)
+    // Per-atom active state-bandwidth exposure (non-fanout-amplified, aggregated by canonical reader set)
+    if (m.hasCanonicalReaderSets())
     {
-        const auto &ve = m.values[vi];
-        const auto readers = m.valueReaders(vi);
-        if (ve.writerAtom == wolvrix::lib::transform::kRepcutNoAtom || readers.empty()) continue;
-        const double words = static_cast<double>((ve.width + 63ULL) / 64ULL);
-        const double tau = (vi < m.valueFlipRateQ.size())
-            ? (static_cast<double>(m.valueFlipRateQ[vi]) / static_cast<double>(kFlipRateScale))
-            : 0.25;
-        const uint64_t actW = std::max<uint64_t>(
-            1ULL, static_cast<uint64_t>(std::llround(kVertScale * words * (0.05 + 0.95 * tau))));
-        atomComm[ve.writerAtom] += actW;
-        diluteAdd(atomComm, readers, actW, vi);
+        std::vector<uint64_t> rsActW(m.readerSetCount(), 0ULL);
+        for (uint32_t vi = 0; vi < m.valueCount(); ++vi)
+        {
+            const auto &ve = m.values[vi];
+            const uint32_t sid = m.valueReaderSetId[vi];
+            if (ve.writerAtom == wolvrix::lib::transform::kRepcutNoAtom || m.readerSetSpan(sid).empty()) continue;
+            const double words = static_cast<double>((ve.width + 63ULL) / 64ULL);
+            const double tau = (vi < m.valueFlipRateQ.size())
+                ? (static_cast<double>(m.valueFlipRateQ[vi]) / static_cast<double>(kFlipRateScale))
+                : 0.25;
+            const uint64_t actW = std::max<uint64_t>(
+                1ULL, static_cast<uint64_t>(std::llround(kVertScale * words * (0.05 + 0.95 * tau))));
+            atomComm[ve.writerAtom] += actW;
+            rsActW[sid] += actW;
+        }
+        for (uint32_t sid = 0; sid < m.readerSetCount(); ++sid)
+        {
+            if (rsActW[sid] > 0ULL)
+                diluteAdd(atomComm, m.readerSetSpan(sid), rsActW[sid], sid);
+        }
+    }
+    else
+    {
+        for (uint32_t vi = 0; vi < m.valueCount(); ++vi)
+        {
+            const auto &ve = m.values[vi];
+            const auto readers = m.valueReaders(vi);
+            if (ve.writerAtom == wolvrix::lib::transform::kRepcutNoAtom || readers.empty()) continue;
+            const double words = static_cast<double>((ve.width + 63ULL) / 64ULL);
+            const double tau = (vi < m.valueFlipRateQ.size())
+                ? (static_cast<double>(m.valueFlipRateQ[vi]) / static_cast<double>(kFlipRateScale))
+                : 0.25;
+            const uint64_t actW = std::max<uint64_t>(
+                1ULL, static_cast<uint64_t>(std::llround(kVertScale * words * (0.05 + 0.95 * tau))));
+            atomComm[ve.writerAtom] += actW;
+            diluteAdd(atomComm, readers, actW, vi);
+        }
     }
 
     // 2. Construct 6-axis vertex weights (guarding against int32_t total-weight overflow in Mt-KaHyPar)
@@ -1745,13 +1925,74 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         }
     };
 
+    // Detect twin-atom clusters sharing heavy high-degree cones (deg >= 1000 && staticFull >= 1000,
+    // matching Mt-KaHyPar's default maxnet-ignore=1000 horizon). When large (>= 1000-atom) heavy
+    // twin-atom clusters exist, adaptively relax staticBlend so a cold giant cluster fits inside a
+    // single super-vertex without starving dynamic capacity on Axis 1.
+    constexpr std::size_t kMinHeavyConeDeg = 1000u;
+    constexpr uint64_t kMinHeavyConeSf = 1000ULL;
+    constexpr std::size_t kMinContractClusterAtoms = 1000u;
+    struct DedupSpanHash {
+        std::size_t operator()(std::span<const uint32_t> s) const noexcept {
+            uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(s.size()) * 0x9e3779b97f4a7c15ULL);
+            for (uint32_t v : s)
+                h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct DedupSpanEq {
+        bool operator()(std::span<const uint32_t> a, std::span<const uint32_t> b) const noexcept {
+            return a.size() == b.size() &&
+                   (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(uint32_t)) == 0);
+        }
+    };
+    std::vector<std::vector<uint32_t>> rawHeavyClusters;
+    {
+        std::vector<uint8_t> isForceIsoPre(nAtoms, 0u);
+        for (uint32_t node : opts.forceIsolated)
+            if (node < nAtoms) isForceIsoPre[node] = 1u;
+        std::unordered_map<std::span<const uint32_t>, uint32_t, DedupSpanHash, DedupSpanEq> seenHeavy;
+        std::vector<std::span<const uint32_t>> uniqueHeavy;
+        for (uint32_t d = 0; d < nDem; ++d)
+        {
+            const auto sp = m.demandSpan(d);
+            if (sp.size() < kMinHeavyConeDeg || m.demandStaticFull[d] < kMinHeavyConeSf) continue;
+            auto [it, ins] = seenHeavy.emplace(sp, static_cast<uint32_t>(uniqueHeavy.size()));
+            if (ins) uniqueHeavy.push_back(sp);
+        }
+        if (!uniqueHeavy.empty())
+        {
+            std::vector<std::vector<uint32_t>> atomSig(nAtoms);
+            for (uint32_t hid = 0; hid < uniqueHeavy.size(); ++hid)
+            {
+                for (uint32_t a : uniqueHeavy[hid])
+                {
+                    if (a < nAtoms && !isForceIsoPre[a]) atomSig[a].push_back(hid);
+                }
+            }
+            std::map<std::vector<uint32_t>, std::vector<uint32_t>> bySig;
+            for (uint32_t a = 0; a < nAtoms; ++a)
+            {
+                if (!atomSig[a].empty()) bySig[atomSig[a]].push_back(a);
+            }
+            for (auto &[sig, atoms] : bySig)
+            {
+                if (atoms.size() >= kMinContractClusterAtoms)
+                    rawHeavyClusters.push_back(std::move(atoms));
+            }
+        }
+    }
+    const double effectiveStaticBlend = !rawHeavyClusters.empty()
+        ? std::min(std::clamp(opts.staticBlend, 0.0, 1.0), 0.15)
+        : std::clamp(opts.staticBlend, 0.0, 1.0);
+
     for (uint32_t a = 0; a < nAtoms; ++a)
     {
         weights[a][0] = axis0[a];
         weights[a][4] = axis0[a];
         weights[a][5] = axis0[a];
     }
-    fillBlendedAxis(1, atomStatic, sumStatic, std::clamp(opts.staticBlend, 0.0, 1.0));
+    fillBlendedAxis(1, atomStatic, sumStatic, effectiveStaticBlend);
     fillBlendedAxis(2, atomHot, sumHot, std::clamp(opts.hotBlend, 0.0, 1.0));
     fillBlendedAxis(3, atomComm, sumComm, std::clamp(opts.commBlend, 0.0, 1.0));
 
@@ -2039,30 +2280,23 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             atomAct[a] = 0.01;
     }
 
-    // Build state-cut hyperedges identically to initial_graph.hpp using RepcutAssignmentModel + valueFlipRateQ
-    const auto commEval = buildCommunicationEvaluator(m);
-    const auto &nm = commEval.model();
-    std::vector<std::pair<std::vector<uint32_t>, uint32_t>> valueEdges;
-    valueEdges.reserve(m.valueCount());
-    const uint32_t pinScaleArg = (opts.stateEdgeScale > 0.0) ? 1u : 0u;
-    for (uint32_t vi = 0; vi < m.valueCount(); ++vi)
+    // Build state-cut hyperedges directly from canonical reader sets (zero 874M-element copies!)
+    std::vector<uint32_t> localValSetId, localRsOffsets, localRsAtoms;
+    const std::vector<uint32_t> *valSetIdPtr = &m.valueReaderSetId;
+    const std::vector<uint32_t> *rsOffPtr = &m.readerSetOffsets;
+    const std::vector<uint32_t> *rsAtomsPtr = &m.readerSetAtoms;
+    if (!m.hasCanonicalReaderSets())
     {
-        auto pins = grhsim32::stateCutPins(nm.values[vi], nm, pinScaleArg);
-        if (pins.size() <= 1) continue;
-        const double tau = (vi < m.valueFlipRateQ.size())
-            ? (static_cast<double>(m.valueFlipRateQ[vi]) / static_cast<double>(kFlipRateScale))
-            : 0.25;
-        const double effScale = opts.stateEdgeScale *
-            (opts.stateStaticFloor + (1.0 - opts.stateStaticFloor) * tau);
-        const double w = 1.0 + (static_cast<double>(m.values[vi].width) / 64.0) * effScale;
-        const uint32_t wInt = static_cast<uint32_t>(std::clamp<int64_t>(std::llround(w), 1LL, 65535LL));
-        valueEdges.emplace_back(std::move(pins), wInt);
+        m.buildCanonicalReaderSets(localValSetId, localRsOffsets, localRsAtoms);
+        valSetIdPtr = &localValSetId;
+        rsOffPtr = &localRsOffsets;
+        rsAtomsPtr = &localRsAtoms;
     }
-    // Keep non-replicable negedge latch/state owners co-located with their consumers so fused
-    // single-eval partitions never incur a mid-cycle cross-partition negedge spin-wait barrier.
-    for (const auto &[na, da] : collectNegOwnerConsumerPairs(m))
-        if (na != da)
-            valueEdges.emplace_back(std::vector<uint32_t>{std::min(na, da), std::max(na, da)}, 50000u);
+    const uint32_t nRs = rsOffPtr->empty() ? 0u : static_cast<uint32_t>(rsOffPtr->size() - 1);
+    auto getRsSpan = [&](uint32_t sid) noexcept -> std::span<const uint32_t> {
+        const uint32_t off = (*rsOffPtr)[sid];
+        return {rsAtomsPtr->data() + off, (*rsOffPtr)[sid + 1] - off};
+    };
 
     std::size_t pieceMultiCount = 0;
     std::vector<uint32_t> pieceEdgeWeights(m.pieceCount(), 0u);
@@ -2080,42 +2314,111 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             std::clamp<int64_t>(std::llround(w), 1LL, static_cast<int64_t>(INT_MAX)));
     }
 
-    // Exact km1-preserving hyperedge deduplication (merges identical sorted pin sets, summing weights).
-    struct DedupSpanHash {
-        std::size_t operator()(std::span<const uint32_t> s) const noexcept {
-            uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(s.size()) * 0x9e3779b97f4a7c15ULL);
-            for (uint32_t v : s)
-                h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            return static_cast<std::size_t>(h);
-        }
-    };
-    struct DedupSpanEq {
-        bool operator()(std::span<const uint32_t> a, std::span<const uint32_t> b) const noexcept {
-            return a.size() == b.size() &&
-                   (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(uint32_t)) == 0);
-        }
-    };
+    // Exact km1-preserving hyperedge deduplication (merges identical sorted pin sets, summing weights)
+    // while preserving the exact canonical first-seen order (pieces -> values in vi order -> negPairs).
     struct DedupEdge {
         std::span<const uint32_t> pins;
         uint64_t weight = 0;
     };
     std::vector<DedupEdge> dedupEdges;
     std::unordered_map<std::span<const uint32_t>, std::size_t, DedupSpanHash, DedupSpanEq> dedupIdx;
-    dedupEdges.reserve(m.pieceCount() + valueEdges.size());
-    dedupIdx.reserve(m.pieceCount() + valueEdges.size());
-    auto addDedupEdge = [&](std::span<const uint32_t> pins, uint32_t w) {
-        if (pins.size() <= 1 || w == 0) return;
+    dedupEdges.reserve(m.pieceCount() + nRs + 65536u);
+    dedupIdx.reserve(m.pieceCount() + nRs + 65536u);
+    auto addDedupEdge = [&](std::span<const uint32_t> pins, uint64_t w) -> std::size_t {
+        if (pins.size() <= 1 || w == 0) return SIZE_MAX;
         auto [it, inserted] = dedupIdx.emplace(pins, dedupEdges.size());
-        if (inserted) dedupEdges.push_back({pins, static_cast<uint64_t>(w)});
-        else dedupEdges[it->second].weight += static_cast<uint64_t>(w);
+        if (inserted) {
+            dedupEdges.push_back({pins, w});
+            return dedupEdges.size() - 1;
+        } else {
+            dedupEdges[it->second].weight += w;
+            return it->second;
+        }
     };
     for (uint32_t p = 0; p < m.pieceCount(); ++p)
     {
         const auto pins = m.pieceSpan(p);
         if (pins.size() > 1) addDedupEdge(pins, pieceEdgeWeights[p]);
     }
-    for (const auto &[pins, weight] : valueEdges)
-        addDedupEdge(pins, weight);
+
+    std::vector<int64_t> rsDirectEdgeIdx(nRs, -1);
+    std::unordered_map<uint64_t, std::size_t> extraPairEdgeIdx;
+    extraPairEdgeIdx.reserve(m.valueCount() / 4u + 64u);
+    std::deque<std::vector<uint32_t>> ownedValuePins;
+    const uint32_t pinScaleArg = (opts.stateEdgeScale > 0.0) ? 1u : 0u;
+    std::size_t stateEdgeCount = 0;
+
+    for (uint32_t vi = 0; vi < m.valueCount(); ++vi)
+    {
+        const auto &ve = m.values[vi];
+        const uint32_t sid = (*valSetIdPtr)[vi];
+        const auto rspan = getRsSpan(sid);
+        const double tau = (vi < m.valueFlipRateQ.size())
+            ? (static_cast<double>(m.valueFlipRateQ[vi]) / static_cast<double>(kFlipRateScale))
+            : 0.25;
+        const double effScale = opts.stateEdgeScale *
+            (opts.stateStaticFloor + (1.0 - opts.stateStaticFloor) * tau);
+        const double w = 1.0 + (static_cast<double>(ve.width) / 64.0) * effScale;
+        const uint32_t wInt = static_cast<uint32_t>(std::clamp<int64_t>(std::llround(w), 1LL, 65535LL));
+
+        if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+        {
+            if (rspan.empty()) continue;
+            if (std::binary_search(rspan.begin(), rspan.end(), ve.writerAtom))
+            {
+                if (rspan.size() <= 1) continue;
+                if (rsDirectEdgeIdx[sid] >= 0) {
+                    dedupEdges[static_cast<std::size_t>(rsDirectEdgeIdx[sid])].weight += static_cast<uint64_t>(wInt);
+                } else {
+                    rsDirectEdgeIdx[sid] = static_cast<int64_t>(addDedupEdge(rspan, static_cast<uint64_t>(wInt)));
+                }
+                ++stateEdgeCount;
+            }
+            else
+            {
+                const uint64_t key = (static_cast<uint64_t>(sid) << 32) | static_cast<uint64_t>(ve.writerAtom);
+                auto pit = extraPairEdgeIdx.find(key);
+                if (pit != extraPairEdgeIdx.end()) {
+                    dedupEdges[pit->second].weight += static_cast<uint64_t>(wInt);
+                } else {
+                    std::vector<uint32_t> pins;
+                    pins.reserve(rspan.size() + 1);
+                    const auto pos = std::lower_bound(rspan.begin(), rspan.end(), ve.writerAtom);
+                    pins.insert(pins.end(), rspan.begin(), pos);
+                    pins.push_back(ve.writerAtom);
+                    pins.insert(pins.end(), pos, rspan.end());
+                    ownedValuePins.push_back(std::move(pins));
+                    const std::size_t eIdx = addDedupEdge(ownedValuePins.back(), static_cast<uint64_t>(wInt));
+                    if (eIdx != SIZE_MAX) extraPairEdgeIdx.emplace(key, eIdx);
+                }
+                ++stateEdgeCount;
+            }
+        }
+        else
+        {
+            if (!pinScaleArg || rspan.empty()) continue;
+            std::vector<uint32_t> pins(rspan.begin(), rspan.end());
+            for (const auto &user : m.inferredOwners.at(ve.inferredOwner).userAtoms)
+                pins.insert(pins.end(), user.begin(), user.end());
+            std::sort(pins.begin(), pins.end());
+            pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+            if (pins.size() > 1)
+            {
+                ownedValuePins.push_back(std::move(pins));
+                addDedupEdge(ownedValuePins.back(), static_cast<uint64_t>(wInt));
+                ++stateEdgeCount;
+            }
+        }
+    }
+    // Keep non-replicable negedge latch/state owners co-located with their consumers so fused
+    // single-eval partitions never incur a mid-cycle cross-partition negedge spin-wait barrier.
+    for (const auto &[na, da] : collectNegOwnerConsumerPairs(m))
+        if (na != da)
+        {
+            ownedValuePins.push_back(std::vector<uint32_t>{std::min(na, da), std::max(na, da)});
+            addDedupEdge(ownedValuePins.back(), 50000ULL);
+            ++stateEdgeCount;
+        }
 
     const std::size_t totalEdges = dedupEdges.size();
     std::filesystem::create_directories(outDir);
@@ -2155,22 +2458,154 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         output.close();
     }
 
-    // 4. Isolate oversized nodes & write reduced_pgo.hgr + isolation_pgo.json
+    // 4. Isolate oversized nodes, contract heavy high-degree twin-atom clusters into feasible
+    //    super-vertices (preventing Mt-KaHyPar maxnet-ignore blindness & km1 local-minimum scattering),
+    //    and write reduced_pgo.hgr + isolation_pgo.json.
     const auto isolated = selectOversizedNodesPgo(
         weights, opts.partitions, opts.epsilonNum, opts.epsilonDen, opts.forceIsolated);
-    std::vector<int32_t> dense(nAtoms, -1);
-    std::vector<uint32_t> remaining;
-    remaining.reserve(nAtoms - isolated.size());
+    std::vector<uint8_t> isIso(nAtoms, 0u);
+    for (uint32_t node : isolated) isIso.at(node) = 1u;
+
+    std::vector<std::vector<uint32_t>> contractedGroups;
+    uint32_t contractedAtomTotal = 0;
+    if (!rawHeavyClusters.empty() && opts.partitions > isolated.size() + 1u)
     {
-        std::vector<uint8_t> isIso(nAtoms, 0u);
-        for (uint32_t node : isolated) isIso.at(node) = 1u;
-        for (uint32_t node = 0; node < nAtoms; ++node)
+        const uint64_t lanes = opts.partitions - static_cast<uint64_t>(isolated.size());
+        std::array<uint64_t, 6> totOrd{};
+        for (uint32_t a = 0; a < nAtoms; ++a)
+            if (!isIso[a])
+                for (std::size_t ax = 0; ax < 6; ++ax) totOrd[ax] += weights[a][ax];
+        std::array<double, 6> cap{};
+        for (std::size_t ax = 0; ax < 6; ++ax)
         {
-            if (!isIso[node])
+            const uint64_t ceilAvg = (totOrd[ax] + lanes - 1u) / lanes;
+            cap[ax] = static_cast<double>(ceilAvg) *
+                      static_cast<double>(opts.epsilonDen + opts.epsilonNum) /
+                      static_cast<double>(opts.epsilonDen);
+        }
+        auto maxRatio = [&](const std::array<uint64_t, 6> &w) -> double {
+            double r = 0.0;
+            for (std::size_t ax = 0; ax < 6; ++ax)
+                if (cap[ax] > 0.0) r = std::max(r, static_cast<double>(w[ax]) / cap[ax]);
+            return r;
+        };
+
+        for (const auto &rawAtoms : rawHeavyClusters)
+        {
+            std::vector<uint32_t> atoms;
+            atoms.reserve(rawAtoms.size());
+            for (uint32_t a : rawAtoms)
             {
-                dense[node] = static_cast<int32_t>(remaining.size() + 1u);
-                remaining.push_back(node);
+                if (a < nAtoms && !isIso[a] && maxRatio(weights[a]) <= 0.30)
+                    atoms.push_back(a);
             }
+            if (atoms.size() < kMinContractClusterAtoms) continue;
+            std::array<uint64_t, 6> sw{};
+            for (uint32_t a : atoms)
+                for (std::size_t ax = 0; ax < 6; ++ax) sw[ax] += weights[a][ax];
+            const double mr = maxRatio(sw);
+            const uint32_t chunks = (mr <= 0.80) ? 1u : static_cast<uint32_t>(std::ceil(mr / 0.55));
+            if (chunks == 1u)
+            {
+                contractedAtomTotal += static_cast<uint32_t>(atoms.size());
+                contractedGroups.push_back(std::move(atoms));
+                continue;
+            }
+            // Try contiguous slicing first to preserve local neighbor affinity
+            std::vector<std::vector<uint32_t>> cand(chunks);
+            std::vector<std::array<uint64_t, 6>> candW(chunks);
+            const std::size_t chunkSz = (atoms.size() + chunks - 1u) / chunks;
+            double worstR = 0.0;
+            for (uint32_t c = 0; c < chunks; ++c)
+            {
+                const std::size_t beg = static_cast<std::size_t>(c) * chunkSz;
+                const std::size_t end = std::min(atoms.size(), beg + chunkSz);
+                for (std::size_t i = beg; i < end; ++i)
+                {
+                    cand[c].push_back(atoms[i]);
+                    for (std::size_t ax = 0; ax < 6; ++ax) candW[c][ax] += weights[atoms[i]][ax];
+                }
+                worstR = std::max(worstR, maxRatio(candW[c]));
+            }
+            if (worstR > 0.88)
+            {
+                // Fallback to greedy min-load balancing across chunks
+                cand.assign(chunks, {});
+                candW.assign(chunks, {});
+                std::vector<uint32_t> sortedAtoms = atoms;
+                std::sort(sortedAtoms.begin(), sortedAtoms.end(), [&](uint32_t lhs, uint32_t rhs) {
+                    const double rl = maxRatio(weights[lhs]);
+                    const double rr = maxRatio(weights[rhs]);
+                    if (rl != rr) return rl > rr;
+                    return lhs < rhs;
+                });
+                for (uint32_t a : sortedAtoms)
+                {
+                    uint32_t bestC = 0;
+                    double bestAfter = 1e18;
+                    for (uint32_t c = 0; c < chunks; ++c)
+                    {
+                        std::array<uint64_t, 6> tmpW = candW[c];
+                        for (std::size_t ax = 0; ax < 6; ++ax) tmpW[ax] += weights[a][ax];
+                        const double afterR = maxRatio(tmpW);
+                        if (afterR < bestAfter)
+                        {
+                            bestAfter = afterR;
+                            bestC = c;
+                        }
+                    }
+                    cand[bestC].push_back(a);
+                    for (std::size_t ax = 0; ax < 6; ++ax) candW[bestC][ax] += weights[a][ax];
+                }
+                worstR = 0.0;
+                for (uint32_t c = 0; c < chunks; ++c)
+                {
+                    std::sort(cand[c].begin(), cand[c].end());
+                    worstR = std::max(worstR, maxRatio(candW[c]));
+                }
+            }
+            if (worstR <= 0.95)
+            {
+                for (auto &grp : cand)
+                {
+                    if (!grp.empty())
+                    {
+                        contractedAtomTotal += static_cast<uint32_t>(grp.size());
+                        contractedGroups.push_back(std::move(grp));
+                    }
+                }
+            }
+        }
+        std::sort(contractedGroups.begin(), contractedGroups.end(),
+                  [](const auto &a, const auto &b) { return a.front() < b.front(); });
+        const std::size_t remNodes =
+            contractedGroups.size() + (static_cast<std::size_t>(nAtoms) - isolated.size() - contractedAtomTotal);
+        if (remNodes < lanes)
+        {
+            contractedGroups.clear();
+            contractedAtomTotal = 0;
+        }
+    }
+
+    std::vector<int32_t> dense(nAtoms, -1);
+    std::vector<std::array<uint64_t, 6>> reducedWeights;
+    reducedWeights.reserve(contractedGroups.size() + (nAtoms - isolated.size() - contractedAtomTotal));
+    for (std::size_t g = 0; g < contractedGroups.size(); ++g)
+    {
+        std::array<uint64_t, 6> gw{};
+        for (uint32_t node : contractedGroups[g])
+        {
+            dense.at(node) = static_cast<int32_t>(g + 1u);
+            for (std::size_t ax = 0; ax < 6; ++ax) gw[ax] += weights[node][ax];
+        }
+        reducedWeights.push_back(gw);
+    }
+    for (uint32_t node = 0; node < nAtoms; ++node)
+    {
+        if (!isIso[node] && dense[node] < 0)
+        {
+            dense[node] = static_cast<int32_t>(reducedWeights.size() + 1u);
+            reducedWeights.push_back(weights[node]);
         }
     }
 
@@ -2182,17 +2617,67 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         blankHdr.push_back('\n');
         reducedOut.putStr(blankHdr);
         std::vector<uint32_t> remappedPins;
-        auto emitReducedEdge = [&](std::span<const uint32_t> pins, uint32_t weight) {
-            remappedPins.clear();
-            for (const uint32_t atom : pins)
+        if (contractedGroups.empty())
+        {
+            for (const auto &e : dedupEdges)
             {
-                const int32_t mapped = dense.at(atom);
-                if (mapped > 0) remappedPins.push_back(static_cast<uint32_t>(mapped));
+                const uint32_t cw = static_cast<uint32_t>(
+                    std::min<uint64_t>(std::max<uint64_t>(1ULL, e.weight), static_cast<uint64_t>(INT_MAX)));
+                remappedPins.clear();
+                for (const uint32_t atom : e.pins)
+                {
+                    const int32_t mapped = dense.at(atom);
+                    if (mapped > 0) remappedPins.push_back(static_cast<uint32_t>(mapped));
+                }
+                if (remappedPins.size() >= 2)
+                {
+                    reducedOut.putUint(cw);
+                    for (uint32_t mp : remappedPins)
+                    {
+                        reducedOut.putChar(' ');
+                        reducedOut.putUint(mp);
+                    }
+                    reducedOut.putChar('\n');
+                    ++keptEdges;
+                }
             }
-            if (remappedPins.size() >= 2)
+        }
+        else
+        {
+            struct VecHash {
+                std::size_t operator()(const std::vector<uint32_t> &v) const noexcept {
+                    uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(v.size()) * 0x9e3779b97f4a7c15ULL);
+                    for (uint32_t x : v)
+                        h ^= static_cast<uint64_t>(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    return static_cast<std::size_t>(h);
+                }
+            };
+            std::vector<std::pair<std::vector<uint32_t>, uint64_t>> redEdges;
+            std::unordered_map<std::vector<uint32_t>, std::size_t, VecHash> redIdx;
+            redEdges.reserve(dedupEdges.size());
+            redIdx.reserve(dedupEdges.size());
+            for (const auto &e : dedupEdges)
             {
-                reducedOut.putUint(weight);
-                for (uint32_t mp : remappedPins)
+                remappedPins.clear();
+                for (const uint32_t atom : e.pins)
+                {
+                    const int32_t mapped = dense.at(atom);
+                    if (mapped > 0) remappedPins.push_back(static_cast<uint32_t>(mapped));
+                }
+                if (remappedPins.size() < 2) continue;
+                std::sort(remappedPins.begin(), remappedPins.end());
+                remappedPins.erase(std::unique(remappedPins.begin(), remappedPins.end()), remappedPins.end());
+                if (remappedPins.size() < 2) continue;
+                auto [it, ins] = redIdx.emplace(remappedPins, redEdges.size());
+                if (ins) redEdges.emplace_back(remappedPins, e.weight);
+                else redEdges[it->second].second += e.weight;
+            }
+            for (const auto &[pins, w] : redEdges)
+            {
+                const uint32_t cw = static_cast<uint32_t>(
+                    std::min<uint64_t>(std::max<uint64_t>(1ULL, w), static_cast<uint64_t>(INT_MAX)));
+                reducedOut.putUint(cw);
+                for (uint32_t mp : pins)
                 {
                     reducedOut.putChar(' ');
                     reducedOut.putUint(mp);
@@ -2200,23 +2685,19 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
                 reducedOut.putChar('\n');
                 ++keptEdges;
             }
-        };
-        for (const auto &e : dedupEdges)
-        {
-            const uint32_t cw = static_cast<uint32_t>(
-                std::min<uint64_t>(std::max<uint64_t>(1ULL, e.weight), static_cast<uint64_t>(INT_MAX)));
-            emitReducedEdge(e.pins, cw);
         }
-        for (uint32_t node : remaining)
+        for (const auto &row : reducedWeights)
         {
             for (std::size_t ax = 0; ax < 6; ++ax)
             {
+                if (row[ax] > INT_MAX)
+                    throw std::runtime_error("reduced PGO six-axis node weight exceeds solver range");
                 if (ax) reducedOut.putChar(' ');
-                reducedOut.putUint(weights[node][ax]);
+                reducedOut.putUint(row[ax]);
             }
             reducedOut.putChar('\n');
         }
-        std::string hdr = std::to_string(keptEdges) + " " + std::to_string(remaining.size()) + " 11 6";
+        std::string hdr = std::to_string(keptEdges) + " " + std::to_string(reducedWeights.size()) + " 11 6";
         if (hdr.size() < 127) hdr.append(127 - hdr.size(), ' ');
         hdr.push_back('\n');
         reducedOut.seekAndWrite(0, hdr);
@@ -2229,7 +2710,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         isoOut << "{\n"
                << "  \"nodes\": " << nAtoms << ",\n"
                << "  \"edges\": " << totalEdges << ",\n"
-               << "  \"remaining_nodes\": " << remaining.size() << ",\n"
+               << "  \"remaining_nodes\": " << reducedWeights.size() << ",\n"
                << "  \"remaining_edges\": " << keptEdges << ",\n"
                << "  \"dimensions\": 6,\n"
                << "  \"partitions\": " << opts.partitions << ",\n"
@@ -2243,6 +2724,17 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             for (std::size_t ax = 0; ax < 6; ++ax)
                 isoOut << (ax ? ", " : "") << weights[isolated[i]][ax];
             isoOut << "]";
+        }
+        if (!contractedGroups.empty())
+        {
+            isoOut << "],\n  \"contracted_groups\": [";
+            for (std::size_t g = 0; g < contractedGroups.size(); ++g)
+            {
+                isoOut << (g ? ", [" : "[");
+                for (std::size_t i = 0; i < contractedGroups[g].size(); ++i)
+                    isoOut << (i ? ", " : "") << contractedGroups[g][i];
+                isoOut << "]";
+            }
         }
         isoOut << "]\n}\n";
         if (!isoOut) throw std::runtime_error("isolation_pgo.json output failed");
@@ -2259,9 +2751,12 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
     st.nodes = nAtoms;
     st.edges = totalEdges;
     st.pieceEdges = pieceMultiCount;
-    st.stateEdges = valueEdges.size();
-    st.remainingNodes = static_cast<uint32_t>(remaining.size());
+    st.stateEdges = stateEdgeCount;
+    st.remainingNodes = static_cast<uint32_t>(reducedWeights.size());
     st.remainingEdges = keptEdges;
+    st.contractedAtoms = contractedAtomTotal;
+    st.contractedGroups = static_cast<uint32_t>(contractedGroups.size());
+    st.effectiveStaticBlend = effectiveStaticBlend;
     st.isolated = isolated;
     for (uint32_t a = 0; a < nAtoms; ++a)
     {
@@ -2886,29 +3381,29 @@ int runSelfTest()
         //         from grouped scalar kRegisterWritePort (`!isMem`) even at low enable firing rates.
         {
             ModelData mMem;
-            mMem.atomCount = 3; // atom 0 isolated, atom 1 grouped scalar reg writes, atom 2 ungrouped mem write ports
-            mMem.atomSinkCount = {0, 8, 8};
-            mMem.atomBankedCount = {0, 0, 0};
-            mMem.atomDpicCalls = {0, 0, 0};
-            mMem.atomDpicOperandBits = {0, 0, 0};
-            mMem.atomDpicResultBits = {0, 0, 0};
-            mMem.atomHgrWeights.assign(3, {100, 100, 100, 100, 100, 100});
-            mMem.demandOffsets = {0, 1, 2};
-            mMem.demandAtoms = {1, 2};
-            mMem.demandStaticFull = {100, 100};
-            mMem.demandFixedRaw0 = {100, 100};
-            mMem.demandFixedRaw1 = {0, 0};
-            mMem.demandFixedLeg0 = {50, 50};
-            mMem.demandFixedLeg1 = {0, 0};
-            mMem.demandFixedExp0 = {0, 0};
-            mMem.demandFixedExp1 = {0, 0};
+            mMem.atomCount = 5; // atom 0 isolated, 1 grouped scalar reg, 2 ungrouped mem, 3 sparse reg (enGroup=1), 4 non-sparse reg (enGroup=1)
+            mMem.atomSinkCount = {0, 8, 8, 8, 8};
+            mMem.atomBankedCount = {0, 0, 0, 0, 0};
+            mMem.atomDpicCalls = {0, 0, 0, 0, 0};
+            mMem.atomDpicOperandBits = {0, 0, 0, 0, 0};
+            mMem.atomDpicResultBits = {0, 0, 0, 0, 0};
+            mMem.atomHgrWeights.assign(5, {100, 100, 100, 100, 100, 100});
+            mMem.demandOffsets = {0, 1, 2, 3, 4};
+            mMem.demandAtoms = {1, 2, 3, 4};
+            mMem.demandStaticFull = {100, 100, 100, 100};
+            mMem.demandFixedRaw0 = {100, 100, 100, 100};
+            mMem.demandFixedRaw1 = {0, 0, 0, 0};
+            mMem.demandFixedLeg0 = {50, 50, 50, 50};
+            mMem.demandFixedLeg1 = {0, 0, 0, 0};
+            mMem.demandFixedExp0 = {0, 0, 0, 0};
+            mMem.demandFixedExp1 = {0, 0, 0, 0};
             mMem.ownerOffsets = {0};
             mMem.pieceOffsets = {0};
             mMem.valueReaderOffsets = {0};
 
             OpTableData tabMem;
-            tabMem.atomCount = 3;
-            tabMem.demandCount = 2;
+            tabMem.atomCount = 5;
+            tabMem.demandCount = 4;
             PgoProfileData profMem;
             profMem.warmupCycles = 1000;
             profMem.sampledCycles = 4000;
@@ -2943,16 +3438,41 @@ int runSelfTest()
                 tabMem.ops.push_back(memW);
                 profMem.opSamples.push_back(MappedOpSample{
                     .opSymHash = memW.opSymHash, .minFires = 80, .maxFires = 80, .isCommitEn = 1, .copyCount = 1, .sumFires = 80});
+
+                OpTableRecord spRegW = regW;
+                spRegW.opSymHash = fnv1a64("_sp_reg_w_" + std::to_string(k));
+                spRegW.demandId = 2;
+                spRegW.enGroup = 1;
+                spRegW.flags = static_cast<uint8_t>(OpPgoClass::kWriteSparseGuarded);
+                mMem.demandFixedExp0[2] += 64;
+                tabMem.ops.push_back(spRegW);
+                profMem.opSamples.push_back(MappedOpSample{
+                    .opSymHash = spRegW.opSymHash, .minFires = 80, .maxFires = 80, .isCommitEn = 1, .copyCount = 1, .sumFires = 80});
+
+                OpTableRecord ungrpRegW = regW;
+                ungrpRegW.opSymHash = fnv1a64("_ungrp_reg_w_" + std::to_string(k));
+                ungrpRegW.demandId = 3;
+                ungrpRegW.enGroup = 1;
+                ungrpRegW.flags = static_cast<uint8_t>(OpPgoClass::kWriteGuarded);
+                mMem.demandFixedExp0[3] += 64;
+                tabMem.ops.push_back(ungrpRegW);
+                profMem.opSamples.push_back(MappedOpSample{
+                    .opSymHash = ungrpRegW.opSymHash, .minFires = 80, .maxFires = 80, .isCommitEn = 1, .copyCount = 1, .sumFires = 80});
             }
-            std::vector<uint32_t> assignMem = {0, 1, 2};
+            std::vector<uint32_t> assignMem = {0, 1, 2, 3, 4};
             CalibrateOptions memOpts{};
             memOpts.gammaEmp = 0.0;
             memOpts.autoCommScale = false;
             const auto mMemCal = calibratePostcutModel(mMem, tabMem, profMem, assignMem, 1, 256, memOpts);
-            if (mMemCal.demandFixedExp0[1] <= 25ULL * mMemCal.demandFixedExp0[0])
+            if (mMemCal.demandFixedExp0[1] <= 15ULL * mMemCal.demandFixedExp0[0])
             {
                 std::filesystem::remove_all(tmpDir);
                 throw std::runtime_error("self-test failed: kMemoryWritePort commit work did not exceed grouped scalar register write work");
+            }
+            if (mMemCal.demandFixedExp0[3] <= 10ULL * mMemCal.demandFixedExp0[2])
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: non-sparse kWriteGuarded (enGroup=1) did not carry guard-check floor over sparse kWriteSparseGuarded");
             }
         }
         // Test 10: 4x4 ridge calibration self-calibrates pgoBankedRowOps for both dense and sparse accumulate banks
@@ -3153,6 +3673,212 @@ int runSelfTest()
                 throw std::runtime_error("self-test failed: genuinely hot oversized atom was not isolated");
             }
         }
+        // Test 12: Heavy high-degree twin-atom cluster contraction + adaptive staticBlend
+        {
+            constexpr uint32_t kCluster = 1024;
+            constexpr uint32_t kHot = 176;
+            constexpr uint32_t kN = kCluster + kHot;
+            ModelData mCon;
+            mCon.pgoCalibrated = true;
+            mCon.atomCount = kN;
+            mCon.atomSinkCount.assign(kN, 1u);
+            mCon.atomBankedCount.assign(kN, 0u);
+            mCon.atomDpicCalls.assign(kN, 0u);
+            mCon.atomDpicOperandBits.assign(kN, 0u);
+            mCon.atomDpicResultBits.assign(kN, 0u);
+            mCon.atomHgrWeights.assign(kN, {10, 10, 10, 10, 10, 10});
+            mCon.ownerOffsets = {0};
+            mCon.valueReaderOffsets = {0};
+            // Demand 0: giant cold 1024-atom cone (sf=100k, dyn=2k)
+            mCon.demandOffsets.push_back(0);
+            for (uint32_t a = 0; a < kCluster; ++a) mCon.demandAtoms.push_back(a);
+            mCon.demandOffsets.push_back(static_cast<uint32_t>(mCon.demandAtoms.size()));
+            mCon.demandStaticFull.push_back(100000u);
+            mCon.demandFixedRaw0.push_back(100000u);
+            mCon.demandFixedRaw1.push_back(0u);
+            mCon.demandFixedLeg0.push_back(2000u);
+            mCon.demandFixedLeg1.push_back(0u);
+            mCon.demandFixedExp0.push_back(2000ULL * 64ULL);
+            mCon.demandFixedExp1.push_back(0ULL);
+            // Mirror as piece 0 + add cross-cluster piece connecting atom 0 and atom kCluster
+            mCon.pieceOffsets.push_back(0);
+            for (uint32_t a = 0; a < kCluster; ++a) mCon.pieceAtoms.push_back(a);
+            mCon.pieceOffsets.push_back(static_cast<uint32_t>(mCon.pieceAtoms.size()));
+            mCon.pieceWeights.push_back(50000u);
+            mCon.pieceAtoms.push_back(0u);
+            mCon.pieceAtoms.push_back(kCluster);
+            mCon.pieceOffsets.push_back(static_cast<uint32_t>(mCon.pieceAtoms.size()));
+            mCon.pieceWeights.push_back(100u);
+            // Demands 1..kHot: individual hot atoms (sf=500, dyn=500 -> total hot dyn=88k across 8 lanes = 11k/lane)
+            for (uint32_t i = 0; i < kHot; ++i)
+            {
+                mCon.demandAtoms.push_back(kCluster + i);
+                mCon.demandOffsets.push_back(static_cast<uint32_t>(mCon.demandAtoms.size()));
+                mCon.demandStaticFull.push_back(500u);
+                mCon.demandFixedRaw0.push_back(500u);
+                mCon.demandFixedRaw1.push_back(0u);
+                mCon.demandFixedLeg0.push_back(500u);
+                mCon.demandFixedLeg1.push_back(0u);
+                mCon.demandFixedExp0.push_back(500ULL * 64ULL);
+                mCon.demandFixedExp1.push_back(0ULL);
+            }
+            ReweightHgrOptions rwCon{};
+            rwCon.partitions = 8;
+            rwCon.staticBlend = 0.45;
+            const auto stCon = reweightHgrFromPgoModel(mCon, tmpDir / "rw_contract", rwCon);
+            if (stCon.contractedAtoms != kCluster || stCon.contractedGroups == 0 ||
+                !stCon.isolated.empty() || stCon.effectiveStaticBlend > 0.16 ||
+                stCon.remainingNodes != stCon.contractedGroups + kHot)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: heavy-cone super-vertex contraction mismatch");
+            }
+            std::ifstream isoIn(tmpDir / "rw_contract" / "isolation_pgo.json");
+            std::string isoTxt((std::istreambuf_iterator<char>(isoIn)), std::istreambuf_iterator<char>());
+            if (isoTxt.find("\"contracted_groups\"") == std::string::npos)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: isolation_pgo.json missing contracted_groups");
+            }
+        }
+        // Test 13: Empirical Bayes MAP 4x4 ridge prevents suppressor-variable bankedRowOps explosion
+        //          under realistic hardware noise when banked is negatively correlated with x0 and
+        //          has near-zero marginal correlation with yRtl, while still recovering noisy dense banks.
+        {
+            constexpr uint32_t kNParts = 17; // part 0 isolated, parts 1..16 ordinary
+            ModelData mSup;
+            mSup.atomCount = kNParts;
+            mSup.atomSinkCount.assign(kNParts, 0u);
+            mSup.atomBankedCount.assign(kNParts, 0u);
+            mSup.atomDpicCalls.assign(kNParts, 0u);
+            mSup.atomDpicOperandBits.assign(kNParts, 0u);
+            mSup.atomDpicResultBits.assign(kNParts, 0u);
+            mSup.atomHgrWeights.assign(kNParts, {100, 100, 100, 100, 100, 100});
+            mSup.ownerOffsets = {0};
+            mSup.pieceOffsets = {0};
+            mSup.demandOffsets.push_back(0);
+            OpTableData tabSup;
+            tabSup.atomCount = kNParts;
+            tabSup.demandCount = kNParts - 1;
+            PgoProfileData profSupSparse;
+            profSupSparse.warmupCycles = 1000;
+            profSupSparse.sampledCycles = 4000;
+            profSupSparse.hasCleanPartTiming = true;
+            std::vector<uint32_t> assignSup(kNParts);
+            for (uint32_t p = 0; p < kNParts; ++p) assignSup[p] = p;
+
+            mSup.valueReaderOffsets.push_back(0);
+            for (uint32_t p = 1; p < kNParts; ++p)
+            {
+                const uint32_t d = p - 1;
+                mSup.demandAtoms.push_back(p);
+                mSup.demandOffsets.push_back(static_cast<uint32_t>(mSup.demandAtoms.size()));
+                constexpr uint32_t kOpsPerDem = 16u;
+                const uint32_t compLevel = (p * 5u) % 8u;
+                const uint32_t compOps = kOpsPerDem * (1400u + 450u * compLevel);
+                // Negatively correlated with x0 (mirrors Stage-1 static balance)
+                const uint32_t bankedRows = 300u + 500u * (7u - compLevel) + 150u * (p % 3u);
+                mSup.atomBankedCount[p] = bankedRows;
+                mSup.demandStaticFull.push_back(compOps);
+                mSup.demandFixedRaw0.push_back(compOps);
+                mSup.demandFixedRaw1.push_back(0u);
+                mSup.demandFixedLeg0.push_back(compOps / 2u);
+                mSup.demandFixedLeg1.push_back(0u);
+                mSup.demandFixedExp0.push_back(static_cast<uint64_t>(compOps) * 32ULL);
+                mSup.demandFixedExp1.push_back(0ULL);
+
+                const uint16_t stmtQ4 = static_cast<uint16_t>(16u * (1800u + 500u * compLevel));
+                const uint32_t firstOpRec = static_cast<uint32_t>(tabSup.ops.size());
+                for (uint32_t k = 0; k < kOpsPerDem; ++k)
+                {
+                    OpTableRecord opR{};
+                    opR.opSymHash = fnv1a64("_sup_op_" + std::to_string(p) + "_" + std::to_string(k));
+                    opR.demandId = d;
+                    opR.condItemIdx = -1;
+                    opR.bodyWork = compOps / kOpsPerDem;
+                    opR.staticPrior = 0.5f;
+                    opR.fixedMask = 1u;
+                    opR.flags = static_cast<uint8_t>(OpPgoClass::kCompute);
+                    opR.staticExpWork = (compOps / kOpsPerDem) * 32u;
+                    tabSup.ops.push_back(opR);
+                    profSupSparse.opSamples.push_back(MappedOpSample{
+                        .opSymHash = opR.opSymHash,
+                        .minFires = 2000,
+                        .maxFires = 2000,
+                        .isCommitEn = 0,
+                        .copyCount = 1,
+                        .emittedStmtQ4 = stmtQ4,
+                        .sumFires = 2000});
+                }
+
+                const uint32_t dstP = (p % (kNParts - 1)) + 1u;
+                const uint32_t width = 64u * (80u + 40u * (p % 4u));
+                ValueEntry ve{.key = 200ULL + p, .writerAtom = p, .inferredOwner = wolvrix::lib::transform::kRepcutNoAtom, .width = width};
+                mSup.values.push_back(ve);
+                mSup.valueReaderAtoms.push_back(dstP);
+                mSup.valueReaderOffsets.push_back(static_cast<uint32_t>(mSup.valueReaderAtoms.size()));
+                const uint64_t vHash = fnv1a64("_sup_val_" + std::to_string(p));
+                ValueTableRecord vr{};
+                vr.valSymHash = vHash;
+                vr.writerOpRec = firstOpRec;
+                vr.readerOffset = 0u;
+                vr.readerCount = 0u;
+                vr.staticTau = 0.25f;
+                tabSup.values.push_back(vr);
+                profSupSparse.valSliceSamples.push_back(MappedValSliceSample{.valSymHash = vHash, .minFires = 1000u + 250u * (p % 5u)});
+            }
+            tabSup.valueCount = static_cast<uint32_t>(tabSup.values.size());
+
+            CalibrateOptions probeOpts{};
+            probeOpts.autoCommScale = false;
+            probeOpts.autoBankedRowOps = false;
+            probeOpts.bankedRowOps = 0.0;
+            probeOpts.gammaEmp = 0.0;
+            probeOpts.autoGammaDpic = false;
+            probeOpts.fixedGammaDpic = 0.0;
+            const auto mRef = calibratePostcutModel(mSup, tabSup, profSupSparse, assignSup, 1, 256, probeOpts);
+            const auto refSum = evaluateFull(mRef, assignSup, 1);
+            const auto refCommEval = buildCommunicationEvaluator(mRef);
+            std::map<uint64_t, std::string> refDummyOrigins;
+            for (const auto &v : refCommEval.model().values) refDummyOrigins.emplace(v.key, "all");
+            const auto refBund = grhsim32::cutExposure(refCommEval.evaluate(assignSup, kMaxParts), 256, refDummyOrigins);
+            ObjectiveParams zp = defaultObjectiveParamsForModel(mRef);
+            zp.bankedRowOps = 0.0;
+            zp.pgoRecvCommScale = 0.0;
+            zp.pgoSendCommScale = 0.0;
+            const auto zsc = computePhaseScores(refSum.parts, refBund.words, 1, zp, refSum.activeTotalWordUnits);
+            constexpr double kScaleMs = 0.05;
+            for (uint32_t p = 1; p < kNParts; ++p)
+            {
+                const auto &pm = refSum.parts[p];
+                const double x0 = zsc.load0[p] + zsc.load1[p];
+                const double actR = static_cast<double>(pm.activeRecvWordUnits) / static_cast<double>(kFlipRateScale);
+                const double actS = static_cast<double>(pm.activeSentWordUnits) / static_cast<double>(kFlipRateScale);
+                const double x1 = 10.0 * actR + 1.8 * static_cast<double>(pm.bundledRecvWords) + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                const double x2 = 4.0 * actS + 0.20 * static_cast<double>(pm.uniqueSentWords);
+                const double x3 = static_cast<double>(pm.banked);
+                // Steep slope + negative intercept + CPI noise that would trigger suppressor blowup in naive centered OLS
+                const double noise = 4500.0 * std::sin(static_cast<double>(p) * 2.13);
+                profSupSparse.partEvalMs[p] = std::max(50.0, kScaleMs * (1.25 * x0 - 9000.0 + 0.15 * x3 + noise));
+                profSupSparse.partInputApplyMs[p] = kScaleMs * (0.45 * x1);
+                profSupSparse.partUpdatePushMs[p] = kScaleMs * (0.55 * x2);
+            }
+            CalibrateOptions supOpts{};
+            supOpts.gammaEmp = 0.0;
+            supOpts.autoGammaDpic = false;
+            supOpts.fixedGammaDpic = 0.0;
+            supOpts.autoCommScale = true;
+            supOpts.autoBankedRowOps = true;
+            supOpts.bankedRowOps = 0.5;
+            const auto mSupCal = calibratePostcutModel(mSup, tabSup, profSupSparse, assignSup, 1, 256, supOpts);
+            if (!(mSupCal.pgoBankedRowOps <= 0.85))
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error(
+                    "self-test failed: noisy suppressor inflated pgoBankedRowOps=" +
+                    std::to_string(mSupCal.pgoBankedRowOps));
+            }
+        }
     }
     std::filesystem::remove_all(tmpDir);
 
@@ -3219,6 +3945,9 @@ int main(int argc, char **argv)
                       << " (pieces=" << st.pieceEdges << " state=" << st.stateEdges << ")"
                       << " remaining_nodes=" << st.remainingNodes
                       << " remaining_edges=" << st.remainingEdges
+                      << " contracted_atoms=" << st.contractedAtoms
+                      << " contracted_groups=" << st.contractedGroups
+                      << " static_blend=" << st.effectiveStaticBlend
                       << " isolated=[";
             for (std::size_t i = 0; i < st.isolated.size(); ++i)
                 std::cout << (i ? "," : "") << st.isolated[i];
@@ -3272,6 +4001,8 @@ int main(int argc, char **argv)
                 else { opts.autoBankedRowOps = false; opts.bankedRowOps = std::stod(v); }
             }
             else if (arg == "--gamma-emp") opts.gammaEmp = std::stod(needVal());
+            else if (arg == "--rho-min") opts.rhoMin = std::stod(needVal());
+            else if (arg == "--rho-max") opts.rhoMax = std::stod(needVal());
             else if (arg == "--comm-scale")
             {
                 const std::string v = needVal();

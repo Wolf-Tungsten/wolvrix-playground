@@ -27,6 +27,15 @@ inline constexpr char kMagicV3[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
                                       'O', 'S', 'T', 'C', 'U', 'T', '3', '\0'};
 inline constexpr char kMagicV4[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
                                       'O', 'S', 'T', 'C', 'U', 'T', '4', '\0'};
+// Canonicalized ReaderSet compact binary variants (byte 15 = 'R', 100% lossless deduplication)
+inline constexpr char kMagicR[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
+                                     'O', 'S', 'T', 'C', 'U', 'T', '1', 'R'};
+inline constexpr char kMagicV2R[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
+                                       'O', 'S', 'T', 'C', 'U', 'T', '2', 'R'};
+inline constexpr char kMagicV3R[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
+                                       'O', 'S', 'T', 'C', 'U', 'T', '3', 'R'};
+inline constexpr char kMagicV4R[16] = {'G', 'R', 'H', 'S', 'I', 'M', '_', 'P',
+                                       'O', 'S', 'T', 'C', 'U', 'T', '4', 'R'};
 inline constexpr uint32_t kMaxParts = 32;
 inline constexpr uint32_t kMaxPgoBuckets = 32;
 inline constexpr uint32_t kFlipRateScale = 1024;
@@ -87,10 +96,15 @@ struct ModelData
     std::vector<uint32_t> pieceAtoms;
     std::vector<uint32_t> pieceWeights;
 
-    // Normalized directed state/effect values CSR (for exact communication tracking)
+    // Normalized directed state/effect values CSR (for exact communication tracking).
+    // Either stored flat in legacy (valueReaderOffsets, valueReaderAtoms) OR losslessly deduplicated
+    // into canonical reader sets (valueReaderSetId, readerSetOffsets, readerSetAtoms).
     std::vector<ValueEntry> values;
-    std::vector<uint32_t> valueReaderOffsets; // size = values.size() + 1
-    std::vector<uint32_t> valueReaderAtoms;
+    std::vector<uint32_t> valueReaderOffsets; // legacy flat CSR: size = values.size() + 1
+    std::vector<uint32_t> valueReaderAtoms;   // legacy flat CSR
+    std::vector<uint32_t> valueReaderSetId;   // canonical: size = values.size()
+    std::vector<uint32_t> readerSetOffsets;   // canonical: size = readerSetCount() + 1
+    std::vector<uint32_t> readerSetAtoms;     // canonical: unique sorted reader-atom sets
 
     // Inferred read-only owners (rare; 1 in XiangShan)
     std::vector<wolvrix::lib::transform::RepcutInferredOwner> inferredOwners;
@@ -115,6 +129,14 @@ struct ModelData
     uint32_t ownerSetCount() const { return ownerOffsets.empty() ? 0u : static_cast<uint32_t>(ownerOffsets.size() - 1); }
     uint32_t pieceCount() const { return pieceOffsets.empty() ? 0u : static_cast<uint32_t>(pieceOffsets.size() - 1); }
     uint32_t valueCount() const { return static_cast<uint32_t>(values.size()); }
+    bool hasCanonicalReaderSets() const noexcept
+    {
+        return !readerSetOffsets.empty() && valueReaderSetId.size() == values.size();
+    }
+    uint32_t readerSetCount() const noexcept
+    {
+        return readerSetOffsets.empty() ? 0u : static_cast<uint32_t>(readerSetOffsets.size() - 1);
+    }
 
     std::span<const uint32_t> demandSpan(uint32_t d) const
     {
@@ -128,9 +150,95 @@ struct ModelData
     {
         return {pieceAtoms.data() + pieceOffsets[p], pieceOffsets[p + 1] - pieceOffsets[p]};
     }
-    std::span<const uint32_t> valueReaders(uint32_t v) const
+    std::span<const uint32_t> readerSetSpan(uint32_t s) const noexcept
     {
+        return {readerSetAtoms.data() + readerSetOffsets[s], readerSetOffsets[s + 1] - readerSetOffsets[s]};
+    }
+    std::span<const uint32_t> valueReaders(uint32_t v) const noexcept
+    {
+        if (hasCanonicalReaderSets()) return readerSetSpan(valueReaderSetId[v]);
         return {valueReaderAtoms.data() + valueReaderOffsets[v], valueReaderOffsets[v + 1] - valueReaderOffsets[v]};
+    }
+    uint32_t valueReaderSet(uint32_t v) const noexcept
+    {
+        return hasCanonicalReaderSets() ? valueReaderSetId[v] : v;
+    }
+
+    static inline uint64_t hashAtomSpan(std::span<const uint32_t> sp) noexcept
+    {
+        uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(sp.size()) * 0x9e3779b97f4a7c15ULL);
+        for (uint32_t a : sp)
+            h ^= static_cast<uint64_t>(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+
+    void buildCanonicalReaderSets(std::vector<uint32_t> &outValSetId,
+                                  std::vector<uint32_t> &outRsOffsets,
+                                  std::vector<uint32_t> &outRsAtoms) const
+    {
+        const uint32_t nVal = valueCount();
+        outValSetId.assign(nVal, 0u);
+        outRsOffsets.clear();
+        outRsAtoms.clear();
+        outRsOffsets.push_back(0u);
+        if (nVal == 0) return;
+
+        std::unordered_map<uint64_t, uint32_t> headByHash;
+        headByHash.reserve(std::min<std::size_t>(nVal, 262144u));
+        std::vector<uint32_t> nextInBucket;
+        nextInBucket.reserve(std::min<std::size_t>(nVal, 262144u));
+
+        for (uint32_t v = 0; v < nVal; ++v)
+        {
+            const auto sp = valueReaders(v);
+            const uint64_t h = hashAtomSpan(sp);
+            uint32_t found = UINT32_MAX;
+            auto it = headByHash.find(h);
+            if (it != headByHash.end())
+            {
+                for (uint32_t sid = it->second; sid != UINT32_MAX; sid = nextInBucket[sid])
+                {
+                    const uint32_t off = outRsOffsets[sid];
+                    const uint32_t len = outRsOffsets[sid + 1] - off;
+                    if (len == sp.size() &&
+                        (len == 0u || std::memcmp(outRsAtoms.data() + off, sp.data(), len * sizeof(uint32_t)) == 0))
+                    {
+                        found = sid;
+                        break;
+                    }
+                }
+            }
+            if (found == UINT32_MAX)
+            {
+                const uint32_t sid = static_cast<uint32_t>(outRsOffsets.size() - 1);
+                outRsAtoms.insert(outRsAtoms.end(), sp.begin(), sp.end());
+                outRsOffsets.push_back(static_cast<uint32_t>(outRsAtoms.size()));
+                if (it == headByHash.end())
+                {
+                    nextInBucket.push_back(UINT32_MAX);
+                    headByHash.emplace(h, sid);
+                }
+                else
+                {
+                    nextInBucket.push_back(it->second);
+                    it->second = sid;
+                }
+                found = sid;
+            }
+            outValSetId[v] = found;
+        }
+    }
+
+    void canonicalizeReaderSets()
+    {
+        if (hasCanonicalReaderSets()) return;
+        std::vector<uint32_t> valSetId, rsOffsets, rsAtoms;
+        buildCanonicalReaderSets(valSetId, rsOffsets, rsAtoms);
+        valueReaderSetId = std::move(valSetId);
+        readerSetOffsets = std::move(rsOffsets);
+        readerSetAtoms = std::move(rsAtoms);
+        std::vector<uint32_t>().swap(valueReaderOffsets);
+        std::vector<uint32_t>().swap(valueReaderAtoms);
     }
 };
 
@@ -182,9 +290,11 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
     std::filesystem::create_directories(path.parent_path());
     std::ofstream os(path, std::ios::binary | std::ios::trunc);
     if (!os) throw std::runtime_error("cannot open postcut model for write: " + path.string());
+    std::vector<char> ioBuf(1 << 20);
+    os.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
     const bool useV4 = m.pgoCalibrated && (m.pgoBucketCount >= 2);
     const bool useV3 = useV4 || (m.pgoCalibrated && (m.pgoRecvCommScale != 1.0 || m.pgoSendCommScale != 1.0));
-    os.write(useV4 ? kMagicV4 : (useV3 ? kMagicV3 : (m.pgoCalibrated ? kMagicV2 : kMagic)), sizeof(kMagic));
+    os.write(useV4 ? kMagicV4R : (useV3 ? kMagicV3R : (m.pgoCalibrated ? kMagicV2R : kMagicR)), sizeof(kMagic));
     detail_io::writePod(os, m.atomCount);
 
     detail_io::writeVec(os, m.atomSinkCount);
@@ -213,8 +323,20 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
     detail_io::writeVec(os, m.pieceWeights);
 
     detail_io::writeVec(os, m.values);
-    detail_io::writeVec(os, m.valueReaderOffsets);
-    detail_io::writeVec(os, m.valueReaderAtoms);
+    if (m.hasCanonicalReaderSets())
+    {
+        detail_io::writeVec(os, m.valueReaderSetId);
+        detail_io::writeVec(os, m.readerSetOffsets);
+        detail_io::writeVec(os, m.readerSetAtoms);
+    }
+    else
+    {
+        std::vector<uint32_t> valSetId, rsOffsets, rsAtoms;
+        m.buildCanonicalReaderSets(valSetId, rsOffsets, rsAtoms);
+        detail_io::writeVec(os, valSetId);
+        detail_io::writeVec(os, rsOffsets);
+        detail_io::writeVec(os, rsAtoms);
+    }
 
     const uint64_t infCount = m.inferredOwners.size();
     detail_io::writePod(os, infCount);
@@ -252,12 +374,15 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
 {
     std::ifstream is(path, std::ios::binary);
     if (!is) throw std::runtime_error("cannot open postcut model: " + path.string());
+    std::vector<char> ioBuf(1 << 20);
+    is.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
     char magic[sizeof(kMagic)]{};
     is.read(magic, sizeof(magic));
-    const bool isV1 = is && (std::memcmp(magic, kMagic, sizeof(kMagic)) == 0);
-    const bool isV2 = is && (std::memcmp(magic, kMagicV2, sizeof(kMagicV2)) == 0);
-    const bool isV3 = is && (std::memcmp(magic, kMagicV3, sizeof(kMagicV3)) == 0);
-    const bool isV4 = is && (std::memcmp(magic, kMagicV4, sizeof(kMagicV4)) == 0);
+    const bool hasCompactRs = is && (magic[15] == 'R');
+    const bool isV1 = is && (std::memcmp(magic, hasCompactRs ? kMagicR : kMagic, sizeof(kMagic)) == 0);
+    const bool isV2 = is && (std::memcmp(magic, hasCompactRs ? kMagicV2R : kMagicV2, sizeof(kMagic)) == 0);
+    const bool isV3 = is && (std::memcmp(magic, hasCompactRs ? kMagicV3R : kMagicV3, sizeof(kMagic)) == 0);
+    const bool isV4 = is && (std::memcmp(magic, hasCompactRs ? kMagicV4R : kMagicV4, sizeof(kMagic)) == 0);
     if (!isV1 && !isV2 && !isV3 && !isV4)
         throw std::runtime_error("invalid postcut model magic: " + path.string());
 
@@ -307,8 +432,20 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
     detail_io::readVec(is, m.pieceWeights);
 
     detail_io::readVec(is, m.values);
-    detail_io::readVec(is, m.valueReaderOffsets);
-    detail_io::readVec(is, m.valueReaderAtoms);
+    if (hasCompactRs)
+    {
+        detail_io::readVec(is, m.valueReaderSetId);
+        detail_io::readVec(is, m.readerSetOffsets);
+        detail_io::readVec(is, m.readerSetAtoms);
+        if (m.valueReaderSetId.size() != m.values.size() || m.readerSetOffsets.empty())
+            throw std::runtime_error("invalid compact reader sets in postcut model: " + path.string());
+    }
+    else
+    {
+        detail_io::readVec(is, m.valueReaderOffsets);
+        detail_io::readVec(is, m.valueReaderAtoms);
+        m.canonicalizeReaderSets();
+    }
 
     const uint64_t infCount = detail_io::readPod<uint64_t>(is);
     m.inferredOwners.resize(static_cast<std::size_t>(infCount));
@@ -355,6 +492,190 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
         }
     }
     return m;
+}
+
+inline std::vector<uint32_t> computeInferredOwnerParts(const ModelData &m, std::span<const uint32_t> assign)
+{
+    std::vector<uint32_t> infPart(m.inferredOwners.size(), wolvrix::lib::transform::kRepcutNoAtom);
+    for (std::size_t idx = 0; idx < m.inferredOwners.size(); ++idx)
+    {
+        std::array<uint32_t, kMaxParts> votes{};
+        for (const auto &ua : m.inferredOwners[idx].userAtoms)
+        {
+            uint32_t mask = 0u;
+            for (uint32_t a : ua) mask |= (1u << assign[a]);
+            while (mask)
+            {
+                const uint32_t p = static_cast<uint32_t>(__builtin_ctz(mask));
+                mask &= (mask - 1u);
+                ++votes[p];
+            }
+        }
+        uint32_t best = 0;
+        for (uint32_t p = 1; p < kMaxParts; ++p)
+            if (votes[p] > votes[best]) best = p;
+        infPart[idx] = (votes[best] == 0u) ? wolvrix::lib::transform::kRepcutNoAtom : best;
+    }
+    return infPart;
+}
+
+inline std::vector<uint32_t> computeReaderSetMasks(const ModelData &m, std::span<const uint32_t> assign)
+{
+    const uint32_t nRs = m.readerSetCount();
+    std::vector<uint32_t> masks(nRs, 0u);
+    for (uint32_t s = 0; s < nRs; ++s)
+    {
+        uint32_t mask = 0u;
+        for (uint32_t r : m.readerSetSpan(s))
+            mask |= (1u << assign[r]);
+        masks[s] = mask;
+    }
+    return masks;
+}
+
+// Fast exact bundled CutExposure directly from ModelData using canonical reader sets.
+// Bit-for-bit identical to grhsim32::cutExposure(buildCommunicationEvaluator(m).evaluate(assign, 32), cap, dummyOrigins)
+// without copying reader-atom lists into RepcutAssignmentEvaluator.
+inline grhsim32::CutExposure computeBundledExposureFast(const ModelData &m,
+                                                        std::span<const uint32_t> assign,
+                                                        uint32_t maxBundleBits)
+{
+    using namespace wolvrix::lib::transform;
+    if (assign.size() != m.atomCount)
+        throw std::runtime_error("assignment length mismatch");
+    const auto infPart = computeInferredOwnerParts(m, assign);
+    const bool useRs = m.hasCanonicalReaderSets();
+    const auto rsMasks = useRs ? computeReaderSetMasks(m, assign) : std::vector<uint32_t>{};
+
+    struct GroupData
+    {
+        uint32_t ownerPart = 0;
+        uint32_t rmask = 0;
+        uint64_t width = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> members; // (key, width)
+    };
+    std::unordered_map<uint64_t, uint32_t> groupIdxByKey;
+    groupIdxByKey.reserve(16384);
+    std::vector<GroupData> groups;
+    groups.reserve(16384);
+
+    for (uint32_t v = 0; v < m.valueCount(); ++v)
+    {
+        const auto &ve = m.values[v];
+        const uint32_t ownerPart = (ve.writerAtom != kRepcutNoAtom)
+                                       ? assign[ve.writerAtom]
+                                       : infPart.at(ve.inferredOwner);
+        uint32_t rmask = 0u;
+        if (useRs)
+        {
+            rmask = rsMasks[m.valueReaderSetId[v]];
+        }
+        else
+        {
+            for (uint32_t r : m.valueReaders(v))
+                rmask |= (1u << assign[r]);
+        }
+        if (ownerPart == kRepcutNoAtom)
+        {
+            if (rmask != 0u)
+                throw std::invalid_argument("read-only storage has readers but no owner votes");
+            continue;
+        }
+        rmask &= ~(1u << ownerPart);
+        if (!rmask) continue;
+
+        const uint64_t gk = (static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask);
+        auto [it, inserted] = groupIdxByKey.emplace(gk, static_cast<uint32_t>(groups.size()));
+        if (inserted)
+        {
+            GroupData gd;
+            gd.ownerPart = ownerPart;
+            gd.rmask = rmask;
+            groups.push_back(std::move(gd));
+        }
+        auto &g = groups[it->second];
+        g.width += ve.width;
+        g.members.emplace_back(ve.key, ve.width);
+    }
+
+    grhsim32::CutExposure result;
+    auto &allMod = result.modules["all"];
+    std::vector<uint32_t> readerParts;
+    std::vector<detail::RepcutBoundaryValueDesc> descs;
+    readerParts.reserve(kMaxParts);
+    for (auto &g : groups)
+    {
+        if (g.members.size() > 1 &&
+            !std::is_sorted(g.members.begin(), g.members.end(),
+                            [](const auto &a, const auto &b) { return a.first < b.first; }))
+        {
+            std::sort(g.members.begin(), g.members.end(),
+                      [](const auto &a, const auto &b) { return a.first < b.first; });
+        }
+        readerParts.clear();
+        uint32_t rm = g.rmask;
+        while (rm)
+        {
+            const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rm));
+            rm &= (rm - 1u);
+            readerParts.push_back(rp);
+        }
+        const uint64_t nReaders = readerParts.size();
+        descs.clear();
+        descs.reserve(g.members.size());
+        for (const auto &[k, w] : g.members)
+        {
+            descs.push_back({k, g.ownerPart, static_cast<int64_t>(w), readerParts});
+            ++allMod.values;
+            allMod.bits += w;
+            allMod.deliveredBits += w * nReaders;
+        }
+        result.cutValues += descs.size();
+        result.logicalBits += g.width;
+        result.deliveredBits += g.width * nReaders;
+        const auto account = [&](uint64_t width) {
+            const uint64_t words = width / 64 + (width % 64 != 0);
+            const uint64_t wide = width > 64 ? words : 0;
+            ++result.sources;
+            result.deliveries += nReaders;
+            result.words += words * nReaders;
+            result.wideWords += wide * nReaders;
+            result.sent[g.ownerPart] += words * nReaders;
+            result.wideSent[g.ownerPart] += wide * nReaders;
+            for (const uint32_t dst : readerParts)
+            {
+                result.received[dst] += words;
+                result.wideReceived[dst] += wide;
+            }
+        };
+        const auto bundled = detail::buildRepcutBoundaryBundles(descs, maxBundleBits);
+        if (bundled.groups.empty())
+        {
+            if (descs.size() != 1)
+                throw std::logic_error("missing transfer group");
+            account(g.width);
+        }
+        else
+        {
+            for (const auto &bg : bundled.groups)
+            {
+                account(bg.totalWidth);
+                if (bg.sourceLowBit >= 0)
+                {
+                    ++result.sourceSlices;
+                    if (bg.sourceLowBit == 0)
+                        result.receiverJoins += nReaders;
+                }
+                else if (bg.members.size() > 1)
+                {
+                    ++result.sourceConcats;
+                    result.receiverSlices += bg.members.size() * nReaders;
+                }
+            }
+        }
+    }
+    if (groups.empty()) result.modules.clear();
+    return result;
 }
 
 inline wolvrix::lib::transform::RepcutAssignmentEvaluator buildCommunicationEvaluator(const ModelData &m)
@@ -579,27 +900,10 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
             out.pieceKm1 += static_cast<uint64_t>(m.pieceWeights[p]) * static_cast<uint64_t>(__builtin_popcount(mask) - 1);
     }
 
-    // Inferred owners
-    std::vector<uint32_t> infPart(m.inferredOwners.size(), 0u);
-    for (std::size_t idx = 0; idx < m.inferredOwners.size(); ++idx)
-    {
-        std::array<uint32_t, kMaxParts> votes{};
-        for (const auto &ua : m.inferredOwners[idx].userAtoms)
-        {
-            uint32_t mask = 0u;
-            for (uint32_t a : ua) mask |= (1u << assign[a]);
-            while (mask)
-            {
-                const uint32_t p = static_cast<uint32_t>(__builtin_ctz(mask));
-                mask &= (mask - 1u);
-                ++votes[p];
-            }
-        }
-        uint32_t best = 0;
-        for (uint32_t p = 1; p < kMaxParts; ++p)
-            if (votes[p] > votes[best]) best = p;
-        infPart[idx] = best;
-    }
+    // Inferred owners & canonical reader-set partition bitmasks
+    const auto infPart = computeInferredOwnerParts(m, assign);
+    const bool useRs = m.hasCanonicalReaderSets();
+    const auto rsMasks = useRs ? computeReaderSetMasks(m, assign) : std::vector<uint32_t>{};
 
     // Unbundled & bundled value word exposure
     const bool hasValBuckets = (nBuck >= 2 &&
@@ -613,8 +917,16 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
                                        ? assign[ve.writerAtom]
                                        : infPart.at(ve.inferredOwner);
         uint32_t rmask = 0u;
-        for (uint32_t r : m.valueReaders(v))
-            rmask |= (1u << assign[r]);
+        if (useRs)
+        {
+            rmask = rsMasks[m.valueReaderSetId[v]];
+        }
+        else
+        {
+            for (uint32_t r : m.valueReaders(v))
+                rmask |= (1u << assign[r]);
+        }
+        if (ownerPart == wolvrix::lib::transform::kRepcutNoAtom) continue;
         rmask &= ~(1u << ownerPart);
         if (!rmask) continue;
         transferBits[(static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask)] += ve.width;

@@ -3,17 +3,21 @@
 #include "postcut_model.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
@@ -161,250 +165,296 @@ private:
     std::size_t size_ = 0;
 };
 
-class IncrementalRefiner
+// Immutable reverse-CSR topology built ONCE per ModelData and shared read-only across all refine threads.
+// Indexes values through canonical deduplicated reader sets (23x smaller & faster on split high-fanout cones).
+struct RefinerTopology
 {
-public:
-    static constexpr uint32_t kValWriterBit = 1u << 31;
-    static constexpr uint32_t kValReaderBit = 1u << 30;
-    static constexpr uint32_t kValIdMask    = (1u << 30) - 1u;
+    const ModelData &m;
+    std::vector<uint32_t> localValRsId;
+    std::vector<uint32_t> localRsOffsets;
+    std::vector<uint32_t> localRsAtoms;
+    const std::vector<uint32_t> *valRsIdPtr = nullptr;
+    const std::vector<uint32_t> *rsOffsetsPtr = nullptr;
+    const std::vector<uint32_t> *rsAtomsPtr = nullptr;
+    uint32_t nRs = 0;
 
-    IncrementalRefiner(const ModelData &m, std::vector<uint32_t> initAssign, uint32_t isolatedCount)
-        : m_(m), assign_(std::move(initAssign)), isolated_(isolatedCount), transferBits_(32768)
+    std::vector<uint8_t> basePinnedAtom;
+    std::vector<uint32_t> atomDemOffsets, atomDemIds;
+    std::vector<uint32_t> ownSize;
+    std::vector<uint32_t> atomOwnOffsets, atomOwnIds;
+    std::vector<uint64_t> demandTotalExp;
+    std::vector<uint32_t> demCondOffsets, demCondIds;
+    std::vector<uint32_t> ownCondOffsets, ownCondIds;
+    std::vector<uint32_t> atomWriteValOffsets, atomWriteValIds;
+    std::vector<uint8_t> valWriterInReaders;
+    std::vector<uint32_t> atomRsOffsets, atomRsIds;
+    std::vector<uint32_t> rsValOffsets, rsValIds;
+    std::vector<uint32_t> rsSize;
+    std::vector<std::pair<uint32_t, uint32_t>> negPairs;
+    std::vector<uint32_t> atomNegPairOffsets, atomNegPairIds;
+
+    explicit RefinerTopology(const ModelData &model) : m(model)
     {
-        if (assign_.size() != m_.atomCount)
-            throw std::runtime_error("IncrementalRefiner assignment size mismatch");
+        const uint32_t nAtoms = m.atomCount;
+        const uint32_t nDem = m.demandCount();
+        const uint32_t nOwn = m.ownerSetCount();
+        const uint32_t nCond = static_cast<uint32_t>(m.condItems.size());
+        const uint32_t nVal = m.valueCount();
 
-        const uint32_t nAtoms = m_.atomCount;
-        const uint32_t nDem = m_.demandCount();
-        const uint32_t nOwn = m_.ownerSetCount();
-        const uint32_t nCond = static_cast<uint32_t>(m_.condItems.size());
-        const uint32_t nVal = m_.valueCount();
-        if (nVal >= (1u << 30))
-            throw std::runtime_error("IncrementalRefiner value count exceeds 30-bit flag encoding");
-        nBuck_ = (m_.pgoCalibrated && m_.pgoBucketCount >= 2 && m_.pgoBucketCount <= kMaxPgoBuckets &&
-                  m_.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * m_.pgoBucketCount)
-                     ? m_.pgoBucketCount
-                     : 0u;
-        hasValBuckets_ = (nBuck_ >= 2 &&
-                          m_.valueBucketFlipQ.size() == static_cast<std::size_t>(nVal) * nBuck_);
+        if (m.hasCanonicalReaderSets())
+        {
+            valRsIdPtr = &m.valueReaderSetId;
+            rsOffsetsPtr = &m.readerSetOffsets;
+            rsAtomsPtr = &m.readerSetAtoms;
+        }
+        else
+        {
+            m.buildCanonicalReaderSets(localValRsId, localRsOffsets, localRsAtoms);
+            valRsIdPtr = &localValRsId;
+            rsOffsetsPtr = &localRsOffsets;
+            rsAtomsPtr = &localRsAtoms;
+        }
+        nRs = rsOffsetsPtr->empty() ? 0u : static_cast<uint32_t>(rsOffsetsPtr->size() - 1);
 
-        // Pin atoms belonging to isolated partitions OR participating in inferred read-only storage
-        pinnedAtom_.assign(nAtoms, 0u);
-        for (uint32_t a = 0; a < nAtoms; ++a)
-            if (assign_[a] < isolated_) pinnedAtom_[a] = 1u;
-        for (const auto &inf : m_.inferredOwners)
+        // Assignment-independent pins: inferred read-only storage & negedge/latch owners/consumers
+        basePinnedAtom.assign(nAtoms, 0u);
+        for (const auto &inf : m.inferredOwners)
             for (const auto &ua : inf.userAtoms)
-                for (uint32_t a : ua) pinnedAtom_[a] = 1u;
-        // Pin negedge/latch writer & reader atoms so local refinement never creates a cross-partition negedge update
-        // that would defeat WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE on negedge half-cycles!
-        for (const auto &ci : m_.condItems)
+                for (uint32_t a : ua) basePinnedAtom[a] = 1u;
+        for (const auto &ci : m.condItems)
         {
             if (ci.negOwnerSet != 0)
             {
-                for (uint32_t a : m_.ownerSpan(ci.negOwnerSet)) pinnedAtom_[a] = 1u;
-                for (uint32_t a : m_.demandSpan(ci.demandId)) pinnedAtom_[a] = 1u;
+                for (uint32_t a : m.ownerSpan(ci.negOwnerSet)) basePinnedAtom[a] = 1u;
+                for (uint32_t a : m.demandSpan(ci.demandId)) basePinnedAtom[a] = 1u;
             }
         }
 
-        // Build reverse CSR maps
+        // Atom -> demands
         std::vector<uint32_t> degDem(nAtoms, 0u);
         for (uint32_t d = 0; d < nDem; ++d)
-            for (uint32_t a : m_.demandSpan(d)) ++degDem[a];
-        atomDemOffsets_.resize(nAtoms + 1, 0u);
-        for (uint32_t a = 0; a < nAtoms; ++a) atomDemOffsets_[a + 1] = atomDemOffsets_[a] + degDem[a];
-        atomDemIds_.resize(atomDemOffsets_[nAtoms]);
+            for (uint32_t a : m.demandSpan(d)) ++degDem[a];
+        atomDemOffsets.resize(nAtoms + 1, 0u);
+        for (uint32_t a = 0; a < nAtoms; ++a) atomDemOffsets[a + 1] = atomDemOffsets[a] + degDem[a];
+        atomDemIds.resize(atomDemOffsets[nAtoms]);
         std::fill(degDem.begin(), degDem.end(), 0u);
         for (uint32_t d = 0; d < nDem; ++d)
-            for (uint32_t a : m_.demandSpan(d))
-                atomDemIds_[atomDemOffsets_[a] + degDem[a]++] = d;
+            for (uint32_t a : m.demandSpan(d))
+                atomDemIds[atomDemOffsets[a] + degDem[a]++] = d;
 
+        // Atom -> ownerSets
         std::vector<uint32_t> degOwn(nAtoms, 0u);
-        ownSize_.assign(nOwn, 0u);
+        ownSize.assign(nOwn, 0u);
         for (uint32_t s = 1; s < nOwn; ++s)
         {
-            const auto sp = m_.ownerSpan(s);
-            ownSize_[s] = static_cast<uint32_t>(sp.size());
+            const auto sp = m.ownerSpan(s);
+            ownSize[s] = static_cast<uint32_t>(sp.size());
             for (uint32_t a : sp) ++degOwn[a];
         }
-        atomOwnOffsets_.resize(nAtoms + 1, 0u);
-        for (uint32_t a = 0; a < nAtoms; ++a) atomOwnOffsets_[a + 1] = atomOwnOffsets_[a] + degOwn[a];
-        atomOwnIds_.resize(atomOwnOffsets_[nAtoms]);
+        atomOwnOffsets.resize(nAtoms + 1, 0u);
+        for (uint32_t a = 0; a < nAtoms; ++a) atomOwnOffsets[a + 1] = atomOwnOffsets[a] + degOwn[a];
+        atomOwnIds.resize(atomOwnOffsets[nAtoms]);
         std::fill(degOwn.begin(), degOwn.end(), 0u);
         for (uint32_t s = 1; s < nOwn; ++s)
-            for (uint32_t a : m_.ownerSpan(s))
-                atomOwnIds_[atomOwnOffsets_[a] + degOwn[a]++] = s;
+            for (uint32_t a : m.ownerSpan(s))
+                atomOwnIds[atomOwnOffsets[a] + degOwn[a]++] = s;
 
-        // Demand -> condItems and OwnerSet -> condItems
+        // Demand/OwnerSet -> condItems
         std::vector<uint32_t> demCondDeg(nDem, 0u), ownCondDeg(nOwn, 0u);
-        demandTotalExp_.assign(nDem, 0ULL);
+        demandTotalExp.assign(nDem, 0ULL);
         for (uint32_t d = 0; d < nDem; ++d)
-            demandTotalExp_[d] = m_.demandFixedExp0[d] + m_.demandFixedExp1[d];
+            demandTotalExp[d] = m.demandFixedExp0[d] + m.demandFixedExp1[d];
         for (uint32_t ci = 0; ci < nCond; ++ci)
         {
-            const auto &item = m_.condItems[ci];
+            const auto &item = m.condItems[ci];
             ++demCondDeg[item.demandId];
-            demandTotalExp_[item.demandId] += item.expWork;
+            demandTotalExp[item.demandId] += item.expWork;
             if (item.posOwnerSet != 0) ++ownCondDeg[item.posOwnerSet];
             if (item.negOwnerSet != 0 && item.negOwnerSet != item.posOwnerSet) ++ownCondDeg[item.negOwnerSet];
         }
-        demCondOffsets_.resize(nDem + 1, 0u);
-        for (uint32_t d = 0; d < nDem; ++d) demCondOffsets_[d + 1] = demCondOffsets_[d] + demCondDeg[d];
-        demCondIds_.resize(demCondOffsets_[nDem]);
+        demCondOffsets.resize(nDem + 1, 0u);
+        for (uint32_t d = 0; d < nDem; ++d) demCondOffsets[d + 1] = demCondOffsets[d] + demCondDeg[d];
+        demCondIds.resize(demCondOffsets[nDem]);
         std::fill(demCondDeg.begin(), demCondDeg.end(), 0u);
 
-        ownCondOffsets_.resize(nOwn + 1, 0u);
-        for (uint32_t s = 0; s < nOwn; ++s) ownCondOffsets_[s + 1] = ownCondOffsets_[s] + ownCondDeg[s];
-        ownCondIds_.resize(ownCondOffsets_[nOwn]);
+        ownCondOffsets.resize(nOwn + 1, 0u);
+        for (uint32_t s = 0; s < nOwn; ++s) ownCondOffsets[s + 1] = ownCondOffsets[s] + ownCondDeg[s];
+        ownCondIds.resize(ownCondOffsets[nOwn]);
         std::fill(ownCondDeg.begin(), ownCondDeg.end(), 0u);
 
         for (uint32_t ci = 0; ci < nCond; ++ci)
         {
-            const auto &item = m_.condItems[ci];
-            demCondIds_[demCondOffsets_[item.demandId] + demCondDeg[item.demandId]++] = ci;
+            const auto &item = m.condItems[ci];
+            demCondIds[demCondOffsets[item.demandId] + demCondDeg[item.demandId]++] = ci;
             if (item.posOwnerSet != 0)
-                ownCondIds_[ownCondOffsets_[item.posOwnerSet] + ownCondDeg[item.posOwnerSet]++] = ci;
+                ownCondIds[ownCondOffsets[item.posOwnerSet] + ownCondDeg[item.posOwnerSet]++] = ci;
             if (item.negOwnerSet != 0 && item.negOwnerSet != item.posOwnerSet)
-                ownCondIds_[ownCondOffsets_[item.negOwnerSet] + ownCondDeg[item.negOwnerSet]++] = ci;
+                ownCondIds[ownCondOffsets[item.negOwnerSet] + ownCondDeg[item.negOwnerSet]++] = ci;
         }
 
-        // Atom -> incident values with pre-encoded writer/reader bits (eliminates binary_search in hot loop!)
-        std::vector<uint32_t> degVal(nAtoms, 0u);
+        // Atom -> written values, ReaderSet -> values, Atom -> canonical readerSets
+        std::vector<uint32_t> degWrite(nAtoms, 0u);
+        std::vector<uint32_t> degRsVal(nRs, 0u);
+        valWriterInReaders.assign(nVal, 0u);
         for (uint32_t v = 0; v < nVal; ++v)
         {
-            const auto &ve = m_.values[v];
-            if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom) ++degVal[ve.writerAtom];
-            for (uint32_t r : m_.valueReaders(v))
-                if (r != ve.writerAtom) ++degVal[r];
-        }
-        atomValOffsets_.resize(nAtoms + 1, 0u);
-        for (uint32_t a = 0; a < nAtoms; ++a) atomValOffsets_[a + 1] = atomValOffsets_[a] + degVal[a];
-        atomValIds_.resize(atomValOffsets_[nAtoms]);
-        std::fill(degVal.begin(), degVal.end(), 0u);
-        for (uint32_t v = 0; v < nVal; ++v)
-        {
-            const auto &ve = m_.values[v];
-            const auto rspan = m_.valueReaders(v);
+            const auto &ve = m.values[v];
+            const uint32_t s = (*valRsIdPtr)[v];
+            ++degRsVal[s];
             if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
             {
-                const bool writerAlsoReads = std::binary_search(rspan.begin(), rspan.end(), ve.writerAtom);
-                const uint32_t enc = v | kValWriterBit | (writerAlsoReads ? kValReaderBit : 0u);
-                atomValIds_[atomValOffsets_[ve.writerAtom] + degVal[ve.writerAtom]++] = enc;
+                ++degWrite[ve.writerAtom];
+                const auto rspan = rsSpan(s);
+                if (std::binary_search(rspan.begin(), rspan.end(), ve.writerAtom))
+                    valWriterInReaders[v] = 1u;
             }
-            const uint32_t readerEnc = v | kValReaderBit;
-            for (uint32_t r : rspan)
-                if (r != ve.writerAtom)
-                    atomValIds_[atomValOffsets_[r] + degVal[r]++] = readerEnc;
         }
+        atomWriteValOffsets.resize(nAtoms + 1, 0u);
+        for (uint32_t a = 0; a < nAtoms; ++a) atomWriteValOffsets[a + 1] = atomWriteValOffsets[a] + degWrite[a];
+        atomWriteValIds.resize(atomWriteValOffsets[nAtoms]);
+        std::fill(degWrite.begin(), degWrite.end(), 0u);
 
-        // Initialize occupancy tables
-        demOcc_.assign(static_cast<std::size_t>(nDem) * kMaxParts, 0u);
-        for (uint32_t d = 0; d < nDem; ++d)
-            for (uint32_t a : m_.demandSpan(d))
-                ++demOcc_[static_cast<std::size_t>(d) * kMaxParts + assign_[a]];
-
-        ownOcc_.assign(static_cast<std::size_t>(nOwn) * kMaxParts, 0u);
-        for (uint32_t s = 1; s < nOwn; ++s)
-            for (uint32_t a : m_.ownerSpan(s))
-                ++ownOcc_[static_cast<std::size_t>(s) * kMaxParts + assign_[a]];
-
-        infPart_.assign(m_.inferredOwners.size(), 0u);
-        for (std::size_t idx = 0; idx < m_.inferredOwners.size(); ++idx)
-        {
-            std::array<uint32_t, kMaxParts> votes{};
-            for (const auto &ua : m_.inferredOwners[idx].userAtoms)
-            {
-                uint32_t mask = 0u;
-                for (uint32_t a : ua) mask |= (1u << assign_[a]);
-                while (mask)
-                {
-                    const uint32_t p = static_cast<uint32_t>(__builtin_ctz(mask));
-                    mask &= (mask - 1u);
-                    ++votes[p];
-                }
-            }
-            uint32_t best = 0;
-            for (uint32_t p = 1; p < kMaxParts; ++p)
-                if (votes[p] > votes[best]) best = p;
-            infPart_[idx] = best;
-        }
-
-        valReaderOcc_.assign(static_cast<std::size_t>(nVal) * kMaxParts, 0u);
-        valActiveMask_.assign(nVal, 0u);
-        for (uint32_t v = 0; v < nVal; ++v)
-        {
-            uint32_t mask = 0u;
-            for (uint32_t r : m_.valueReaders(v))
-            {
-                const uint32_t rp = assign_[r];
-                ++valReaderOcc_[static_cast<std::size_t>(v) * kMaxParts + rp];
-                mask |= (1u << rp);
-            }
-            valActiveMask_[v] = mask;
-        }
+        rsValOffsets.resize(nRs + 1, 0u);
+        for (uint32_t s = 0; s < nRs; ++s) rsValOffsets[s + 1] = rsValOffsets[s] + degRsVal[s];
+        rsValIds.resize(rsValOffsets[nRs]);
+        std::fill(degRsVal.begin(), degRsVal.end(), 0u);
 
         for (uint32_t v = 0; v < nVal; ++v)
         {
-            const auto &ve = m_.values[v];
-            const uint32_t ownerPart = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
-                                           ? assign_[ve.writerAtom]
-                                           : infPart_[ve.inferredOwner];
-            const uint32_t rmask = valActiveMask_[v] & ~(1u << ownerPart);
-            if (rmask)
-                transferBits_.add((static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask), ve.width);
+            const auto &ve = m.values[v];
+            const uint32_t s = (*valRsIdPtr)[v];
+            rsValIds[rsValOffsets[s] + degRsVal[s]++] = v;
+            if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                atomWriteValIds[atomWriteValOffsets[ve.writerAtom] + degWrite[ve.writerAtom]++] = v;
         }
 
-        summary_ = evaluateFull(m_, assign_, isolated_);
+        std::vector<uint32_t> degAtomRs(nAtoms, 0u);
+        rsSize.assign(nRs, 0u);
+        for (uint32_t s = 0; s < nRs; ++s)
+        {
+            const auto sp = rsSpan(s);
+            rsSize[s] = static_cast<uint32_t>(sp.size());
+            for (uint32_t r : sp) ++degAtomRs[r];
+        }
+        atomRsOffsets.resize(nAtoms + 1, 0u);
+        for (uint32_t a = 0; a < nAtoms; ++a) atomRsOffsets[a + 1] = atomRsOffsets[a] + degAtomRs[a];
+        atomRsIds.resize(atomRsOffsets[nAtoms]);
+        std::fill(degAtomRs.begin(), degAtomRs.end(), 0u);
+        for (uint32_t s = 0; s < nRs; ++s)
+        {
+            for (uint32_t r : rsSpan(s))
+                atomRsIds[atomRsOffsets[r] + degAtomRs[r]++] = s;
+        }
 
-        negPairs_ = collectNegOwnerConsumerPairs(m_);
+        // Negedge owner-consumer pairs
+        negPairs = collectNegOwnerConsumerPairs(m);
         std::vector<uint32_t> degNeg(nAtoms, 0u);
-        for (const auto &[na, da] : negPairs_)
+        for (const auto &[na, da] : negPairs)
         {
             ++degNeg[na];
             ++degNeg[da];
         }
-        atomNegPairOffsets_.resize(nAtoms + 1, 0u);
-        for (uint32_t a = 0; a < nAtoms; ++a)
-            atomNegPairOffsets_[a + 1] = atomNegPairOffsets_[a] + degNeg[a];
-        atomNegPairIds_.resize(atomNegPairOffsets_[nAtoms]);
+        atomNegPairOffsets.resize(nAtoms + 1, 0u);
+        for (uint32_t a = 0; a < nAtoms; ++a) atomNegPairOffsets[a + 1] = atomNegPairOffsets[a] + degNeg[a];
+        atomNegPairIds.resize(atomNegPairOffsets[nAtoms]);
         std::fill(degNeg.begin(), degNeg.end(), 0u);
-        for (uint32_t pi = 0; pi < static_cast<uint32_t>(negPairs_.size()); ++pi)
+        for (uint32_t pi = 0; pi < static_cast<uint32_t>(negPairs.size()); ++pi)
         {
-            const auto [na, da] = negPairs_[pi];
-            atomNegPairIds_[atomNegPairOffsets_[na] + degNeg[na]++] = pi;
-            atomNegPairIds_[atomNegPairOffsets_[da] + degNeg[da]++] = pi;
+            const auto [na, da] = negPairs[pi];
+            atomNegPairIds[atomNegPairOffsets[na] + degNeg[na]++] = pi;
+            atomNegPairIds[atomNegPairOffsets[da] + degNeg[da]++] = pi;
         }
+    }
 
-        seenAtom_.assign(nAtoms, 0u);
-        seenDem_.assign(nDem, 0u);
-        demSlot_.assign(nDem, 0u);
-        seenOwn_.assign(nOwn, 0u);
-        ownSlot_.assign(nOwn, 0u);
-        seenCond_.assign(nCond, 0u);
-        seenVal_.assign(nVal, 0u);
-        valSlot_.assign(nVal, 0u);
-        seenNegPair_.assign(negPairs_.size(), 0u);
+    uint32_t valRsId(uint32_t v) const noexcept { return (*valRsIdPtr)[v]; }
+    std::span<const uint32_t> rsSpan(uint32_t s) const noexcept
+    {
+        const uint32_t off = (*rsOffsetsPtr)[s];
+        return {rsAtomsPtr->data() + off, (*rsOffsetsPtr)[s + 1] - off};
+    }
+    std::span<const uint32_t> rsValSpan(uint32_t s) const noexcept
+    {
+        return {rsValIds.data() + rsValOffsets[s], rsValOffsets[s + 1] - rsValOffsets[s]};
+    }
+    std::span<const uint32_t> atomWriteValSpan(uint32_t a) const noexcept
+    {
+        return {atomWriteValIds.data() + atomWriteValOffsets[a], atomWriteValOffsets[a + 1] - atomWriteValOffsets[a]};
+    }
+    std::span<const uint32_t> atomRsSpan(uint32_t a) const noexcept
+    {
+        return {atomRsIds.data() + atomRsOffsets[a], atomRsOffsets[a + 1] - atomRsOffsets[a]};
+    }
+};
 
-        prepDems_.reserve(256);
-        prepOwns_.reserve(128);
-        tmpCondIds_.reserve(512);
-        prepConds_.reserve(512);
-        prepAllVals_.reserve(512);
-        prepActiveVals_.reserve(64);
-        prepMaybeDstVals_.reserve(128);
-        tmpNegPairs_.reserve(32);
-        prepNegOtherParts_.reserve(32);
-        tmpTKeys_.reserve(256);
+class IncrementalRefiner
+{
+public:
+    IncrementalRefiner(const ModelData &m, const RefinerTopology &topo,
+                       std::vector<uint32_t> initAssign, uint32_t isolatedCount)
+        : m_(m), topo_(&topo), assign_(std::move(initAssign)), isolated_(isolatedCount), transferBits_(32768)
+    {
+        initMutableState();
+    }
+
+    IncrementalRefiner(const ModelData &m, std::vector<uint32_t> initAssign, uint32_t isolatedCount)
+        : m_(m), ownedTopo_(std::make_unique<RefinerTopology>(m)), topo_(ownedTopo_.get()),
+          assign_(std::move(initAssign)), isolated_(isolatedCount), transferBits_(32768)
+    {
+        initMutableState();
     }
 
     const std::vector<uint32_t> &assignment() const { return assign_; }
     const AssignmentSummary &summary() const { return summary_; }
-    const std::vector<std::pair<uint32_t, uint32_t>> &negPairs() const { return negPairs_; }
+    const std::vector<std::pair<uint32_t, uint32_t>> &negPairs() const { return topo_->negPairs; }
     bool isPinned(uint32_t a) const { return pinnedAtom_[a] != 0; }
     uint32_t demOcc(uint32_t d, uint32_t p) const { return demOcc_[static_cast<std::size_t>(d) * kMaxParts + p]; }
-    uint64_t demandTotalExp(uint32_t d) const { return demandTotalExp_[d]; }
-    std::span<const uint32_t> atomValues(uint32_t a) const
+    uint64_t demandTotalExp(uint32_t d) const { return topo_->demandTotalExp[d]; }
+
+    // Exact bit-for-bit state-value connectivity histogram for a slice `atoms`, accelerated via reader-set hits.
+    void accumulateSliceValConn(std::span<const uint32_t> atoms, std::array<uint32_t, kMaxParts> &valConn) const
     {
-        return {atomValIds_.data() + atomValOffsets_[a], atomValOffsets_[a + 1] - atomValOffsets_[a]};
+        valConn.fill(0u);
+        std::vector<std::pair<uint32_t, uint32_t>> rsHits;
+        rsHits.reserve(64);
+        for (uint32_t a : atoms)
+        {
+            for (uint32_t v : topo_->atomWriteValSpan(a))
+            {
+                if (topo_->valWriterInReaders[v] != 0u) continue;
+                ++valConn[assign_[a]];
+                const uint32_t s = topo_->valRsId(v);
+                if (topo_->rsSize[s] <= 8u)
+                    for (uint32_t r : topo_->rsSpan(s)) ++valConn[assign_[r]];
+            }
+            for (uint32_t s : topo_->atomRsSpan(a))
+                rsHits.emplace_back(s, 1u);
+        }
+        if (rsHits.empty()) return;
+        std::sort(rsHits.begin(), rsHits.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+        std::size_t i = 0;
+        while (i < rsHits.size())
+        {
+            const uint32_t s = rsHits[i].first;
+            uint32_t hitCnt = 0u;
+            while (i < rsHits.size() && rsHits[i].first == s)
+            {
+                hitCnt += rsHits[i].second;
+                ++i;
+            }
+            const auto vspan = topo_->rsValSpan(s);
+            if (topo_->rsSize[s] <= 8u)
+            {
+                const uint32_t mult = hitCnt * static_cast<uint32_t>(vspan.size());
+                for (uint32_t r : topo_->rsSpan(s))
+                    valConn[assign_[r]] += mult;
+            }
+            for (uint32_t v : vspan)
+            {
+                const uint32_t wa = m_.values[v].writerAtom;
+                if (wa != wolvrix::lib::transform::kRepcutNoAtom)
+                    valConn[assign_[wa]] += hitCnt;
+            }
+        }
     }
 
     // Pre-collect affected entities and precompute dst-independent src deltas ONCE for all candidate dsts in candDstMask.
@@ -424,6 +474,7 @@ public:
             std::fill(seenOwn_.begin(), seenOwn_.end(), 0u);
             std::fill(seenCond_.begin(), seenCond_.end(), 0u);
             std::fill(seenVal_.begin(), seenVal_.end(), 0u);
+            std::fill(seenRs_.begin(), seenRs_.end(), 0u);
             std::fill(seenNegPair_.begin(), seenNegPair_.end(), 0u);
             stamp_ = 1u;
         }
@@ -432,7 +483,8 @@ public:
         prepOwns_.clear();
         tmpCondIds_.clear();
         prepConds_.clear();
-        prepAllVals_.clear();
+        prepWriterVals_.clear();
+        prepRs_.clear();
         prepActiveVals_.clear();
         prepMaybeDstVals_.clear();
         tmpNegPairs_.clear();
@@ -441,6 +493,7 @@ public:
         prepAtomDelta_ = {};
         prepSrcDelta_ = {};
 
+        const auto &topo = *topo_;
         for (uint32_t a : atoms)
         {
             if (assign_[a] != src) throw std::logic_error("moveAtoms source mismatch");
@@ -453,26 +506,26 @@ public:
             for (std::size_t ax = 0; ax < 6; ++ax)
                 prepAtomDelta_.dilutedHgr[ax] += m_.atomHgrWeights[a][ax];
 
-            for (uint32_t i = atomNegPairOffsets_[a]; i < atomNegPairOffsets_[a + 1]; ++i)
+            for (uint32_t i = topo.atomNegPairOffsets[a]; i < topo.atomNegPairOffsets[a + 1]; ++i)
             {
-                const uint32_t pi = atomNegPairIds_[i];
+                const uint32_t pi = topo.atomNegPairIds[i];
                 if (seenNegPair_[pi] != stamp_)
                 {
                     seenNegPair_[pi] = stamp_;
                     tmpNegPairs_.push_back(pi);
                 }
             }
-            for (uint32_t i = atomDemOffsets_[a]; i < atomDemOffsets_[a + 1]; ++i)
+            for (uint32_t i = topo.atomDemOffsets[a]; i < topo.atomDemOffsets[a + 1]; ++i)
             {
-                const uint32_t d = atomDemIds_[i];
+                const uint32_t d = topo.atomDemIds[i];
                 if (seenDem_[d] != stamp_)
                 {
                     seenDem_[d] = stamp_;
                     demSlot_[d] = static_cast<uint32_t>(prepDems_.size());
                     prepDems_.push_back({d, 1u});
-                    for (uint32_t j = demCondOffsets_[d]; j < demCondOffsets_[d + 1]; ++j)
+                    for (uint32_t j = topo.demCondOffsets[d]; j < topo.demCondOffsets[d + 1]; ++j)
                     {
-                        const uint32_t ci = demCondIds_[j];
+                        const uint32_t ci = topo.demCondIds[j];
                         if (seenCond_[ci] != stamp_) { seenCond_[ci] = stamp_; tmpCondIds_.push_back(ci); }
                     }
                 }
@@ -481,17 +534,17 @@ public:
                     ++prepDems_[demSlot_[d]].cnt;
                 }
             }
-            for (uint32_t i = atomOwnOffsets_[a]; i < atomOwnOffsets_[a + 1]; ++i)
+            for (uint32_t i = topo.atomOwnOffsets[a]; i < topo.atomOwnOffsets[a + 1]; ++i)
             {
-                const uint32_t s = atomOwnIds_[i];
+                const uint32_t s = topo.atomOwnIds[i];
                 if (seenOwn_[s] != stamp_)
                 {
                     seenOwn_[s] = stamp_;
                     ownSlot_[s] = static_cast<uint32_t>(prepOwns_.size());
                     prepOwns_.push_back({s, 1u});
-                    for (uint32_t j = ownCondOffsets_[s]; j < ownCondOffsets_[s + 1]; ++j)
+                    for (uint32_t j = topo.ownCondOffsets[s]; j < topo.ownCondOffsets[s + 1]; ++j)
                     {
-                        const uint32_t ci = ownCondIds_[j];
+                        const uint32_t ci = topo.ownCondIds[j];
                         if (seenCond_[ci] != stamp_) { seenCond_[ci] = stamp_; tmpCondIds_.push_back(ci); }
                     }
                 }
@@ -500,23 +553,25 @@ public:
                     ++prepOwns_[ownSlot_[s]].cnt;
                 }
             }
-            for (uint32_t i = atomValOffsets_[a]; i < atomValOffsets_[a + 1]; ++i)
+            for (uint32_t v : topo.atomWriteValSpan(a))
             {
-                const uint32_t rawV = atomValIds_[i];
-                const uint32_t v = rawV & kValIdMask;
-                const bool isW = (rawV & kValWriterBit) != 0u;
-                const bool isR = (rawV & kValReaderBit) != 0u;
                 if (seenVal_[v] != stamp_)
                 {
                     seenVal_[v] = stamp_;
-                    valSlot_[v] = static_cast<uint32_t>(prepAllVals_.size());
-                    prepAllVals_.push_back({v, isR ? 1u : 0u, isW});
+                    prepWriterVals_.push_back(v);
+                }
+            }
+            for (uint32_t s : topo.atomRsSpan(a))
+            {
+                if (seenRs_[s] != stamp_)
+                {
+                    seenRs_[s] = stamp_;
+                    rsSlot_[s] = static_cast<uint32_t>(prepRs_.size());
+                    prepRs_.push_back({s, 1u});
                 }
                 else
                 {
-                    auto &av = prepAllVals_[valSlot_[v]];
-                    if (isW) av.writerMoved = true;
-                    if (isR) ++av.readerCnt;
+                    ++prepRs_[rsSlot_[s]].cnt;
                 }
             }
         }
@@ -556,8 +611,8 @@ public:
                                         ? prepOwns_[ownSlot_[ci.negOwnerSet]].cnt
                                         : 0u;
 
-            const uint32_t posSz = ownSize_[ci.posOwnerSet];
-            const uint32_t negSz = ownSize_[ci.negOwnerSet];
+            const uint32_t posSz = topo.ownSize[ci.posOwnerSet];
+            const uint32_t negSz = topo.ownSize[ci.negOwnerSet];
             const uint32_t oldDem = demOcc_[static_cast<std::size_t>(ci.demandId) * kMaxParts + src];
             if (oldDem > 0u)
             {
@@ -599,34 +654,51 @@ public:
                 prepSrcDelta_.bucketExp0[b] += srcCondBucketScalar;
         }
 
-        // Partition affected values into always-changing (writerMoved or srcReaderDrops) vs dst-conditional
-        for (const auto &av : prepAllVals_)
+        // 1) Values whose writer moved (always evaluated; seenVal_[v] == stamp_ prevents double entry in step 2)
+        for (uint32_t v : prepWriterVals_)
         {
-            const uint32_t v = av.v;
-            const auto &ve = m_.values[v];
-            const uint32_t oldOwner = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
-                                          ? assign_[ve.writerAtom]
-                                          : infPart_[ve.inferredOwner];
-            const uint32_t oldMask = valActiveMask_[v];
+            const uint32_t s = topo.valRsId(v);
+            const uint32_t oldOwner = src;
+            const uint32_t oldMask = rsActiveMask_[s];
             const uint32_t oldRmask = oldMask & ~(1u << oldOwner);
-            const bool srcDrops = (av.readerCnt > 0u) &&
-                                  (valReaderOcc_[static_cast<std::size_t>(v) * kMaxParts + src] == av.readerCnt);
-            if (av.writerMoved || srcDrops)
+            const bool rsTouched = (seenRs_[s] == stamp_);
+            const uint32_t rCnt = rsTouched ? prepRs_[rsSlot_[s]].cnt : 0u;
+            const bool srcDrops = rsTouched && (rsOcc_[static_cast<std::size_t>(s) * kMaxParts + src] == rCnt);
+            prepActiveVals_.push_back({v, oldOwner, oldMask, oldRmask, rCnt, true, srcDrops});
+        }
+
+        // 2) Reader-set short-circuit: only expand values in reader sets whose partition bitmask can actually change!
+        for (const auto &pr : prepRs_)
+        {
+            const uint32_t s = pr.s;
+            const uint32_t oldMask = rsActiveMask_[s];
+            const bool srcDrops = (rsOcc_[static_cast<std::size_t>(s) * kMaxParts + src] == pr.cnt);
+            const uint32_t missingCandDsts = (~oldMask) & candDstMask;
+            if (!srcDrops && missingCandDsts == 0u) continue; // O(1) skip of all values in unaffected reader set!
+
+            for (uint32_t v : topo.rsValSpan(s))
             {
-                prepActiveVals_.push_back({v, oldOwner, oldMask, oldRmask, av.readerCnt, av.writerMoved, srcDrops});
-            }
-            else if (av.readerCnt > 0u)
-            {
-                const uint32_t potentialDsts = (~oldMask) & candDstMask & ~(1u << oldOwner);
-                if (potentialDsts != 0u)
-                    prepMaybeDstVals_.push_back({v, oldOwner, oldMask, oldRmask, av.readerCnt, false, false});
+                if (seenVal_[v] == stamp_) continue;
+                const auto &ve = m_.values[v];
+                const uint32_t oldOwner = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                                              ? assign_[ve.writerAtom]
+                                              : infPart_[ve.inferredOwner];
+                const uint32_t oldRmask = oldMask & ~(1u << oldOwner);
+                if (srcDrops)
+                {
+                    prepActiveVals_.push_back({v, oldOwner, oldMask, oldRmask, pr.cnt, false, true});
+                }
+                else if ((missingCandDsts & ~(1u << oldOwner)) != 0u)
+                {
+                    prepMaybeDstVals_.push_back({v, oldOwner, oldMask, oldRmask, pr.cnt, false, false});
+                }
             }
         }
 
         // Pre-filter negedge pairs with exactly one endpoint inside `atoms`
         for (uint32_t pi : tmpNegPairs_)
         {
-            const auto [na, da] = negPairs_[pi];
+            const auto [na, da] = topo.negPairs[pi];
             const bool naIn = (seenAtom_[na] == stamp_);
             const bool daIn = (seenAtom_[da] == stamp_);
             if (naIn != daIn)
@@ -690,15 +762,14 @@ public:
             ownOcc_[base + src] -= so.cnt;
             ownOcc_[base + dst] += so.cnt;
         }
-        for (const auto &av : prepAllVals_)
+        for (const auto &pr : prepRs_)
         {
-            if (av.readerCnt == 0u) continue;
-            const std::size_t base = static_cast<std::size_t>(av.v) * kMaxParts;
-            if ((valReaderOcc_[base + src] -= av.readerCnt) == 0u)
-                valActiveMask_[av.v] &= ~(1u << src);
-            if (valReaderOcc_[base + dst] == 0u)
-                valActiveMask_[av.v] |= (1u << dst);
-            valReaderOcc_[base + dst] += av.readerCnt;
+            const std::size_t base = static_cast<std::size_t>(pr.s) * kMaxParts;
+            if ((rsOcc_[base + src] -= pr.cnt) == 0u)
+                rsActiveMask_[pr.s] &= ~(1u << src);
+            if (rsOcc_[base + dst] == 0u)
+                rsActiveMask_[pr.s] |= (1u << dst);
+            rsOcc_[base + dst] += pr.cnt;
         }
         prepValid_ = false;
     }
@@ -734,7 +805,7 @@ private:
     struct PrepDem { uint32_t d; uint32_t cnt; };
     struct PrepOwn { uint32_t s; uint32_t cnt; };
     struct PrepCond { uint32_t ciIdx; uint32_t dCnt; uint32_t posCnt; uint32_t negCnt; };
-    struct PrepAllVal { uint32_t v; uint32_t readerCnt; bool writerMoved; };
+    struct PrepRs { uint32_t s; uint32_t cnt; };
     struct PrepVal
     {
         uint32_t v;
@@ -955,8 +1026,8 @@ private:
             const uint32_t newDem = oldDem + pc.dCnt;
             if (newDem == 0u) continue;
 
-            const uint32_t posSz = ownSize_[ci.posOwnerSet];
-            const uint32_t negSz = ownSize_[ci.negOwnerSet];
+            const uint32_t posSz = topo_->ownSize[ci.posOwnerSet];
+            const uint32_t negSz = topo_->ownSize[ci.negOwnerSet];
             const uint32_t oldPos = posSz ? ownOcc_[static_cast<std::size_t>(ci.posOwnerSet) * kMaxParts + dst] : 0u;
             const uint32_t oldNeg = negSz ? ownOcc_[static_cast<std::size_t>(ci.negOwnerSet) * kMaxParts + dst] : 0u;
             const uint32_t newPos = oldPos + pc.posCnt;
@@ -1060,34 +1131,112 @@ private:
         if (dNeg != 0) addSigned(summary_.negCutPairs, dNeg);
     }
 
+    void initMutableState()
+    {
+        if (assign_.size() != m_.atomCount)
+            throw std::runtime_error("IncrementalRefiner assignment size mismatch");
+
+        const uint32_t nAtoms = m_.atomCount;
+        const uint32_t nDem = m_.demandCount();
+        const uint32_t nOwn = m_.ownerSetCount();
+        const uint32_t nCond = static_cast<uint32_t>(m_.condItems.size());
+        const uint32_t nVal = m_.valueCount();
+        const uint32_t nRs = topo_->nRs;
+        nBuck_ = (m_.pgoCalibrated && m_.pgoBucketCount >= 2 && m_.pgoBucketCount <= kMaxPgoBuckets &&
+                  m_.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * m_.pgoBucketCount)
+                     ? m_.pgoBucketCount
+                     : 0u;
+        hasValBuckets_ = (nBuck_ >= 2 &&
+                          m_.valueBucketFlipQ.size() == static_cast<std::size_t>(nVal) * nBuck_);
+
+        pinnedAtom_ = topo_->basePinnedAtom;
+        for (uint32_t a = 0; a < nAtoms; ++a)
+            if (assign_[a] < isolated_) pinnedAtom_[a] = 1u;
+
+        demOcc_.assign(static_cast<std::size_t>(nDem) * kMaxParts, 0u);
+        for (uint32_t d = 0; d < nDem; ++d)
+            for (uint32_t a : m_.demandSpan(d))
+                ++demOcc_[static_cast<std::size_t>(d) * kMaxParts + assign_[a]];
+
+        ownOcc_.assign(static_cast<std::size_t>(nOwn) * kMaxParts, 0u);
+        for (uint32_t s = 1; s < nOwn; ++s)
+            for (uint32_t a : m_.ownerSpan(s))
+                ++ownOcc_[static_cast<std::size_t>(s) * kMaxParts + assign_[a]];
+
+        infPart_ = computeInferredOwnerParts(m_, assign_);
+
+        rsOcc_.assign(static_cast<std::size_t>(nRs) * kMaxParts, 0u);
+        rsActiveMask_.assign(nRs, 0u);
+        for (uint32_t s = 0; s < nRs; ++s)
+        {
+            uint32_t mask = 0u;
+            for (uint32_t r : topo_->rsSpan(s))
+            {
+                const uint32_t rp = assign_[r];
+                ++rsOcc_[static_cast<std::size_t>(s) * kMaxParts + rp];
+                mask |= (1u << rp);
+            }
+            rsActiveMask_[s] = mask;
+        }
+
+        for (uint32_t v = 0; v < nVal; ++v)
+        {
+            const auto &ve = m_.values[v];
+            const uint32_t ownerPart = (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                                           ? assign_[ve.writerAtom]
+                                           : infPart_[ve.inferredOwner];
+            if (ownerPart == wolvrix::lib::transform::kRepcutNoAtom) continue;
+            const uint32_t rmask = rsActiveMask_[topo_->valRsId(v)] & ~(1u << ownerPart);
+            if (rmask)
+                transferBits_.add((static_cast<uint64_t>(ownerPart) << 32) | static_cast<uint64_t>(rmask), ve.width);
+        }
+
+        summary_ = evaluateFull(m_, assign_, isolated_);
+
+        seenAtom_.assign(nAtoms, 0u);
+        seenDem_.assign(nDem, 0u);
+        demSlot_.assign(nDem, 0u);
+        seenOwn_.assign(nOwn, 0u);
+        ownSlot_.assign(nOwn, 0u);
+        seenCond_.assign(nCond, 0u);
+        seenVal_.assign(nVal, 0u);
+        seenRs_.assign(nRs, 0u);
+        rsSlot_.assign(nRs, 0u);
+        seenNegPair_.assign(topo_->negPairs.size(), 0u);
+
+        prepDems_.reserve(256);
+        prepOwns_.reserve(128);
+        tmpCondIds_.reserve(512);
+        prepConds_.reserve(512);
+        prepWriterVals_.reserve(128);
+        prepRs_.reserve(128);
+        prepActiveVals_.reserve(64);
+        prepMaybeDstVals_.reserve(128);
+        tmpNegPairs_.reserve(32);
+        prepNegOtherParts_.reserve(32);
+        tmpTKeys_.reserve(256);
+    }
+
     const ModelData &m_;
+    std::unique_ptr<RefinerTopology> ownedTopo_;
+    const RefinerTopology *topo_ = nullptr;
     std::vector<uint32_t> assign_;
     uint32_t isolated_ = 0;
     uint32_t nBuck_ = 0;
     bool hasValBuckets_ = false;
     std::vector<uint8_t> pinnedAtom_;
 
-    std::vector<uint32_t> atomDemOffsets_, atomDemIds_;
-    std::vector<uint32_t> ownSize_;
-    std::vector<uint32_t> atomOwnOffsets_, atomOwnIds_;
-    std::vector<uint64_t> demandTotalExp_;
-    std::vector<uint32_t> demCondOffsets_, demCondIds_;
-    std::vector<uint32_t> ownCondOffsets_, ownCondIds_;
-    std::vector<uint32_t> atomValOffsets_, atomValIds_;
-    std::vector<std::pair<uint32_t, uint32_t>> negPairs_;
-    std::vector<uint32_t> atomNegPairOffsets_, atomNegPairIds_;
-
     std::vector<uint32_t> demOcc_;
     std::vector<uint32_t> ownOcc_;
     std::vector<uint32_t> infPart_;
-    std::vector<uint32_t> valReaderOcc_;
-    std::vector<uint32_t> valActiveMask_;
+    std::vector<uint32_t> rsOcc_;
+    std::vector<uint32_t> rsActiveMask_;
     FlatU64Map transferBits_;
 
     AssignmentSummary summary_;
 
     uint32_t stamp_ = 0;
-    std::vector<uint32_t> seenAtom_, seenDem_, demSlot_, seenOwn_, ownSlot_, seenCond_, seenVal_, valSlot_, seenNegPair_;
+    std::vector<uint32_t> seenAtom_, seenDem_, demSlot_, seenOwn_, ownSlot_, seenCond_, seenVal_, seenRs_, rsSlot_, seenNegPair_;
 
     // Per-slice prepared scratch (computed once across all candidate dsts)
     std::span<const uint32_t> prepAtoms_{};
@@ -1100,7 +1249,8 @@ private:
     std::vector<PrepOwn> prepOwns_;
     std::vector<uint32_t> tmpCondIds_;
     std::vector<PrepCond> prepConds_;
-    std::vector<PrepAllVal> prepAllVals_;
+    std::vector<uint32_t> prepWriterVals_;
+    std::vector<PrepRs> prepRs_;
     std::vector<PrepVal> prepActiveVals_;
     std::vector<PrepVal> prepMaybeDstVals_;
     struct TKeySlot { uint64_t key = 0; int64_t dBits = 0; uint32_t stamp = 0; };
@@ -1310,6 +1460,9 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
         infPart[idx] = best;
     }
 
+    const bool useRsCcx = m.hasCanonicalReaderSets();
+    const auto rsMasksCcx = useRsCcx ? computeReaderSetMasks(m, assign) : std::vector<uint32_t>{};
+
     double actW[kMaxParts][kMaxParts]{};
     double statW[kMaxParts][kMaxParts]{};
     double optW[kMaxParts][kMaxParts]{};
@@ -1325,8 +1478,15 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
                                ? (static_cast<double>(m.valueFlipRateQ[v]) / static_cast<double>(kFlipRateScale))
                                : 0.25;
         uint32_t rmask = 0u;
-        for (uint32_t r : m.valueReaders(v))
-            rmask |= (1u << assign[r]);
+        if (useRsCcx)
+        {
+            rmask = rsMasksCcx[m.valueReaderSetId[v]];
+        }
+        else
+        {
+            for (uint32_t r : m.valueReaders(v))
+                rmask |= (1u << assign[r]);
+        }
         rmask &= ~(1u << wp);
         while (rmask)
         {
@@ -1356,36 +1516,76 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
     std::array<uint32_t, kMaxParts> curGrp{};
     for (uint32_t p = 0; p < kMaxParts; ++p) curGrp[p] = p / groupSize;
     std::array<uint32_t, kMaxParts> bestGrp = curGrp;
-    double bestOpt = sumIntra(bestGrp, optW);
+
+    // Scale-invariant CCX-level load balance regularization: maximizes intra-CCX active communication
+    // while preventing all hottest/highest-traffic partitions from piling onto a single CCX L3 domain.
+    const double totalOpt = totalAct + 0.05 * totalStat;
+    double totalPartLoad = 0.0;
+    for (uint32_t p = 0; p < kMaxParts; ++p) totalPartLoad += partLoad[p];
+    const double meanCcxLoad = totalPartLoad / static_cast<double>(groups);
+    const double balScale = (meanCcxLoad > 1e-9 && totalOpt > 0.0)
+                                ? (4.0 * totalOpt / (meanCcxLoad * meanCcxLoad))
+                                : 0.0;
+    auto evalObj = [&](const std::array<uint32_t, kMaxParts> &grp, std::vector<double> &ccxL) -> double {
+        ccxL.assign(groups, 0.0);
+        for (uint32_t p = 0; p < kMaxParts; ++p) ccxL[grp[p]] += partLoad[p];
+        double pen = 0.0;
+        for (uint32_t c = 0; c < groups; ++c)
+        {
+            const double diff = ccxL[c] - meanCcxLoad;
+            pen += diff * diff;
+        }
+        return sumIntra(grp, optW) - balScale * pen;
+    };
+    std::vector<double> tmpCcxL(groups, 0.0);
+    double bestOpt = evalObj(bestGrp, tmpCcxL);
 
     // Deterministic multi-start SA + exhaustive 2-swap Kernighan-Lin polish (< 10 ms for 32 nodes)
     if (totalAct > 0.0 || totalStat > 0.0)
     {
-        const double scaleTemp = std::max(1.0, (totalAct + 0.05 * totalStat) / 40.0);
+        const double scaleTemp = std::max(1.0, totalOpt / 40.0);
         std::mt19937_64 rng(0x574F4C5643435834ULL);
         for (int trial = 0; trial < 200; ++trial)
         {
             std::array<uint32_t, kMaxParts> g = curGrp;
             if (trial > 0) std::shuffle(g.begin(), g.end(), rng);
-            double curVal = sumIntra(g, optW);
+            std::vector<double> ccxL(groups, 0.0);
+            double curVal = evalObj(g, ccxL);
+
+            auto swapDelta = [&](const std::array<uint32_t, kMaxParts> &grp,
+                                 const std::vector<double> &cl,
+                                 uint32_t a, uint32_t b) -> double {
+                const uint32_t ga = grp[a], gb = grp[b];
+                double deltaComm = 0.0;
+                for (uint32_t k = 0; k < kMaxParts; ++k)
+                {
+                    if (k == a || k == b) continue;
+                    if (grp[k] == ga) deltaComm += optW[b][k] - optW[a][k];
+                    else if (grp[k] == gb) deltaComm += optW[a][k] - optW[b][k];
+                }
+                if (balScale <= 0.0) return deltaComm;
+                const double oldA = cl[ga] - meanCcxLoad;
+                const double oldB = cl[gb] - meanCcxLoad;
+                const double dL = partLoad[b] - partLoad[a];
+                const double newA = oldA + dL;
+                const double newB = oldB - dL;
+                const double deltaPen = (newA * newA + newB * newB) - (oldA * oldA + oldB * oldB);
+                return deltaComm - balScale * deltaPen;
+            };
 
             for (int step = 0; step < 2500; ++step)
             {
                 const uint32_t a = static_cast<uint32_t>(rng() & (kMaxParts - 1u));
                 const uint32_t b = static_cast<uint32_t>(rng() & (kMaxParts - 1u));
                 if (g[a] == g[b]) continue;
-                const uint32_t ga = g[a], gb = g[b];
-                double delta = 0.0;
-                for (uint32_t k = 0; k < kMaxParts; ++k)
-                {
-                    if (k == a || k == b) continue;
-                    if (g[k] == ga) delta += optW[b][k] - optW[a][k];
-                    else if (g[k] == gb) delta += optW[a][k] - optW[b][k];
-                }
+                const double delta = swapDelta(g, ccxL, a, b);
                 const double temp = scaleTemp * std::pow(0.001, static_cast<double>(step) / 2500.0);
                 if (delta >= 0.0 ||
                     std::uniform_real_distribution<double>(0.0, 1.0)(rng) < std::exp(delta / temp))
                 {
+                    const uint32_t ga = g[a], gb = g[b];
+                    ccxL[ga] += partLoad[b] - partLoad[a];
+                    ccxL[gb] += partLoad[a] - partLoad[b];
                     std::swap(g[a], g[b]);
                     curVal += delta;
                 }
@@ -1401,14 +1601,7 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
                     for (uint32_t b = a + 1; b < kMaxParts; ++b)
                     {
                         if (g[a] == g[b]) continue;
-                        const uint32_t ga = g[a], gb = g[b];
-                        double delta = 0.0;
-                        for (uint32_t k = 0; k < kMaxParts; ++k)
-                        {
-                            if (k == a || k == b) continue;
-                            if (g[k] == ga) delta += optW[b][k] - optW[a][k];
-                            else if (g[k] == gb) delta += optW[a][k] - optW[b][k];
-                        }
+                        const double delta = swapDelta(g, ccxL, a, b);
                         if (delta > bestD)
                         {
                             bestD = delta;
@@ -1419,7 +1612,12 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
                 }
                 if (ba >= 0)
                 {
-                    std::swap(g[static_cast<uint32_t>(ba)], g[static_cast<uint32_t>(bb)]);
+                    const uint32_t ua = static_cast<uint32_t>(ba);
+                    const uint32_t ub = static_cast<uint32_t>(bb);
+                    const uint32_t ga = g[ua], gb = g[ub];
+                    ccxL[ga] += partLoad[ub] - partLoad[ua];
+                    ccxL[gb] += partLoad[ua] - partLoad[ub];
+                    std::swap(g[ua], g[ub]);
                     curVal += bestD;
                     improved = true;
                 }
@@ -1846,9 +2044,787 @@ int runSelfTest()
         for (uint32_t p = 0; p < kMaxParts; ++p) seen[res.oldToNew[p]] = 1u;
         for (uint32_t p = 0; p < kMaxParts; ++p)
             if (!seen[p]) throw std::runtime_error("self-test cluster-ccx permutation is not a bijection");
+
+        // Verify computeBundledExposureFast matches legacy buildCommunicationEvaluator bit-for-bit
+        // AND verify compact 'R' binary round-trip + canonicalized ReaderSet IncrementalRefiner parity!
+        const auto legacyBund = computeBundledExposure(buildCommunicationEvaluator(mCcx), assignCcx, 256u);
+        const auto fastBund = computeBundledExposureFast(mCcx, assignCcx, 256u);
+        if (legacyBund.words != fastBund.words || legacyBund.wideWords != fastBund.wideWords ||
+            legacyBund.sources != fastBund.sources || legacyBund.deliveries != fastBund.deliveries ||
+            legacyBund.cutValues != fastBund.cutValues || legacyBund.logicalBits != fastBund.logicalBits ||
+            legacyBund.deliveredBits != fastBund.deliveredBits || legacyBund.sent != fastBund.sent ||
+            legacyBund.received != fastBund.received)
+        {
+            throw std::runtime_error("self-test computeBundledExposureFast mismatch vs legacy evaluator");
+        }
+
+        // Duplicated high-fanout reader-set compact round-trip + IncrementalRefiner exactness check
+        ModelData mDup = mCcx;
+        const std::vector<uint32_t> sharedReaders = {1, 2, 3, 5, 7, 11, 13, 17, 19, 23};
+        for (uint32_t k = 0; k < 20; ++k)
+        {
+            mDup.values.push_back(ValueEntry{
+                .key = 10000ULL + k,
+                .writerAtom = sharedReaders[k % sharedReaders.size()],
+                .inferredOwner = wolvrix::lib::transform::kRepcutNoAtom,
+                .width = 64u * ((k % 3u) + 1u)});
+            mDup.valueReaderAtoms.insert(mDup.valueReaderAtoms.end(), sharedReaders.begin(), sharedReaders.end());
+            mDup.valueReaderOffsets.push_back(static_cast<uint32_t>(mDup.valueReaderAtoms.size()));
+            mDup.valueFlipRateQ.push_back(384u);
+        }
+        const auto tmpModel = std::filesystem::temp_directory_path() /
+                              ("grhsim32_postcut_rs_test_" + std::to_string(static_cast<unsigned long>(::getpid())) + ".bin");
+        writeBinaryModel(mDup, tmpModel);
+        const ModelData mRead = readBinaryModel(tmpModel);
+        std::filesystem::remove(tmpModel);
+        if (!mRead.hasCanonicalReaderSets() || mRead.readerSetCount() >= mRead.valueCount())
+            throw std::runtime_error("self-test compact ReaderSet deduplication did not compress shared sets");
+        const auto legacyDupBund = computeBundledExposure(buildCommunicationEvaluator(mDup), assignCcx, 256u);
+        const auto compactDupBund = computeBundledExposureFast(mRead, assignCcx, 256u);
+        if (legacyDupBund.words != compactDupBund.words || legacyDupBund.sent != compactDupBund.sent ||
+            legacyDupBund.received != compactDupBund.received || legacyDupBund.sourceConcats != compactDupBund.sourceConcats)
+            throw std::runtime_error("self-test compact ReaderSet computeBundledExposureFast mismatch");
+
+        const RefinerTopology dupTopo(mRead);
+        IncrementalRefiner dupRef(mRead, dupTopo, assignCcx, 0u);
+        // Verify accumulateSliceValConn matches naive value scan bit-for-bit on multi-atom slice
+        const std::vector<uint32_t> testSlice = {1u, 5u, 11u};
+        std::array<uint32_t, kMaxParts> fastConn{};
+        dupRef.accumulateSliceValConn(testSlice, fastConn);
+        std::array<uint32_t, kMaxParts> naiveConn{};
+        for (uint32_t a : testSlice)
+        {
+            for (uint32_t v = 0; v < mDup.valueCount(); ++v)
+            {
+                const auto &ve = mDup.values[v];
+                const auto rspan = mDup.valueReaders(v);
+                const bool touches = (ve.writerAtom == a) || std::binary_search(rspan.begin(), rspan.end(), a);
+                if (!touches) continue;
+                if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
+                    ++naiveConn[assignCcx[ve.writerAtom]];
+                if (rspan.size() <= 8)
+                    for (uint32_t r : rspan) ++naiveConn[assignCcx[r]];
+            }
+        }
+        if (fastConn != naiveConn)
+            throw std::runtime_error("self-test accumulateSliceValConn mismatch vs naive value scan");
+
+        // Move slice {1} -> part 4, then {1, 4} -> part 8, verify exact incremental parity!
+        dupRef.moveAtoms(std::vector<uint32_t>{1u}, 1u, 4u);
+        dupRef.moveAtoms(std::vector<uint32_t>{1u, 4u}, 4u, 8u);
+        const auto dupExact = evaluateFull(mRead, dupRef.assignment(), 0u);
+        if (dupExact.unbundledTotalWords != dupRef.summary().unbundledTotalWords ||
+            dupExact.bundledTotalWords != dupRef.summary().bundledTotalWords ||
+            dupExact.activeTotalWordUnits != dupRef.summary().activeTotalWordUnits)
+            throw std::runtime_error("self-test ReaderSet IncrementalRefiner mismatch vs evaluateFull");
     }
     std::cout << "PASS postcut_refine self-test" << std::endl;
     return 0;
+}
+
+void runSingleRefineTask(const ModelData &m,
+                         const RefinerTopology &topo,
+                         uint32_t isolated,
+                         uint32_t maxBundleBits,
+                         const ObjectiveParams &objParams,
+                         const RefineLimits &lim,
+                         const std::filesystem::path &inPath,
+                         const std::filesystem::path &outPath,
+                         const std::filesystem::path &repPath,
+                         std::ostream &logOs,
+                         std::chrono::steady_clock::time_point tStart)
+{
+    const auto initAssign = readAssignmentFile(inPath, m.atomCount);
+    IncrementalRefiner ref(m, topo, initAssign, isolated);
+    const auto beforeSum = ref.summary();
+    const auto beforeBundled = computeBundledExposureFast(m, initAssign, maxBundleBits);
+    const auto beforePs = computePhaseScores(
+        beforeSum.parts, beforeSum.bundledTotalWords, isolated, objParams, beforeSum.activeTotalWordUnits, beforeSum.negCutPairs);
+
+    const uint64_t maxTotalCommWords = static_cast<uint64_t>(
+        std::llround(static_cast<double>(beforeSum.unbundledTotalWords) * (1.0 + lim.commSlackPct / 100.0)));
+    const uint64_t maxBundledCommWords = static_cast<uint64_t>(
+        std::llround(static_cast<double>(beforeSum.bundledTotalWords) * (1.0 + lim.commSlackPct / 100.0)));
+    const uint64_t maxActiveCommWordUnits = static_cast<uint64_t>(
+        std::llround(static_cast<double>(beforeSum.activeTotalWordUnits) * (1.0 + lim.activeCommSlackPct / 100.0)));
+    uint64_t baseMaxSent = 0, baseMaxRecv = 0, baseMaxStatic = 0;
+    std::vector<uint64_t> ordInitStatic, ordInitBundledPort;
+    for (uint32_t p = isolated; p < kMaxParts; ++p)
+    {
+        baseMaxSent = std::max(baseMaxSent, beforeSum.parts[p].unbundledSentWords);
+        baseMaxRecv = std::max(baseMaxRecv, beforeSum.parts[p].unbundledRecvWords);
+        baseMaxStatic = std::max(baseMaxStatic, beforeSum.parts[p].staticFull);
+        ordInitStatic.push_back(beforeSum.parts[p].staticFull);
+        ordInitBundledPort.push_back(beforeSum.parts[p].bundledSentWords + beforeSum.parts[p].bundledRecvWords);
+    }
+    std::sort(ordInitStatic.begin(), ordInitStatic.end());
+    std::sort(ordInitBundledPort.begin(), ordInitBundledPort.end());
+    const uint64_t initQ3Static = ordInitStatic.empty() ? baseMaxStatic : ordInitStatic[(3 * ordInitStatic.size()) / 4];
+    const uint64_t capSent = static_cast<uint64_t>(
+        std::llround(static_cast<double>(baseMaxSent) * (1.0 + lim.endCapSlackPct / 100.0)));
+    const uint64_t capRecv = static_cast<uint64_t>(
+        std::llround(static_cast<double>(baseMaxRecv) * (1.0 + lim.endCapSlackPct / 100.0)));
+    const uint64_t capStatic = static_cast<uint64_t>(
+        std::llround(static_cast<double>(baseMaxStatic) * (1.0 + lim.staticCapSlackPct / 100.0)));
+
+    const uint32_t ordCount = kMaxParts - isolated;
+    const double initMean = beforePs.sumAll / std::max<uint32_t>(1u, ordCount);
+    double initVarAcc = 0.0;
+    for (uint32_t p = isolated; p < kMaxParts; ++p)
+    {
+        const double d = (beforePs.load0[p] + beforePs.load1[p]) - initMean;
+        initVarAcc += d * d;
+    }
+    const double initStd = std::sqrt(initVarAcc / std::max<uint32_t>(1u, ordCount));
+    const double dstCeiling = initMean + initStd;
+
+    uint64_t totalAcceptedMoves = 0;
+    uint64_t totalMovedAtoms = 0;
+    if (objParams.pgoLedger && objParams.fusedBarrier && ref.summary().negCutPairs > 0)
+    {
+        std::unordered_map<uint32_t, std::vector<uint32_t>> negConsumers;
+        for (const auto &[na, da] : ref.negPairs())
+            negConsumers[na].push_back(da);
+        for (const auto &[na, consumers] : negConsumers)
+        {
+            if (ref.isPinned(na)) continue;
+            const uint32_t srcP = ref.assignment()[na];
+            if (srcP < isolated) continue;
+            uint32_t targetP = UINT32_MAX;
+            bool uniqueTarget = true;
+            for (uint32_t da : consumers)
+            {
+                const uint32_t cp = ref.assignment()[da];
+                if (targetP == UINT32_MAX) targetP = cp;
+                else if (targetP != cp) { uniqueTarget = false; break; }
+            }
+            if (uniqueTarget && targetP != UINT32_MAX && targetP >= isolated && targetP != srcP)
+            {
+                const std::vector<uint32_t> one{na};
+                ref.moveAtoms(one, srcP, targetP);
+                ++totalAcceptedMoves;
+                ++totalMovedAtoms;
+            }
+        }
+    }
+
+    PhaseScores curPs = computePhaseScores(
+        ref.summary().parts, ref.summary().bundledTotalWords, isolated, objParams,
+        ref.summary().activeTotalWordUnits, ref.summary().negCutPairs);
+    uint64_t coalescedMoves = 0;
+    uint64_t valleyMoves = 0;
+    uint64_t probedMoves = 0;
+
+    const uint32_t nDem = m.demandCount();
+    const bool bucketMode = (objParams.pgoLedger && objParams.fusedBarrier &&
+                             objParams.pgoBucketCount >= 2 && objParams.pgoBucketCount <= kMaxPgoBuckets &&
+                             m.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * objParams.pgoBucketCount);
+    const uint32_t nBuck = bucketMode ? objParams.pgoBucketCount : 0u;
+
+    std::array<std::array<double, kMaxPgoBuckets>, kMaxParts> bucketGrad{};
+    std::array<double, kMaxParts> partGradSum{};
+    std::array<uint8_t, kMaxParts> partTopInAnyBucket{};
+    auto refreshBucketGradients = [&]() {
+        if (!bucketMode) return;
+        for (auto &row : bucketGrad) row.fill(0.0);
+        partGradSum.fill(0.0);
+        partTopInAnyBucket.fill(0u);
+        const uint32_t ordN = kMaxParts - isolated;
+        if (ordN == 0) return;
+
+        double thetaWeightSum = 0.0;
+        std::array<double, kMaxParts> thetaPow{};
+        double tw = 1.0;
+        for (uint32_t r = 0; r < ordN; ++r)
+        {
+            thetaPow[r] = tw;
+            thetaWeightSum += tw;
+            tw *= objParams.theta;
+        }
+        if (thetaWeightSum <= 0.0) return;
+
+        constexpr double kExpScale = 64.0;
+        constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
+        const auto &parts = ref.summary().parts;
+        std::array<double, kMaxParts> staticFloor{};
+        for (uint32_t p = isolated; p < kMaxParts; ++p)
+        {
+            const auto &pm = parts[p];
+            const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
+            staticFloor[p] = objParams.alphaRaw * static_cast<double>(pm.staticFull)
+                           + objParams.bankedRowOps * static_cast<double>(pm.banked)
+                           + objParams.gammaDpic * dpicBits
+                           + objParams.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
+                           + objParams.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
+                                                           + 0.20 * static_cast<double>(pm.unbundledRecvWords));
+        }
+
+        const uint32_t nWl = std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, objParams.pgoWorkloadCount));
+        std::array<std::array<uint32_t, kMaxParts>, kMaxPgoBuckets> ranks{};
+        std::array<double, kMaxPgoBuckets> wlW{}, wlEnv{}, wlMu{};
+        double muAll = 0.0;
+        std::array<std::pair<double, uint32_t>, kMaxParts> ordLoads{};
+        for (uint32_t b = 0; b < nBuck; ++b)
+        {
+            const double wb = objParams.pgoBucketWeights[b];
+            if (wb <= 0.0) continue;
+            double bSum = 0.0;
+            uint32_t k = 0;
+            for (uint32_t p = isolated; p < kMaxParts; ++p)
+            {
+                const auto &pm = parts[p];
+                const double lB = staticFloor[p]
+                                + (1.0 - objParams.alphaRaw) * (static_cast<double>(pm.bucketExp0[b]) / kExpScale)
+                                + objParams.pgoSendCommScale * (4.0 * static_cast<double>(pm.bucketActSentUnits[b]) / kFlipScale)
+                                + objParams.pgoRecvCommScale * (10.0 * static_cast<double>(pm.bucketActRecvUnits[b]) / kFlipScale);
+                ordLoads[k++] = {lB, p};
+                bSum += lB;
+            }
+            std::sort(ordLoads.begin(), ordLoads.begin() + ordN, [](const auto &x, const auto &y) {
+                if (x.first != y.first) return x.first > y.first;
+                return x.second < y.second;
+            });
+            double envB = 0.0;
+            for (uint32_t r = 0; r < ordN; ++r)
+            {
+                const uint32_t p = ordLoads[r].second;
+                ranks[b][p] = r;
+                envB += thetaPow[r] * ordLoads[r].first;
+                if (r < 3 && wb >= (0.25 / static_cast<double>(nBuck)))
+                    partTopInAnyBucket[p] = 1u;
+            }
+            envB /= thetaWeightSum;
+            const double muB = bSum / static_cast<double>(ordN);
+            muAll += wb * muB;
+            const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
+            wlW[wl] += wb;
+            wlEnv[wl] += wb * envB;
+            wlMu[wl] += wb * muB;
+        }
+
+        uint32_t activeWls = 0;
+        uint32_t worstWl = 0;
+        double worstRatio = -1.0;
+        for (uint32_t wl = 0; wl < nWl; ++wl)
+        {
+            if (wlW[wl] > 1e-9 && wlMu[wl] > 1e-6)
+            {
+                ++activeWls;
+                const double ratio = (wlEnv[wl] / wlW[wl]) / (wlMu[wl] / wlW[wl]);
+                if (ratio > worstRatio)
+                {
+                    worstRatio = ratio;
+                    worstWl = wl;
+                }
+            }
+        }
+        const double mix = (activeWls >= 2) ? std::clamp(objParams.pgoWorkloadMinimaxMix, 0.0, 1.0) : 0.0;
+        for (uint32_t b = 0; b < nBuck; ++b)
+        {
+            const double wb = objParams.pgoBucketWeights[b];
+            if (wb <= 0.0) continue;
+            const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
+            double effWb = (1.0 - mix) * wb;
+            if (mix > 0.0 && wl == worstWl && wlW[wl] > 1e-9 && wlMu[wl] > 1e-6)
+            {
+                const double wMu = wlMu[wl] / wlW[wl];
+                effWb += mix * (muAll / wMu) * (wb / wlW[wl]);
+            }
+            for (uint32_t p = isolated; p < kMaxParts; ++p)
+            {
+                const double g = effWb * (thetaPow[ranks[b][p]] / thetaWeightSum);
+                bucketGrad[p][b] = g;
+                partGradSum[p] += g;
+            }
+        }
+    };
+
+    for (uint32_t pass = 0; pass < lim.maxPasses; ++pass)
+    {
+        uint64_t passAccepted = 0;
+        refreshBucketGradients();
+
+        std::vector<uint32_t> ordParts;
+        for (uint32_t p = isolated; p < kMaxParts; ++p) ordParts.push_back(p);
+        std::sort(ordParts.begin(), ordParts.end(), [&](uint32_t a, uint32_t b) {
+            const double la = curPs.load0[a] + curPs.load1[a];
+            const double lb = curPs.load0[b] + curPs.load1[b];
+            return la > lb;
+        });
+        std::array<uint32_t, kMaxParts> rankCombined{};
+        for (std::size_t r = 0; r < ordParts.size(); ++r)
+            rankCombined[ordParts[r]] = static_cast<uint32_t>(r);
+        const double curMean = curPs.sumAll / std::max<std::size_t>(1, ordParts.size());
+        const std::size_t quartileCount = std::max<std::size_t>(1, (ordParts.size() + 3) / 4);
+        const std::size_t octileCount = std::max<std::size_t>(1, (ordParts.size() + 7) / 8);
+        std::vector<uint8_t> isHot(kMaxParts, 0u);
+        if (bucketMode)
+        {
+            const double avgGrad = 1.0 / std::max<std::size_t>(1, ordParts.size());
+            for (uint32_t p : ordParts)
+            {
+                if (partGradSum[p] >= 0.80 * avgGrad || partTopInAnyBucket[p] != 0 ||
+                    (curPs.load0[p] + curPs.load1[p]) > curMean)
+                {
+                    isHot[p] = 1u;
+                }
+            }
+        }
+        else
+        {
+            for (uint32_t p : ordParts)
+                if (curPs.load0[p] + curPs.load1[p] > curMean) isHot[p] = 1u;
+            if (objParams.fusedBarrier)
+            {
+                for (std::size_t i = 0; i < octileCount; ++i)
+                    isHot[ordParts[i]] = 1u;
+            }
+            else
+            {
+                auto by0 = ordParts, by1 = ordParts;
+                std::sort(by0.begin(), by0.end(), [&](uint32_t a, uint32_t b) { return curPs.load0[a] > curPs.load0[b]; });
+                std::sort(by1.begin(), by1.end(), [&](uint32_t a, uint32_t b) { return curPs.load1[a] > curPs.load1[b]; });
+                for (std::size_t i = 0; i < octileCount; ++i)
+                {
+                    isHot[by0[i]] = 1u;
+                    isHot[by1[i]] = 1u;
+                }
+            }
+        }
+        std::vector<uint8_t> isValley(kMaxParts, 0u);
+        if (!m.pgoCalibrated)
+        {
+            for (std::size_t i = 0; i < quartileCount; ++i)
+            {
+                const uint32_t vp = ordParts[ordParts.size() - 1 - i];
+                if (ref.summary().parts[vp].staticFull <= initQ3Static)
+                    isValley[vp] = 1u;
+            }
+        }
+        else if (bucketMode)
+        {
+            const double bucketScalarCap = std::max(dstCeiling, 1.12 * curMean);
+            for (uint32_t vp : ordParts)
+            {
+                if (ref.summary().parts[vp].staticFull <= capStatic &&
+                    (curPs.load0[vp] + curPs.load1[vp]) <= bucketScalarCap)
+                {
+                    isValley[vp] = 1u;
+                }
+            }
+        }
+        else
+        {
+            for (uint32_t vp : ordParts)
+            {
+                if ((curPs.load0[vp] + curPs.load1[vp]) < 0.96 * curMean &&
+                    ref.summary().parts[vp].staticFull <= capStatic)
+                {
+                    isValley[vp] = 1u;
+                }
+            }
+        }
+
+        struct SliceCand
+        {
+            uint32_t demand = 0;
+            uint32_t src = 0;
+            bool sharedElsewhere = false;
+            uint64_t sliceDpicBits = 0;
+            double priority = 0.0;
+            std::vector<uint32_t> atoms;
+        };
+        std::vector<SliceCand> cands;
+        cands.reserve(8192);
+
+        for (uint32_t d = 0; d < nDem; ++d)
+        {
+            const uint64_t totExp = ref.demandTotalExp(d);
+            const auto dspan = m.demandSpan(d);
+            bool hasDpic = false;
+            for (uint32_t a : dspan)
+                if (m.atomDpicCalls[a] > 0) { hasDpic = true; break; }
+            if (!hasDpic && totExp < 64 * 16) continue;
+            const uint32_t *dBuckExp = bucketMode
+                                           ? (m.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck)
+                                           : nullptr;
+            for (uint32_t p = isolated; p < kMaxParts; ++p)
+            {
+                if (!isHot[p]) continue;
+                const uint32_t occ = ref.demOcc(d, p);
+                if (occ == 0 || occ > lim.maxSlice) continue;
+                const bool isShared = (occ < dspan.size());
+                std::vector<uint32_t> slice;
+                slice.reserve(occ);
+                bool anyPinned = false;
+                uint64_t sliceDpicBits = 0;
+                for (uint32_t a : dspan)
+                {
+                    if (ref.assignment()[a] == p)
+                    {
+                        if (ref.isPinned(a)) { anyPinned = true; break; }
+                        slice.push_back(a);
+                        sliceDpicBits += m.atomDpicOperandBits[a] + m.atomDpicResultBits[a];
+                    }
+                }
+                if (anyPinned || slice.empty()) continue;
+                double prio = 0.0;
+                if (bucketMode && dBuckExp != nullptr)
+                {
+                    const double dpicConst = 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
+                    double gradDot = 0.0;
+                    for (uint32_t b = 0; b < nBuck; ++b)
+                        gradDot += bucketGrad[p][b] * (static_cast<double>(dBuckExp[b]) + dpicConst);
+                    prio = (gradDot / static_cast<double>(slice.size())) * (isShared ? 3.0 : 1.0);
+                }
+                else
+                {
+                    const double effExp = static_cast<double>(totExp)
+                                        + 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
+                    const double srcRankWeight = objParams.fusedBarrier
+                        ? std::pow(objParams.theta, static_cast<double>(rankCombined[p]))
+                        : 1.0;
+                    prio = (effExp / static_cast<double>(slice.size()))
+                         * (isShared ? 3.0 : 1.0)
+                         * srcRankWeight;
+                }
+                if (prio <= 0.0) continue;
+                cands.push_back({d, p, isShared, sliceDpicBits, prio, std::move(slice)});
+            }
+        }
+
+        std::sort(cands.begin(), cands.end(), [](const SliceCand &a, const SliceCand &b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return a.demand < b.demand;
+        });
+
+        struct SliceHash
+        {
+            std::size_t operator()(const std::vector<uint32_t> &v) const noexcept
+            {
+                std::size_t h = v.size();
+                for (uint32_t x : v) h ^= std::size_t(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        std::unordered_set<std::vector<uint32_t>, SliceHash> seenSlices;
+        seenSlices.reserve(4096);
+
+        uint32_t evaluatedGroups = 0;
+        for (const auto &c : cands)
+        {
+            if (evaluatedGroups >= 3600) break;
+            bool stillInSrc = true;
+            for (uint32_t a : c.atoms)
+                if (ref.assignment()[a] != c.src) { stillInSrc = false; break; }
+            if (!stillInSrc) continue;
+            if (!seenSlices.insert(c.atoms).second) continue;
+            ++evaluatedGroups;
+
+            const double srcLoad = curPs.load0[c.src] + curPs.load1[c.src];
+
+            std::array<uint32_t, 8> dstList{};
+            uint32_t nDst = 0;
+            if (bucketMode)
+            {
+                const uint32_t *dBuckExp = m.demandBucketExp0.data() + static_cast<std::size_t>(c.demand) * nBuck;
+                const double dpicConst = 64.0 * objParams.gammaDpic * static_cast<double>(c.sliceDpicBits);
+                std::array<double, kMaxParts> compGain{};
+                compGain.fill(-1e30);
+                for (uint32_t t = isolated; t < kMaxParts; ++t)
+                {
+                    if (t == c.src) continue;
+                    double gDiff = 0.0;
+                    for (uint32_t b = 0; b < nBuck; ++b)
+                    {
+                        gDiff += (bucketGrad[c.src][b] - bucketGrad[t][b]) *
+                                 (static_cast<double>(dBuckExp[b]) + dpicConst);
+                    }
+                    compGain[t] = gDiff;
+                }
+
+                auto pushUniqueDst = [&](uint32_t t) {
+                    if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
+                    for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
+                    dstList[nDst++] = t;
+                };
+
+                if (c.sharedElsewhere)
+                {
+                    std::vector<uint32_t> sharers;
+                    for (uint32_t t = isolated; t < kMaxParts; ++t)
+                    {
+                        if (t != c.src && ref.demOcc(c.demand, t) > 0 &&
+                            ref.summary().parts[t].staticFull <= capStatic)
+                        {
+                            sharers.push_back(t);
+                        }
+                    }
+                    std::sort(sharers.begin(), sharers.end(), [&](uint32_t x, uint32_t y) {
+                        return compGain[x] > compGain[y];
+                    });
+                    for (uint32_t t : sharers)
+                    {
+                        pushUniqueDst(t);
+                        if (nDst >= 3) break;
+                    }
+                }
+
+                std::array<uint32_t, kMaxParts> valConn{};
+                ref.accumulateSliceValConn(c.atoms, valConn);
+                std::vector<uint32_t> connParts;
+                for (uint32_t t = isolated; t < kMaxParts; ++t)
+                {
+                    if (t != c.src && isValley[t] != 0 && valConn[t] > 0 && compGain[t] > 0.0)
+                        connParts.push_back(t);
+                }
+                std::sort(connParts.begin(), connParts.end(), [&](uint32_t x, uint32_t y) {
+                    const double sx = compGain[x] * (1.0 + 0.15 * static_cast<double>(std::min<uint32_t>(valConn[x], 8u)));
+                    const double sy = compGain[y] * (1.0 + 0.15 * static_cast<double>(std::min<uint32_t>(valConn[y], 8u)));
+                    return sx > sy;
+                });
+                for (uint32_t t : connParts)
+                {
+                    pushUniqueDst(t);
+                    if (nDst >= 5) break;
+                }
+
+                std::vector<uint32_t> bestComp;
+                for (uint32_t t = isolated; t < kMaxParts; ++t)
+                {
+                    if (t != c.src && isValley[t] != 0 && compGain[t] > 0.0)
+                        bestComp.push_back(t);
+                }
+                std::sort(bestComp.begin(), bestComp.end(), [&](uint32_t x, uint32_t y) {
+                    return compGain[x] > compGain[y];
+                });
+                for (uint32_t t : bestComp)
+                {
+                    pushUniqueDst(t);
+                    if (nDst >= 7) break;
+                }
+            }
+            else
+            {
+                auto addDst = [&](uint32_t t, bool allowCloseSharer = false) {
+                    if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
+                    if (isHot[t]) return;
+                    if (!allowCloseSharer && !isValley[t]) return;
+                    if (curPs.load0[t] + curPs.load1[t] >= srcLoad) return;
+                    for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
+                    dstList[nDst++] = t;
+                };
+
+                if (c.sharedElsewhere)
+                {
+                    std::vector<std::pair<uint32_t, uint32_t>> sharers;
+                    for (uint32_t t = isolated; t < kMaxParts; ++t)
+                    {
+                        if (t != c.src && ref.demOcc(c.demand, t) > 0)
+                            sharers.push_back({ref.demOcc(c.demand, t), t});
+                    }
+                    std::sort(sharers.begin(), sharers.end(), [&](const auto &x, const auto &y) {
+                        const double lx = curPs.load0[x.second] + curPs.load1[x.second];
+                        const double ly = curPs.load0[y.second] + curPs.load1[y.second];
+                        return lx < ly;
+                    });
+                    for (const auto &[cnt, t] : sharers)
+                    {
+                        addDst(t, true);
+                        if (nDst >= 4) break;
+                    }
+                }
+
+                {
+                    std::array<uint32_t, kMaxParts> valConn{};
+                    ref.accumulateSliceValConn(c.atoms, valConn);
+                    std::vector<uint32_t> connParts;
+                    for (uint32_t t = isolated; t < kMaxParts; ++t)
+                        if (t != c.src && valConn[t] > 0) connParts.push_back(t);
+                    std::sort(connParts.begin(), connParts.end(), [&](uint32_t x, uint32_t y) {
+                        if (valConn[x] != valConn[y]) return valConn[x] > valConn[y];
+                        return (curPs.load0[x] + curPs.load1[x]) < (curPs.load0[y] + curPs.load1[y]);
+                    });
+                    for (uint32_t t : connParts)
+                    {
+                        addDst(t);
+                        if (nDst >= 5) break;
+                    }
+                }
+
+                for (auto it = ordParts.rbegin(); it != ordParts.rend() && nDst < 7; ++it)
+                    addDst(*it);
+            }
+
+            if (nDst == 0) continue;
+
+            uint32_t bestDst = UINT32_MAX;
+            PhaseScores bestPs = curPs;
+            bool bestWasCoalesce = false;
+            const double bucketScalarCeiling = std::max(dstCeiling, 1.12 * curMean);
+            const uint64_t curNegCutPairs = ref.summary().negCutPairs;
+
+            uint32_t candDstMask = 0u;
+            for (uint32_t k = 0; k < nDst; ++k) candDstMask |= (1u << dstList[k]);
+            ref.prepareSlice(c.atoms, c.src, candDstMask);
+
+            for (uint32_t k = 0; k < nDst; ++k)
+            {
+                const uint32_t dst = dstList[k];
+                const bool isCoalesce = (ref.demOcc(c.demand, dst) > 0) && (c.sliceDpicBits == 0);
+                ++probedMoves;
+                ref.probePreparedSlice(dst);
+
+                const auto &sAfter = ref.summary();
+                const auto &pSrcA = sAfter.parts[c.src];
+                const auto &pDstA = sAfter.parts[dst];
+                const uint64_t moveStaticCap = (isCoalesce || m.pgoCalibrated) ? capStatic : initQ3Static;
+                const bool activeCommOk =
+                    !m.pgoCalibrated || (sAfter.activeTotalWordUnits <= maxActiveCommWordUnits);
+                const bool negCutOk =
+                    !(objParams.pgoLedger && objParams.fusedBarrier) || (sAfter.negCutPairs <= curNegCutPairs);
+                const bool withinCaps =
+                    (isCoalesce || isValley[dst] != 0) &&
+                    activeCommOk &&
+                    negCutOk &&
+                    (sAfter.unbundledTotalWords <= maxTotalCommWords) &&
+                    (sAfter.bundledTotalWords <= maxBundledCommWords) &&
+                    (pSrcA.unbundledSentWords <= capSent) &&
+                    (pDstA.unbundledSentWords <= capSent) &&
+                    (pSrcA.unbundledRecvWords <= capRecv) &&
+                    (pDstA.unbundledRecvWords <= capRecv) &&
+                    (pDstA.staticFull <= moveStaticCap);
+
+                if (withinCaps)
+                {
+                    const auto candPs = computePhaseScores(
+                        sAfter.parts, sAfter.bundledTotalWords, isolated, objParams,
+                        sAfter.activeTotalWordUnits, sAfter.negCutPairs);
+                    const double dstComb = candPs.load0[dst] + candPs.load1[dst];
+                    const bool envAndPeakOk = bucketMode
+                        ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
+                           (isCoalesce || dstComb <= bucketScalarCeiling))
+                        : (objParams.fusedBarrier
+                            ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
+                               dstComb < curPs.maxCombined &&
+                               dstComb <= dstCeiling)
+                            : ((candPs.env0 + candPs.env1) <= (curPs.env0 + curPs.env1) + 1e-6 &&
+                               candPs.load0[dst] < curPs.max0 &&
+                               candPs.load1[dst] < curPs.max1 &&
+                               dstComb < curPs.maxCombined &&
+                               dstComb <= dstCeiling));
+                    if (candPs.objective + 1e-3 < bestPs.objective && envAndPeakOk)
+                    {
+                        bestPs = candPs;
+                        bestDst = dst;
+                        bestWasCoalesce = isCoalesce;
+                    }
+                }
+                ref.revertProbe();
+            }
+
+            if (bestDst != UINT32_MAX)
+            {
+                ref.commitPreparedSlice(bestDst);
+                curPs = bestPs;
+                ++passAccepted;
+                ++totalAcceptedMoves;
+                totalMovedAtoms += c.atoms.size();
+                if (bestWasCoalesce) ++coalescedMoves;
+                else ++valleyMoves;
+                if (bucketMode && (passAccepted % 32u) == 0u)
+                    refreshBucketGradients();
+            }
+        }
+
+        logOs << "REFINE_PASS pass=" << (pass + 1)
+              << " accepted=" << passAccepted
+              << " max0=" << curPs.max0 << "(P" << curPs.maxPart0 << ")"
+              << " max1=" << curPs.max1 << "(P" << curPs.maxPart1 << ")"
+              << " maxComb=" << curPs.maxCombined << "(P" << curPs.maxPartCombined << ")"
+              << " env_comb=" << curPs.envCombined
+              << " env_sum=" << (curPs.env0 + curPs.env1)
+              << " sum_all=" << curPs.sumAll
+              << " unbundled_words=" << ref.summary().unbundledTotalWords << '\n';
+        if (passAccepted < 3) break;
+    }
+
+    // Mathematical exactness assertion: verify IncrementalRefiner state matches full scratch evaluation!
+    const auto afterExact = evaluateFull(m, ref.assignment(), isolated);
+    if (afterExact.unbundledTotalWords != ref.summary().unbundledTotalWords ||
+        afterExact.bundledTotalWords != ref.summary().bundledTotalWords ||
+        afterExact.activeTotalWordUnits != ref.summary().activeTotalWordUnits ||
+        afterExact.negCutPairs != ref.summary().negCutPairs)
+        throw std::runtime_error("incremental vs full total words/negCutPairs mismatch");
+    for (uint32_t p = 0; p < kMaxParts; ++p)
+    {
+        const auto &ea = afterExact.parts[p];
+        const auto &ia = ref.summary().parts[p];
+        if (ea.exp0 != ia.exp0 || ea.exp1 != ia.exp1 || ea.raw0 != ia.raw0 || ea.raw1 != ia.raw1 ||
+            ea.staticFull != ia.staticFull || ea.unbundledSentWords != ia.unbundledSentWords ||
+            ea.unbundledRecvWords != ia.unbundledRecvWords ||
+            ea.bundledSentWords != ia.bundledSentWords || ea.bundledRecvWords != ia.bundledRecvWords ||
+            ea.uniqueSentWords != ia.uniqueSentWords ||
+            ea.activeSentWordUnits != ia.activeSentWordUnits || ea.activeRecvWordUnits != ia.activeRecvWordUnits ||
+            ea.bucketExp0 != ia.bucketExp0 ||
+            ea.bucketActSentUnits != ia.bucketActSentUnits ||
+            ea.bucketActRecvUnits != ia.bucketActRecvUnits)
+        {
+            throw std::runtime_error("incremental vs full partition mismatch on part " + std::to_string(p));
+        }
+    }
+
+    const auto afterBundled = computeBundledExposureFast(m, ref.assignment(), maxBundleBits);
+    const auto afterPs = computePhaseScores(
+        afterExact.parts, afterExact.bundledTotalWords, isolated, objParams,
+        afterExact.activeTotalWordUnits, afterExact.negCutPairs);
+
+    uint64_t changedAtoms = 0;
+    std::array<uint8_t, kMaxParts> touchedParts{};
+    for (uint32_t a = 0; a < m.atomCount; ++a)
+    {
+        if (initAssign[a] != ref.assignment()[a])
+        {
+            ++changedAtoms;
+            touchedParts[initAssign[a]] = 1u;
+            touchedParts[ref.assignment()[a]] = 1u;
+        }
+    }
+    uint32_t touchedPartCount = 0;
+    for (uint8_t x : touchedParts) touchedPartCount += x;
+
+    writeAssignmentFile(outPath, ref.assignment());
+    std::filesystem::create_directories(repPath.parent_path());
+    std::ofstream os(repPath, std::ios::trunc);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+    os << std::fixed << std::setprecision(4);
+    os << "{\n";
+    os << "  \"fused_barrier\": " << (objParams.fusedBarrier ? "true" : "false") << ",\n";
+    os << "  \"elapsed_s\": " << sec << ",\n";
+    os << "  \"probed_moves\": " << probedMoves << ",\n";
+    os << "  \"accepted_moves\": " << totalAcceptedMoves << ",\n";
+    os << "  \"coalesced_moves\": " << coalescedMoves << ",\n";
+    os << "  \"valley_moves\": " << valleyMoves << ",\n";
+    os << "  \"changed_atoms\": " << changedAtoms << ",\n";
+    os << "  \"touched_partitions\": " << touchedPartCount << ",\n";
+    os << "  \"before\": ";
+    writeSummaryJson(os, beforeSum, beforePs, beforeBundled, isolated);
+    os << ",\n  \"after\": ";
+    writeSummaryJson(os, afterExact, afterPs, afterBundled, isolated);
+    os << "\n}\n";
+
+    logOs << "REFINE_DONE elapsed_s=" << sec
+          << " probed=" << probedMoves
+          << " accepted=" << totalAcceptedMoves
+          << " (coalesce=" << coalescedMoves << ", valley=" << valleyMoves << ")"
+          << " changed_atoms=" << changedAtoms
+          << " touched_parts=" << touchedPartCount
+          << " bundled_words=" << beforeBundled.words << "->" << afterBundled.words
+          << " max0=" << beforePs.max0 << "->" << afterPs.max0
+          << " max1=" << beforePs.max1 << "->" << afterPs.max1
+          << " maxComb=" << beforePs.maxCombined << "->" << afterPs.maxCombined
+          << " envComb=" << beforePs.envCombined << "->" << afterPs.envCombined
+          << std::endl;
 }
 
 } // namespace
@@ -1866,8 +2842,9 @@ int main(int argc, char **argv)
                 "usage:\n"
                 "  postcut_refine self-test\n"
                 "  postcut_refine audit <model.bin> <isolated> <max_bundle_bits> <assign.txt> <out.json>\n"
-                "  postcut_refine select-seed <model.bin> <isolated> <max_bundle_bits> <out.json> <seed0.txt> [...]\n"
+                "  postcut_refine select-seed <model.bin> <isolated> <max_bundle_bits> <out.json> [--threads T] <seed0.txt> [...]\n"
                 "  postcut_refine refine <model.bin> <isolated> <max_bundle_bits> <in.txt> <out.txt> <report.json> [options]\n"
+                "  postcut_refine refine-batch <model.bin> <isolated> <max_bundle_bits> <tasks.tsv> [--threads T] [options]\n"
                 "  postcut_refine cluster-ccx <model.bin> <isolated> <in.txt> <out.txt> <report.json> [--groups 4] [--host-lane 9]");
         }
 
@@ -1937,7 +2914,6 @@ int main(int argc, char **argv)
             return 0;
         }
         const uint32_t maxBundleBits = static_cast<uint32_t>(std::stoul(argv[4]));
-        const auto commEval = buildCommunicationEvaluator(m);
         ObjectiveParams objParams = defaultObjectiveParamsForModel(m);
 
         if (mode == "audit")
@@ -1947,7 +2923,7 @@ int main(int argc, char **argv)
             if (argc == 8) objParams.fusedBarrier = true;
             const auto assign = readAssignmentFile(argv[5], m.atomCount);
             const auto sum = evaluateFull(m, assign, isolated);
-            const auto bundled = computeBundledExposure(commEval, assign, maxBundleBits);
+            const auto bundled = computeBundledExposureFast(m, assign, maxBundleBits);
             const auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
 
             // Print stateful DPI atoms for inspection
@@ -1977,11 +2953,13 @@ int main(int argc, char **argv)
             const std::filesystem::path outJson(argv[5]);
             std::filesystem::create_directories(outJson.parent_path());
 
+            uint32_t numThreads = std::max<uint32_t>(1u, std::min<uint32_t>(16u, std::thread::hardware_concurrency()));
             std::vector<std::string> assignPaths;
             for (int i = 6; i < argc; ++i)
             {
                 const std::string_view arg(argv[i]);
                 if (arg == "--fused-barrier") objParams.fusedBarrier = true;
+                else if (arg == "--threads" && i + 1 < argc) numThreads = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(argv[++i])));
                 else if (arg == "--alpha-raw" && i + 1 < argc) objParams.alphaRaw = std::stod(argv[++i]);
                 else if (arg == "--gamma-dpic" && i + 1 < argc) objParams.gammaDpic = std::stod(argv[++i]);
                 else if (arg == "--theta" && i + 1 < argc) objParams.theta = std::stod(argv[++i]);
@@ -2003,15 +2981,51 @@ int main(int argc, char **argv)
                 grhsim32::CutExposure bundled;
                 PhaseScores ps;
             };
-            std::vector<SeedEval> seeds;
-            seeds.reserve(assignPaths.size());
-            for (std::size_t idx = 0; idx < assignPaths.size(); ++idx)
+            std::vector<SeedEval> seeds(assignPaths.size());
+            const uint32_t nWorkers = std::min<uint32_t>(numThreads, static_cast<uint32_t>(assignPaths.size()));
+            if (nWorkers <= 1u)
             {
-                const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
-                auto sum = evaluateFull(m, assign, isolated);
-                auto bundled = computeBundledExposure(commEval, assign, maxBundleBits);
-                auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
-                seeds.push_back({static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps});
+                for (std::size_t idx = 0; idx < assignPaths.size(); ++idx)
+                {
+                    const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
+                    auto sum = evaluateFull(m, assign, isolated);
+                    auto bundled = computeBundledExposureFast(m, assign, maxBundleBits);
+                    auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
+                    seeds[idx] = {static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps};
+                }
+            }
+            else
+            {
+                std::atomic<std::size_t> nextIdx{0};
+                std::mutex errMu;
+                std::exception_ptr firstErr;
+                std::vector<std::thread> workers;
+                workers.reserve(nWorkers);
+                for (uint32_t w = 0; w < nWorkers; ++w)
+                {
+                    workers.emplace_back([&]() {
+                        try
+                        {
+                            while (true)
+                            {
+                                const std::size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= assignPaths.size()) break;
+                                const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
+                                auto sum = evaluateFull(m, assign, isolated);
+                                auto bundled = computeBundledExposureFast(m, assign, maxBundleBits);
+                                auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
+                                seeds[idx] = {static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps};
+                            }
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard<std::mutex> lk(errMu);
+                            if (!firstErr) firstErr = std::current_exception();
+                        }
+                    });
+                }
+                for (auto &t : workers) t.join();
+                if (firstErr) std::rethrow_exception(firstErr);
             }
 
             int bestMaterialized = -1, bestKm1 = -1;
@@ -2053,15 +3067,17 @@ int main(int argc, char **argv)
             return 0;
         }
 
-        if (mode == "refine")
+        if (mode == "refine" || mode == "refine-batch")
         {
-            if (argc < 8) throw std::runtime_error("refine requires <in.txt> <out.txt> <report.json>");
-            const std::filesystem::path inPath(argv[5]);
-            const std::filesystem::path outPath(argv[6]);
-            const std::filesystem::path repPath(argv[7]);
             RefineLimits lim = defaultRefineLimitsForModel(m);
+            uint32_t numThreads = std::max<uint32_t>(1u, std::min<uint32_t>(16u, std::thread::hardware_concurrency()));
+            const int optStart = (mode == "refine") ? 8 : 6;
+            if (mode == "refine" && argc < 8)
+                throw std::runtime_error("refine requires <in.txt> <out.txt> <report.json>");
+            if (mode == "refine-batch" && argc < 6)
+                throw std::runtime_error("refine-batch requires <tasks.tsv>");
 
-            for (int i = 8; i < argc; ++i)
+            for (int i = optStart; i < argc; ++i)
             {
                 const std::string_view arg(argv[i]);
                 if (arg == "--max-passes" && i + 1 < argc) lim.maxPasses = static_cast<uint32_t>(std::stoul(argv[++i]));
@@ -2076,745 +3092,89 @@ int main(int argc, char **argv)
                 else if (arg == "--eta-sum" && i + 1 < argc) objParams.etaSum = std::stod(argv[++i]);
                 else if (arg == "--comm-weight" && i + 1 < argc) objParams.commWeight = std::stod(argv[++i]);
                 else if (arg == "--fused-barrier") objParams.fusedBarrier = true;
+                else if (arg == "--threads" && i + 1 < argc) numThreads = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(argv[++i])));
                 else throw std::runtime_error("unknown refine option: " + std::string(arg));
             }
 
-            const auto initAssign = readAssignmentFile(inPath, m.atomCount);
-            IncrementalRefiner ref(m, initAssign, isolated);
-            const auto beforeSum = ref.summary();
-            const auto beforeBundled = computeBundledExposure(commEval, initAssign, maxBundleBits);
-            const auto beforePs = computePhaseScores(
-                beforeSum.parts, beforeSum.bundledTotalWords, isolated, objParams, beforeSum.activeTotalWordUnits, beforeSum.negCutPairs);
-
-            const uint64_t maxTotalCommWords = static_cast<uint64_t>(
-                std::llround(static_cast<double>(beforeSum.unbundledTotalWords) * (1.0 + lim.commSlackPct / 100.0)));
-            const uint64_t maxBundledCommWords = static_cast<uint64_t>(
-                std::llround(static_cast<double>(beforeSum.bundledTotalWords) * (1.0 + lim.commSlackPct / 100.0)));
-            const uint64_t maxActiveCommWordUnits = static_cast<uint64_t>(
-                std::llround(static_cast<double>(beforeSum.activeTotalWordUnits) * (1.0 + lim.activeCommSlackPct / 100.0)));
-            uint64_t baseMaxSent = 0, baseMaxRecv = 0, baseMaxStatic = 0;
-            std::vector<uint64_t> ordInitStatic, ordInitBundledPort;
-            for (uint32_t p = isolated; p < kMaxParts; ++p)
+            const RefinerTopology topo(m);
+            if (mode == "refine")
             {
-                baseMaxSent = std::max(baseMaxSent, beforeSum.parts[p].unbundledSentWords);
-                baseMaxRecv = std::max(baseMaxRecv, beforeSum.parts[p].unbundledRecvWords);
-                baseMaxStatic = std::max(baseMaxStatic, beforeSum.parts[p].staticFull);
-                ordInitStatic.push_back(beforeSum.parts[p].staticFull);
-                ordInitBundledPort.push_back(beforeSum.parts[p].bundledSentWords + beforeSum.parts[p].bundledRecvWords);
-            }
-            std::sort(ordInitStatic.begin(), ordInitStatic.end());
-            std::sort(ordInitBundledPort.begin(), ordInitBundledPort.end());
-            const uint64_t initQ3Static = ordInitStatic.empty() ? baseMaxStatic : ordInitStatic[(3 * ordInitStatic.size()) / 4];
-            const uint64_t initMedianBundledPort = ordInitBundledPort.empty() ? UINT64_MAX : ordInitBundledPort[ordInitBundledPort.size() / 2];
-            const uint64_t capSent = static_cast<uint64_t>(
-                std::llround(static_cast<double>(baseMaxSent) * (1.0 + lim.endCapSlackPct / 100.0)));
-            const uint64_t capRecv = static_cast<uint64_t>(
-                std::llround(static_cast<double>(baseMaxRecv) * (1.0 + lim.endCapSlackPct / 100.0)));
-            const uint64_t capStatic = static_cast<uint64_t>(
-                std::llround(static_cast<double>(baseMaxStatic) * (1.0 + lim.staticCapSlackPct / 100.0)));
-
-            // Compute endogenous baseline distribution statistics across ordinary partitions (mean + 1*sigma ceiling)
-            const uint32_t ordCount = kMaxParts - isolated;
-            const double initMean = beforePs.sumAll / std::max<uint32_t>(1u, ordCount);
-            double initVarAcc = 0.0;
-            for (uint32_t p = isolated; p < kMaxParts; ++p)
-            {
-                const double d = (beforePs.load0[p] + beforePs.load1[p]) - initMean;
-                initVarAcc += d * d;
-            }
-            const double initStd = std::sqrt(initVarAcc / std::max<uint32_t>(1u, ordCount));
-            const double dstCeiling = initMean + initStd;
-
-            // Pre-pass (fused-barrier PGO): repair any cut (non-replicable negedge latch -> consumer)
-            // atom pairs so single_eval_fused is never broken by a cross-partition mid-cycle spin-wait.
-            uint64_t totalAcceptedMoves = 0;
-            uint64_t totalMovedAtoms = 0;
-            if (objParams.pgoLedger && objParams.fusedBarrier && ref.summary().negCutPairs > 0)
-            {
-                std::unordered_map<uint32_t, std::vector<uint32_t>> negConsumers;
-                for (const auto &[na, da] : ref.negPairs())
-                    negConsumers[na].push_back(da);
-                for (const auto &[na, consumers] : negConsumers)
-                {
-                    if (ref.isPinned(na)) continue;
-                    const uint32_t srcP = ref.assignment()[na];
-                    if (srcP < isolated) continue;
-                    uint32_t targetP = UINT32_MAX;
-                    bool uniqueTarget = true;
-                    for (uint32_t da : consumers)
-                    {
-                        const uint32_t cp = ref.assignment()[da];
-                        if (targetP == UINT32_MAX) targetP = cp;
-                        else if (targetP != cp) { uniqueTarget = false; break; }
-                    }
-                    if (uniqueTarget && targetP != UINT32_MAX && targetP >= isolated && targetP != srcP)
-                    {
-                        const std::vector<uint32_t> one{na};
-                        ref.moveAtoms(one, srcP, targetP);
-                        ++totalAcceptedMoves;
-                        ++totalMovedAtoms;
-                    }
-                }
+                runSingleRefineTask(m, topo, isolated, maxBundleBits, objParams, lim,
+                                    argv[5], argv[6], argv[7], std::cout, tStart);
+                return 0;
             }
 
-            PhaseScores curPs = computePhaseScores(
-                ref.summary().parts, ref.summary().bundledTotalWords, isolated, objParams,
-                ref.summary().activeTotalWordUnits, ref.summary().negCutPairs);
-            uint64_t coalescedMoves = 0;
-            uint64_t valleyMoves = 0;
-            uint64_t probedMoves = 0;
-
-            const uint32_t nDem = m.demandCount();
-            const bool bucketMode = (objParams.pgoLedger && objParams.fusedBarrier &&
-                                     objParams.pgoBucketCount >= 2 && objParams.pgoBucketCount <= kMaxPgoBuckets &&
-                                     m.demandBucketExp0.size() == static_cast<std::size_t>(nDem) * objParams.pgoBucketCount);
-            const uint32_t nBuck = bucketMode ? objParams.pgoBucketCount : 0u;
-
-            // Compute exact per-partition, per-bucket Schur-convex barrier sensitivity g[p][b] = d(envCombined)/d(L[p,b])
-            std::array<std::array<double, kMaxPgoBuckets>, kMaxParts> bucketGrad{};
-            std::array<double, kMaxParts> partGradSum{};
-            std::array<uint8_t, kMaxParts> partTopInAnyBucket{};
-            auto refreshBucketGradients = [&]() {
-                if (!bucketMode) return;
-                for (auto &row : bucketGrad) row.fill(0.0);
-                partGradSum.fill(0.0);
-                partTopInAnyBucket.fill(0u);
-                const uint32_t ordN = kMaxParts - isolated;
-                if (ordN == 0) return;
-
-                double thetaWeightSum = 0.0;
-                std::array<double, kMaxParts> thetaPow{};
-                double tw = 1.0;
-                for (uint32_t r = 0; r < ordN; ++r)
-                {
-                    thetaPow[r] = tw;
-                    thetaWeightSum += tw;
-                    tw *= objParams.theta;
-                }
-                if (thetaWeightSum <= 0.0) return;
-
-                constexpr double kExpScale = 64.0;
-                constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
-                const auto &parts = ref.summary().parts;
-                std::array<double, kMaxParts> staticFloor{};
-                for (uint32_t p = isolated; p < kMaxParts; ++p)
-                {
-                    const auto &pm = parts[p];
-                    const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
-                    staticFloor[p] = objParams.alphaRaw * static_cast<double>(pm.staticFull)
-                                   + objParams.bankedRowOps * static_cast<double>(pm.banked)
-                                   + objParams.gammaDpic * dpicBits
-                                   + objParams.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
-                                   + objParams.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
-                                                                   + 0.20 * static_cast<double>(pm.unbundledRecvWords));
-                }
-
-                const uint32_t nWl = std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, objParams.pgoWorkloadCount));
-                std::array<std::array<uint32_t, kMaxParts>, kMaxPgoBuckets> ranks{};
-                std::array<double, kMaxPgoBuckets> wlW{}, wlEnv{}, wlMu{};
-                double muAll = 0.0;
-                std::array<std::pair<double, uint32_t>, kMaxParts> ordLoads{};
-                for (uint32_t b = 0; b < nBuck; ++b)
-                {
-                    const double wb = objParams.pgoBucketWeights[b];
-                    if (wb <= 0.0) continue;
-                    double bSum = 0.0;
-                    uint32_t k = 0;
-                    for (uint32_t p = isolated; p < kMaxParts; ++p)
-                    {
-                        const auto &pm = parts[p];
-                        const double lB = staticFloor[p]
-                                        + (1.0 - objParams.alphaRaw) * (static_cast<double>(pm.bucketExp0[b]) / kExpScale)
-                                        + objParams.pgoSendCommScale * (4.0 * static_cast<double>(pm.bucketActSentUnits[b]) / kFlipScale)
-                                        + objParams.pgoRecvCommScale * (10.0 * static_cast<double>(pm.bucketActRecvUnits[b]) / kFlipScale);
-                        ordLoads[k++] = {lB, p};
-                        bSum += lB;
-                    }
-                    std::sort(ordLoads.begin(), ordLoads.begin() + ordN, [](const auto &x, const auto &y) {
-                        if (x.first != y.first) return x.first > y.first;
-                        return x.second < y.second;
-                    });
-                    double envB = 0.0;
-                    for (uint32_t r = 0; r < ordN; ++r)
-                    {
-                        const uint32_t p = ordLoads[r].second;
-                        ranks[b][p] = r;
-                        envB += thetaPow[r] * ordLoads[r].first;
-                        if (r < 3 && wb >= (0.25 / static_cast<double>(nBuck)))
-                            partTopInAnyBucket[p] = 1u;
-                    }
-                    envB /= thetaWeightSum;
-                    const double muB = bSum / static_cast<double>(ordN);
-                    muAll += wb * muB;
-                    const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
-                    wlW[wl] += wb;
-                    wlEnv[wl] += wb * envB;
-                    wlMu[wl] += wb * muB;
-                }
-
-                uint32_t activeWls = 0;
-                uint32_t worstWl = 0;
-                double worstRatio = -1.0;
-                for (uint32_t wl = 0; wl < nWl; ++wl)
-                {
-                    if (wlW[wl] > 1e-9 && wlMu[wl] > 1e-6)
-                    {
-                        ++activeWls;
-                        const double ratio = (wlEnv[wl] / wlW[wl]) / (wlMu[wl] / wlW[wl]);
-                        if (ratio > worstRatio)
-                        {
-                            worstRatio = ratio;
-                            worstWl = wl;
-                        }
-                    }
-                }
-                const double mix = (activeWls >= 2) ? std::clamp(objParams.pgoWorkloadMinimaxMix, 0.0, 1.0) : 0.0;
-                for (uint32_t b = 0; b < nBuck; ++b)
-                {
-                    const double wb = objParams.pgoBucketWeights[b];
-                    if (wb <= 0.0) continue;
-                    const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
-                    double effWb = (1.0 - mix) * wb;
-                    if (mix > 0.0 && wl == worstWl && wlW[wl] > 1e-9 && wlMu[wl] > 1e-6)
-                    {
-                        const double wMu = wlMu[wl] / wlW[wl];
-                        effWb += mix * (muAll / wMu) * (wb / wlW[wl]);
-                    }
-                    for (uint32_t p = isolated; p < kMaxParts; ++p)
-                    {
-                        const double g = effWb * (thetaPow[ranks[b][p]] / thetaWeightSum);
-                        bucketGrad[p][b] = g;
-                        partGradSum[p] += g;
-                    }
-                }
+            // refine-batch: share ONE ModelData + ONE RefinerTopology across worker threads
+            struct BatchTask
+            {
+                std::filesystem::path inPath, outPath, repPath, logPath;
             };
-
-            for (uint32_t pass = 0; pass < lim.maxPasses; ++pass)
+            std::vector<BatchTask> tasks;
             {
-                uint64_t passAccepted = 0;
-                refreshBucketGradients();
+                std::ifstream tis(argv[5]);
+                if (!tis) throw std::runtime_error("cannot open refine-batch tasks file: " + std::string(argv[5]));
+                std::string line;
+                while (std::getline(tis, line))
+                {
+                    if (line.empty()) continue;
+                    std::istringstream ls(line);
+                    std::string a, b, c, d;
+                    if (!std::getline(ls, a, '\t') || !std::getline(ls, b, '\t') || !std::getline(ls, c, '\t'))
+                        throw std::runtime_error("invalid refine-batch TSV row: " + line);
+                    std::getline(ls, d, '\t');
+                    tasks.push_back({a, b, c, d});
+                }
+            }
+            if (tasks.empty())
+                throw std::runtime_error("refine-batch tasks file is empty");
 
-                // Identify above-mean hot sources (> mu) and lower-quartile cool valleys (<= Q1)
-                std::vector<uint32_t> ordParts;
-                for (uint32_t p = isolated; p < kMaxParts; ++p) ordParts.push_back(p);
-                std::sort(ordParts.begin(), ordParts.end(), [&](uint32_t a, uint32_t b) {
-                    const double la = curPs.load0[a] + curPs.load1[a];
-                    const double lb = curPs.load0[b] + curPs.load1[b];
-                    return la > lb;
+            const uint32_t nWorkers = std::min<uint32_t>(numThreads, static_cast<uint32_t>(tasks.size()));
+            std::atomic<std::size_t> nextTask{0};
+            std::mutex errMu;
+            std::exception_ptr firstErr;
+            std::vector<std::thread> workers;
+            workers.reserve(nWorkers);
+            for (uint32_t w = 0; w < nWorkers; ++w)
+            {
+                workers.emplace_back([&]() {
+                    try
+                    {
+                        while (true)
+                        {
+                            const std::size_t ti = nextTask.fetch_add(1, std::memory_order_relaxed);
+                            if (ti >= tasks.size()) break;
+                            const auto &tk = tasks[ti];
+                            const auto tkStart = std::chrono::steady_clock::now();
+                            if (!tk.logPath.empty())
+                            {
+                                if (!tk.logPath.parent_path().empty())
+                                    std::filesystem::create_directories(tk.logPath.parent_path());
+                                std::ofstream lf(tk.logPath, std::ios::trunc);
+                                runSingleRefineTask(m, topo, isolated, maxBundleBits, objParams, lim,
+                                                    tk.inPath, tk.outPath, tk.repPath, lf, tkStart);
+                            }
+                            else
+                            {
+                                std::ostringstream sink;
+                                runSingleRefineTask(m, topo, isolated, maxBundleBits, objParams, lim,
+                                                    tk.inPath, tk.outPath, tk.repPath, sink, tkStart);
+                            }
+                        }
+                    }
+                    catch (...)
+                    {
+                        std::lock_guard<std::mutex> lk(errMu);
+                        if (!firstErr) firstErr = std::current_exception();
+                    }
                 });
-                std::array<uint32_t, kMaxParts> rankCombined{};
-                for (std::size_t r = 0; r < ordParts.size(); ++r)
-                    rankCombined[ordParts[r]] = static_cast<uint32_t>(r);
-                const double curMean = curPs.sumAll / std::max<std::size_t>(1, ordParts.size());
-                const std::size_t quartileCount = std::max<std::size_t>(1, (ordParts.size() + 3) / 4);
-                const std::size_t octileCount = std::max<std::size_t>(1, (ordParts.size() + 7) / 8);
-                std::vector<uint8_t> isHot(kMaxParts, 0u);
-                if (bucketMode)
-                {
-                    const double avgGrad = 1.0 / std::max<std::size_t>(1, ordParts.size());
-                    for (uint32_t p : ordParts)
-                    {
-                        if (partGradSum[p] >= 0.80 * avgGrad || partTopInAnyBucket[p] != 0 ||
-                            (curPs.load0[p] + curPs.load1[p]) > curMean)
-                        {
-                            isHot[p] = 1u;
-                        }
-                    }
-                }
-                else
-                {
-                    for (uint32_t p : ordParts)
-                        if (curPs.load0[p] + curPs.load1[p] > curMean) isHot[p] = 1u;
-                    if (objParams.fusedBarrier)
-                    {
-                        for (std::size_t i = 0; i < octileCount; ++i)
-                            isHot[ordParts[i]] = 1u;
-                    }
-                    else
-                    {
-                        // Also ensure top octile on Phase 0 and Phase 1 individually are marked hot
-                        auto by0 = ordParts, by1 = ordParts;
-                        std::sort(by0.begin(), by0.end(), [&](uint32_t a, uint32_t b) { return curPs.load0[a] > curPs.load0[b]; });
-                        std::sort(by1.begin(), by1.end(), [&](uint32_t a, uint32_t b) { return curPs.load1[a] > curPs.load1[b]; });
-                        for (std::size_t i = 0; i < octileCount; ++i)
-                        {
-                            isHot[by0[i]] = 1u;
-                            isHot[by1[i]] = 1u;
-                        }
-                    }
-                }
-                std::vector<uint8_t> isValley(kMaxParts, 0u);
-                if (!m.pgoCalibrated)
-                {
-                    for (std::size_t i = 0; i < quartileCount; ++i)
-                    {
-                        const uint32_t vp = ordParts[ordParts.size() - 1 - i];
-                        if (ref.summary().parts[vp].staticFull <= initQ3Static)
-                            isValley[vp] = 1u;
-                    }
-                }
-                else if (bucketMode)
-                {
-                    // In POSTCUT4 bucketed barrier mode, any ordinary partition within the .text hugepage
-                    // ceiling (capStatic) and scalar ceiling can absorb phase-complementary bursts!
-                    const double bucketScalarCap = std::max(dstCeiling, 1.12 * curMean);
-                    for (uint32_t vp : ordParts)
-                    {
-                        if (ref.summary().parts[vp].staticFull <= capStatic &&
-                            (curPs.load0[vp] + curPs.load1[vp]) <= bucketScalarCap)
-                        {
-                            isValley[vp] = 1u;
-                        }
-                    }
-                }
-                else
-                {
-                    // With PGO-calibrated dynamic load (rho > 0.90), any below-mean partition within
-                    // the .text 2 MiB hugepage ceiling (capStatic) has genuine dynamic headroom.
-                    for (uint32_t vp : ordParts)
-                    {
-                        if ((curPs.load0[vp] + curPs.load1[vp]) < 0.96 * curMean &&
-                            ref.summary().parts[vp].staticFull <= capStatic)
-                        {
-                            isValley[vp] = 1u;
-                        }
-                    }
-                }
-
-                struct SliceCand
-                {
-                    uint32_t demand = 0;
-                    uint32_t src = 0;
-                    bool sharedElsewhere = false;
-                    uint64_t sliceDpicBits = 0;
-                    double priority = 0.0;
-                    std::vector<uint32_t> atoms;
-                };
-                std::vector<SliceCand> cands;
-                cands.reserve(8192);
-
-                for (uint32_t d = 0; d < nDem; ++d)
-                {
-                    const uint64_t totExp = ref.demandTotalExp(d);
-                    const auto dspan = m.demandSpan(d);
-                    bool hasDpic = false;
-                    for (uint32_t a : dspan)
-                        if (m.atomDpicCalls[a] > 0) { hasDpic = true; break; }
-                    if (!hasDpic && totExp < 64 * 16) continue; // skip tiny trivial demands (< 16 ops)
-                    const uint32_t *dBuckExp = bucketMode
-                                                   ? (m.demandBucketExp0.data() + static_cast<std::size_t>(d) * nBuck)
-                                                   : nullptr;
-                    for (uint32_t p = isolated; p < kMaxParts; ++p)
-                    {
-                        if (!isHot[p]) continue;
-                        const uint32_t occ = ref.demOcc(d, p);
-                        if (occ == 0 || occ > lim.maxSlice) continue;
-                        const bool isShared = (occ < dspan.size());
-                        std::vector<uint32_t> slice;
-                        slice.reserve(occ);
-                        bool anyPinned = false;
-                        uint64_t sliceDpicBits = 0;
-                        for (uint32_t a : dspan)
-                        {
-                            if (ref.assignment()[a] == p)
-                            {
-                                if (ref.isPinned(a)) { anyPinned = true; break; }
-                                slice.push_back(a);
-                                sliceDpicBits += m.atomDpicOperandBits[a] + m.atomDpicResultBits[a];
-                            }
-                        }
-                        if (anyPinned || slice.empty()) continue;
-                        double prio = 0.0;
-                        if (bucketMode && dBuckExp != nullptr)
-                        {
-                            const double dpicConst = 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
-                            double gradDot = 0.0;
-                            for (uint32_t b = 0; b < nBuck; ++b)
-                                gradDot += bucketGrad[p][b] * (static_cast<double>(dBuckExp[b]) + dpicConst);
-                            prio = (gradDot / static_cast<double>(slice.size())) * (isShared ? 3.0 : 1.0);
-                        }
-                        else
-                        {
-                            const double effExp = static_cast<double>(totExp)
-                                                + 64.0 * objParams.gammaDpic * static_cast<double>(sliceDpicBits);
-                            const double srcRankWeight = objParams.fusedBarrier
-                                ? std::pow(objParams.theta, static_cast<double>(rankCombined[p]))
-                                : 1.0;
-                            prio = (effExp / static_cast<double>(slice.size()))
-                                 * (isShared ? 3.0 : 1.0)
-                                 * srcRankWeight;
-                        }
-                        if (prio <= 0.0) continue;
-                        cands.push_back({d, p, isShared, sliceDpicBits, prio, std::move(slice)});
-                    }
-                }
-
-                std::sort(cands.begin(), cands.end(), [](const SliceCand &a, const SliceCand &b) {
-                    if (a.priority != b.priority) return a.priority > b.priority;
-                    return a.demand < b.demand;
-                });
-
-                // Deduplicate identical (src, atoms) slices while keeping top 3600 candidates per pass
-                struct SliceHash
-                {
-                    std::size_t operator()(const std::vector<uint32_t> &v) const noexcept
-                    {
-                        std::size_t h = v.size();
-                        for (uint32_t x : v) h ^= std::size_t(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        return h;
-                    }
-                };
-                std::unordered_set<std::vector<uint32_t>, SliceHash> seenSlices;
-                seenSlices.reserve(4096);
-
-                uint32_t evaluatedGroups = 0;
-                for (const auto &c : cands)
-                {
-                    if (evaluatedGroups >= 3600) break;
-                    // Verify all atoms in slice still reside in c.src
-                    bool stillInSrc = true;
-                    for (uint32_t a : c.atoms)
-                        if (ref.assignment()[a] != c.src) { stillInSrc = false; break; }
-                    if (!stillInSrc) continue;
-                    if (!seenSlices.insert(c.atoms).second) continue;
-                    ++evaluatedGroups;
-
-                    const double srcLoad = curPs.load0[c.src] + curPs.load1[c.src];
-
-                    // Build candidate destinations (up to 7)
-                    std::array<uint32_t, 8> dstList{};
-                    uint32_t nDst = 0;
-                    if (bucketMode)
-                    {
-                        const uint32_t *dBuckExp = m.demandBucketExp0.data() + static_cast<std::size_t>(c.demand) * nBuck;
-                        const double dpicConst = 64.0 * objParams.gammaDpic * static_cast<double>(c.sliceDpicBits);
-                        std::array<double, kMaxParts> compGain{};
-                        compGain.fill(-1e30);
-                        for (uint32_t t = isolated; t < kMaxParts; ++t)
-                        {
-                            if (t == c.src) continue;
-                            double gDiff = 0.0;
-                            for (uint32_t b = 0; b < nBuck; ++b)
-                            {
-                                gDiff += (bucketGrad[c.src][b] - bucketGrad[t][b]) *
-                                         (static_cast<double>(dBuckExp[b]) + dpicConst);
-                            }
-                            compGain[t] = gDiff;
-                        }
-
-                        auto pushUniqueDst = [&](uint32_t t) {
-                            if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
-                            for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
-                            dstList[nDst++] = t;
-                        };
-
-                        // 1) Coalescing sharers (zero extra compute added to t!)
-                        if (c.sharedElsewhere)
-                        {
-                            std::vector<uint32_t> sharers;
-                            for (uint32_t t = isolated; t < kMaxParts; ++t)
-                            {
-                                if (t != c.src && ref.demOcc(c.demand, t) > 0 &&
-                                    ref.summary().parts[t].staticFull <= capStatic)
-                                {
-                                    sharers.push_back(t);
-                                }
-                            }
-                            std::sort(sharers.begin(), sharers.end(), [&](uint32_t x, uint32_t y) {
-                                return compGain[x] > compGain[y];
-                            });
-                            for (uint32_t t : sharers)
-                            {
-                                pushUniqueDst(t);
-                                if (nDst >= 3) break;
-                            }
-                        }
-
-                        // 2) State-connected phase-complementary partitions
-                        std::array<uint32_t, kMaxParts> valConn{};
-                        for (uint32_t a : c.atoms)
-                        {
-                            for (uint32_t rawV : ref.atomValues(a))
-                            {
-                                const uint32_t v = rawV & IncrementalRefiner::kValIdMask;
-                                const auto &ve = m.values[v];
-                                if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
-                                    ++valConn[ref.assignment()[ve.writerAtom]];
-                                const auto rspan = m.valueReaders(v);
-                                if (rspan.size() <= 8)
-                                    for (uint32_t r : rspan) ++valConn[ref.assignment()[r]];
-                            }
-                        }
-                        std::vector<uint32_t> connParts;
-                        for (uint32_t t = isolated; t < kMaxParts; ++t)
-                        {
-                            if (t != c.src && isValley[t] != 0 && valConn[t] > 0 && compGain[t] > 0.0)
-                                connParts.push_back(t);
-                        }
-                        std::sort(connParts.begin(), connParts.end(), [&](uint32_t x, uint32_t y) {
-                            const double sx = compGain[x] * (1.0 + 0.15 * static_cast<double>(std::min<uint32_t>(valConn[x], 8u)));
-                            const double sy = compGain[y] * (1.0 + 0.15 * static_cast<double>(std::min<uint32_t>(valConn[y], 8u)));
-                            return sx > sy;
-                        });
-                        for (uint32_t t : connParts)
-                        {
-                            pushUniqueDst(t);
-                            if (nDst >= 5) break;
-                        }
-
-                        // 3) Top phase-complementary destinations across all ordinary partitions
-                        std::vector<uint32_t> bestComp;
-                        for (uint32_t t = isolated; t < kMaxParts; ++t)
-                        {
-                            if (t != c.src && isValley[t] != 0 && compGain[t] > 0.0)
-                                bestComp.push_back(t);
-                        }
-                        std::sort(bestComp.begin(), bestComp.end(), [&](uint32_t x, uint32_t y) {
-                            return compGain[x] > compGain[y];
-                        });
-                        for (uint32_t t : bestComp)
-                        {
-                            pushUniqueDst(t);
-                            if (nDst >= 7) break;
-                        }
-                    }
-                    else
-                    {
-                        auto addDst = [&](uint32_t t, bool allowCloseSharer = false) {
-                            if (t < isolated || t >= kMaxParts || t == c.src || nDst >= 7) return;
-                            if (isHot[t]) return;
-                            if (!allowCloseSharer && !isValley[t]) return;
-                            if (curPs.load0[t] + curPs.load1[t] >= srcLoad) return;
-                            for (uint32_t k = 0; k < nDst; ++k) if (dstList[k] == t) return;
-                            dstList[nDst++] = t;
-                        };
-
-                        // 1) Partitions already sharing demand c.demand (zero extra cone replication!)
-                        if (c.sharedElsewhere)
-                        {
-                            std::vector<std::pair<uint32_t, uint32_t>> sharers;
-                            for (uint32_t t = isolated; t < kMaxParts; ++t)
-                            {
-                                if (t != c.src && ref.demOcc(c.demand, t) > 0)
-                                    sharers.push_back({ref.demOcc(c.demand, t), t});
-                            }
-                            std::sort(sharers.begin(), sharers.end(), [&](const auto &x, const auto &y) {
-                                const double lx = curPs.load0[x.second] + curPs.load1[x.second];
-                                const double ly = curPs.load0[y.second] + curPs.load1[y.second];
-                                return lx < ly;
-                            });
-                            for (const auto &[cnt, t] : sharers)
-                            {
-                                addDst(t, true);
-                                if (nDst >= 4) break;
-                            }
-                        }
-
-                        // 2) Cooler partitions connected via state values (co-locating writer & reader!)
-                        {
-                            std::array<uint32_t, kMaxParts> valConn{};
-                            for (uint32_t a : c.atoms)
-                            {
-                                for (uint32_t rawV : ref.atomValues(a))
-                                {
-                                    const uint32_t v = rawV & IncrementalRefiner::kValIdMask;
-                                    const auto &ve = m.values[v];
-                                    if (ve.writerAtom != wolvrix::lib::transform::kRepcutNoAtom)
-                                        ++valConn[ref.assignment()[ve.writerAtom]];
-                                    const auto rspan = m.valueReaders(v);
-                                    if (rspan.size() <= 8)
-                                        for (uint32_t r : rspan) ++valConn[ref.assignment()[r]];
-                                }
-                            }
-                            std::vector<uint32_t> connParts;
-                            for (uint32_t t = isolated; t < kMaxParts; ++t)
-                                if (t != c.src && valConn[t] > 0) connParts.push_back(t);
-                            std::sort(connParts.begin(), connParts.end(), [&](uint32_t x, uint32_t y) {
-                                if (valConn[x] != valConn[y]) return valConn[x] > valConn[y];
-                                return (curPs.load0[x] + curPs.load1[x]) < (curPs.load0[y] + curPs.load1[y]);
-                            });
-                            for (uint32_t t : connParts)
-                            {
-                                addDst(t);
-                                if (nDst >= 5) break;
-                            }
-                        }
-
-                        // 3) Coolest valley partitions overall
-                        for (auto it = ordParts.rbegin(); it != ordParts.rend() && nDst < 7; ++it)
-                            addDst(*it);
-                    }
-
-                    if (nDst == 0) continue;
-
-                    uint32_t bestDst = UINT32_MAX;
-                    PhaseScores bestPs = curPs;
-                    bool bestWasCoalesce = false;
-                    const double bucketScalarCeiling = std::max(dstCeiling, 1.12 * curMean);
-                    const uint64_t curNegCutPairs = ref.summary().negCutPairs;
-
-                    uint32_t candDstMask = 0u;
-                    for (uint32_t k = 0; k < nDst; ++k) candDstMask |= (1u << dstList[k]);
-                    ref.prepareSlice(c.atoms, c.src, candDstMask);
-
-                    for (uint32_t k = 0; k < nDst; ++k)
-                    {
-                        const uint32_t dst = dstList[k];
-                        // Stateful DPI calls cannot be deduplicated across partitions; never treat DPI slices as coalescing!
-                        const bool isCoalesce = (ref.demOcc(c.demand, dst) > 0) && (c.sliceDpicBits == 0);
-                        ++probedMoves;
-                        ref.probePreparedSlice(dst);
-
-                        const auto &sAfter = ref.summary();
-                        const auto &pSrcA = sAfter.parts[c.src];
-                        const auto &pDstA = sAfter.parts[dst];
-                        const uint64_t moveStaticCap = (isCoalesce || m.pgoCalibrated) ? capStatic : initQ3Static;
-                        const bool activeCommOk =
-                            !m.pgoCalibrated || (sAfter.activeTotalWordUnits <= maxActiveCommWordUnits);
-                        const bool negCutOk =
-                            !(objParams.pgoLedger && objParams.fusedBarrier) || (sAfter.negCutPairs <= curNegCutPairs);
-                        const bool withinCaps =
-                            (isCoalesce || isValley[dst] != 0) &&
-                            activeCommOk &&
-                            negCutOk &&
-                            (sAfter.unbundledTotalWords <= maxTotalCommWords) &&
-                            (sAfter.bundledTotalWords <= maxBundledCommWords) &&
-                            (pSrcA.unbundledSentWords <= capSent) &&
-                            (pDstA.unbundledSentWords <= capSent) &&
-                            (pSrcA.unbundledRecvWords <= capRecv) &&
-                            (pDstA.unbundledRecvWords <= capRecv) &&
-                            (pDstA.staticFull <= moveStaticCap);
-
-                        if (withinCaps)
-                        {
-                            const auto candPs = computePhaseScores(
-                                sAfter.parts, sAfter.bundledTotalWords, isolated, objParams,
-                                sAfter.activeTotalWordUnits, sAfter.negCutPairs);
-                            const double dstComb = candPs.load0[dst] + candPs.load1[dst];
-                            const bool envAndPeakOk = bucketMode
-                                ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
-                                   (isCoalesce || dstComb <= bucketScalarCeiling))
-                                : (objParams.fusedBarrier
-                                    ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
-                                       dstComb < curPs.maxCombined &&
-                                       dstComb <= dstCeiling)
-                                    : ((candPs.env0 + candPs.env1) <= (curPs.env0 + curPs.env1) + 1e-6 &&
-                                       candPs.load0[dst] < curPs.max0 &&
-                                       candPs.load1[dst] < curPs.max1 &&
-                                       dstComb < curPs.maxCombined &&
-                                       dstComb <= dstCeiling));
-                            if (candPs.objective + 1e-3 < bestPs.objective && envAndPeakOk)
-                            {
-                                bestPs = candPs;
-                                bestDst = dst;
-                                bestWasCoalesce = isCoalesce;
-                            }
-                        }
-                        ref.revertProbe();
-                    }
-
-                    if (bestDst != UINT32_MAX)
-                    {
-                        ref.commitPreparedSlice(bestDst);
-                        curPs = bestPs;
-                        ++passAccepted;
-                        ++totalAcceptedMoves;
-                        totalMovedAtoms += c.atoms.size();
-                        if (bestWasCoalesce) ++coalescedMoves;
-                        else ++valleyMoves;
-                        if (bucketMode && (passAccepted % 32u) == 0u)
-                            refreshBucketGradients();
-                    }
-                }
-
-                std::cout << "REFINE_PASS pass=" << (pass + 1)
-                          << " accepted=" << passAccepted
-                          << " max0=" << curPs.max0 << "(P" << curPs.maxPart0 << ")"
-                          << " max1=" << curPs.max1 << "(P" << curPs.maxPart1 << ")"
-                          << " maxComb=" << curPs.maxCombined << "(P" << curPs.maxPartCombined << ")"
-                          << " env_comb=" << curPs.envCombined
-                          << " env_sum=" << (curPs.env0 + curPs.env1)
-                          << " sum_all=" << curPs.sumAll
-                          << " unbundled_words=" << ref.summary().unbundledTotalWords << std::endl;
-                if (passAccepted < 3) break;
             }
+            for (auto &t : workers) t.join();
+            if (firstErr) std::rethrow_exception(firstErr);
 
-            // Mathematical exactness assertion: verify IncrementalRefiner state matches full scratch evaluation!
-            const auto afterExact = evaluateFull(m, ref.assignment(), isolated);
-            if (afterExact.unbundledTotalWords != ref.summary().unbundledTotalWords ||
-                afterExact.bundledTotalWords != ref.summary().bundledTotalWords ||
-                afterExact.activeTotalWordUnits != ref.summary().activeTotalWordUnits ||
-                afterExact.negCutPairs != ref.summary().negCutPairs)
-                throw std::runtime_error("incremental vs full total words/negCutPairs mismatch");
-            for (uint32_t p = 0; p < kMaxParts; ++p)
-            {
-                const auto &ea = afterExact.parts[p];
-                const auto &ia = ref.summary().parts[p];
-                if (ea.exp0 != ia.exp0 || ea.exp1 != ia.exp1 || ea.raw0 != ia.raw0 || ea.raw1 != ia.raw1 ||
-                    ea.staticFull != ia.staticFull || ea.unbundledSentWords != ia.unbundledSentWords ||
-                    ea.unbundledRecvWords != ia.unbundledRecvWords ||
-                    ea.bundledSentWords != ia.bundledSentWords || ea.bundledRecvWords != ia.bundledRecvWords ||
-                    ea.uniqueSentWords != ia.uniqueSentWords ||
-                    ea.activeSentWordUnits != ia.activeSentWordUnits || ea.activeRecvWordUnits != ia.activeRecvWordUnits ||
-                    ea.bucketExp0 != ia.bucketExp0 ||
-                    ea.bucketActSentUnits != ia.bucketActSentUnits ||
-                    ea.bucketActRecvUnits != ia.bucketActRecvUnits)
-                {
-                    throw std::runtime_error("incremental vs full partition mismatch on part " + std::to_string(p));
-                }
-            }
-
-            const auto afterBundled = computeBundledExposure(commEval, ref.assignment(), maxBundleBits);
-            const auto afterPs = computePhaseScores(
-                afterExact.parts, afterExact.bundledTotalWords, isolated, objParams,
-                afterExact.activeTotalWordUnits, afterExact.negCutPairs);
-
-            uint64_t changedAtoms = 0;
-            std::array<uint8_t, kMaxParts> touchedParts{};
-            for (uint32_t a = 0; a < m.atomCount; ++a)
-            {
-                if (initAssign[a] != ref.assignment()[a])
-                {
-                    ++changedAtoms;
-                    touchedParts[initAssign[a]] = 1u;
-                    touchedParts[ref.assignment()[a]] = 1u;
-                }
-            }
-            uint32_t touchedPartCount = 0;
-            for (uint8_t x : touchedParts) touchedPartCount += x;
-
-            writeAssignmentFile(outPath, ref.assignment());
-            std::filesystem::create_directories(repPath.parent_path());
-            std::ofstream os(repPath, std::ios::trunc);
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
-            os << std::fixed << std::setprecision(4);
-            os << "{\n";
-            os << "  \"fused_barrier\": " << (objParams.fusedBarrier ? "true" : "false") << ",\n";
-            os << "  \"elapsed_s\": " << sec << ",\n";
-            os << "  \"probed_moves\": " << probedMoves << ",\n";
-            os << "  \"accepted_moves\": " << totalAcceptedMoves << ",\n";
-            os << "  \"coalesced_moves\": " << coalescedMoves << ",\n";
-            os << "  \"valley_moves\": " << valleyMoves << ",\n";
-            os << "  \"changed_atoms\": " << changedAtoms << ",\n";
-            os << "  \"touched_partitions\": " << touchedPartCount << ",\n";
-            os << "  \"before\": ";
-            writeSummaryJson(os, beforeSum, beforePs, beforeBundled, isolated);
-            os << ",\n  \"after\": ";
-            writeSummaryJson(os, afterExact, afterPs, afterBundled, isolated);
-            os << "\n}\n";
-
-            std::cout << "REFINE_DONE elapsed_s=" << sec
-                      << " probed=" << probedMoves
-                      << " accepted=" << totalAcceptedMoves
-                      << " (coalesce=" << coalescedMoves << ", valley=" << valleyMoves << ")"
-                      << " changed_atoms=" << changedAtoms
-                      << " touched_parts=" << touchedPartCount
-                      << " bundled_words=" << beforeBundled.words << "->" << afterBundled.words
-                      << " max0=" << beforePs.max0 << "->" << afterPs.max0
-                      << " max1=" << beforePs.max1 << "->" << afterPs.max1
-                      << " maxComb=" << beforePs.maxCombined << "->" << afterPs.maxCombined
-                      << " envComb=" << beforePs.envCombined << "->" << afterPs.envCombined
-                      << std::endl;
+            std::cout << "REFINE_BATCH_DONE tasks=" << tasks.size()
+                      << " threads=" << nWorkers
+                      << " elapsed_s=" << sec << std::endl;
             return 0;
         }
 
