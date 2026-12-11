@@ -2862,13 +2862,45 @@ inline ModelData buildUntruncatedPostcutModel(
     }
 
     m.pieceOffsets.push_back(0u);
-    for (std::size_t p = 0; p < extract.model.pieces.size(); ++p)
     {
-        const auto &pins = extract.model.pieces[p].atoms;
-        if (pins.size() <= 1) continue;
-        m.pieceAtoms.insert(m.pieceAtoms.end(), pins.begin(), pins.end());
-        m.pieceOffsets.push_back(static_cast<uint32_t>(m.pieceAtoms.size()));
-        m.pieceWeights.push_back(extract.hyperWeights.at(p));
+        struct PieceSpanHash {
+            std::size_t operator()(std::span<const uint32_t> s) const noexcept {
+                uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(s.size()) * 0x9e3779b97f4a7c15ULL);
+                for (uint32_t v : s)
+                    h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return static_cast<std::size_t>(h);
+            }
+        };
+        struct PieceSpanEq {
+            bool operator()(std::span<const uint32_t> a, std::span<const uint32_t> b) const noexcept {
+                return a.size() == b.size() &&
+                       (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(uint32_t)) == 0);
+            }
+        };
+        std::unordered_map<std::span<const uint32_t>, std::size_t, PieceSpanHash, PieceSpanEq> pieceIdx;
+        pieceIdx.reserve(extract.model.pieces.size() / 2u + 64u);
+        std::vector<uint64_t> mergedWeights;
+        mergedWeights.reserve(extract.model.pieces.size() / 2u + 64u);
+        for (std::size_t p = 0; p < extract.model.pieces.size(); ++p)
+        {
+            const auto &pins = extract.model.pieces[p].atoms;
+            if (pins.size() <= 1) continue;
+            std::span<const uint32_t> sp(pins.data(), pins.size());
+            auto [it, inserted] = pieceIdx.emplace(sp, mergedWeights.size());
+            if (inserted)
+            {
+                m.pieceAtoms.insert(m.pieceAtoms.end(), pins.begin(), pins.end());
+                m.pieceOffsets.push_back(static_cast<uint32_t>(m.pieceAtoms.size()));
+                mergedWeights.push_back(static_cast<uint64_t>(extract.hyperWeights.at(p)));
+            }
+            else
+            {
+                mergedWeights[it->second] += static_cast<uint64_t>(extract.hyperWeights.at(p));
+            }
+        }
+        m.pieceWeights.reserve(mergedWeights.size());
+        for (uint64_t w : mergedWeights)
+            m.pieceWeights.push_back(static_cast<uint32_t>(std::min<uint64_t>(w, static_cast<uint64_t>(INT_MAX))));
     }
 
     wolvrix::lib::transform::RepcutAssignmentModel commModel;
@@ -3009,20 +3041,27 @@ inline ModelData buildUntruncatedPostcutModel(
                     if (defOp.valid() && defOp.index < maxOpIdx)
                     {
                         const auto dk = graph.opKind(defOp);
-                        const char *sKey = dk == OpKind::kMemoryReadPort ? "memSymbol"
-                                         : (dk == OpKind::kLatchReadPort ? "latchSymbol"
-                                         : (dk == OpKind::kRegisterReadPort ? "regSymbol" : nullptr));
-                        if (sKey)
-                        {
-                            if (const auto sSym = detail_pre::getOpAttr<std::string>(graph, defOp, sKey))
-                            {
-                                if (const auto wIt = firstWriteRecByStateSym.find(*sSym); wIt != firstWriteRecByStateSym.end())
-                                    vrec.writerOpRec = wIt->second;
-                            }
-                        }
-                        else if (opIdxToRec[defOp.index] != UINT32_MAX)
+                        if (dk == OpKind::kMemoryReadPort && opIdxToRec[defOp.index] != UINT32_MAX)
                         {
                             vrec.writerOpRec = opIdxToRec[defOp.index];
+                        }
+                        else
+                        {
+                            const char *sKey = dk == OpKind::kMemoryReadPort ? "memSymbol"
+                                             : (dk == OpKind::kLatchReadPort ? "latchSymbol"
+                                             : (dk == OpKind::kRegisterReadPort ? "regSymbol" : nullptr));
+                            if (sKey)
+                            {
+                                if (const auto sSym = detail_pre::getOpAttr<std::string>(graph, defOp, sKey))
+                                {
+                                    if (const auto wIt = firstWriteRecByStateSym.find(*sSym); wIt != firstWriteRecByStateSym.end())
+                                        vrec.writerOpRec = wIt->second;
+                                }
+                            }
+                            else if (opIdxToRec[defOp.index] != UINT32_MAX)
+                            {
+                                vrec.writerOpRec = opIdxToRec[defOp.index];
+                            }
                         }
                     }
                 }

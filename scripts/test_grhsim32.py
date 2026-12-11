@@ -2204,6 +2204,262 @@ class CleanFlowTests(unittest.TestCase):
         finally:
             gc.model_flags.cache_clear()
 
+    def test_cut_registered_memory_reads_roundtrip_parity_and_pgo(self):
+        import shutil
+        tools_bin = Path(flow.ROOT) / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        partition = tools_bin / 'grhsim32_partition'
+        if not (frontend.is_file() and init_graph.is_file() and partition.is_file()):
+            self.skipTest('grhsim32_frontend / grhsim32_initial_graph / grhsim32_partition not built')
+        cxx = shutil.which('clang++') or shutil.which('g++')
+        ar = shutil.which('ar')
+        objcopy = shutil.which('objcopy')
+        if not (cxx and ar and objcopy):
+            self.skipTest('clang++/g++, ar, or objcopy not available')
+
+        from grhsim32_pgo_probe import build_pgo_probe_stage, merge_raw_counts_to_pgo_profile
+
+        with tempfile.TemporaryDirectory(prefix='cut_mem_read_test_') as tmp:
+            tdir = Path(tmp)
+            sv_path = tdir / 'mem_cut_top.sv'
+            # Exercises:
+            # 1) 12-row x 128-bit wide memory (non-power-of-two rows -> OOB guard + wide boundary cut)
+            # 2) 16-row x 32-bit scalar memory with registered-addr read, constant-addr read, and mux-addr read
+            # 3) Simultaneous write + raddr update, write-only, raddr-only, read-during-write, OOB raddr
+            # 4) Combinational top output depending on cut memory read in consumer partition
+            sv_path.write_text(
+                'module MemCutTop(\n'
+                '  input  logic         clock,\n'
+                '  input  logic         reset,\n'
+                '  input  logic         we_s,\n'
+                '  input  logic [3:0]   waddr_s,\n'
+                '  input  logic [31:0]  wdata_s,\n'
+                '  input  logic         we_w,\n'
+                '  input  logic [3:0]   waddr_w,\n'
+                '  input  logic [127:0] wdata_w,\n'
+                '  input  logic         raddr_en,\n'
+                '  input  logic [3:0]   raddr_in,\n'
+                '  input  logic         mux_sel,\n'
+                '  output logic [31:0]  out_reg_a,\n'
+                '  output logic [31:0]  out_reg_b,\n'
+                '  output logic [31:0]  out_comb_c,\n'
+                '  output logic [31:0]  out_local,\n'
+                '  output logic [127:0] out_wide_reg\n'
+                ');\n'
+                '  logic [31:0]  sram_s [0:15];\n'
+                '  logic [127:0] sram_w [0:11];\n'
+                '  logic [3:0]   raddr_s_q;\n'
+                '  logic [3:0]   raddr_w_q;\n'
+                '  logic [31:0]  cons_a_q, cons_b_q, cons_local_q;\n'
+                '  logic [127:0] cons_wide_q;\n'
+                '\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (reset) begin\n'
+                '      raddr_s_q <= 4\'d0;\n'
+                '      raddr_w_q <= 4\'d0;\n'
+                '    end else if (raddr_en) begin\n'
+                '      raddr_s_q <= raddr_in;\n'
+                '      raddr_w_q <= raddr_in ^ 4\'d5;\n'
+                '    end\n'
+                '    if (we_s) sram_s[waddr_s] <= wdata_s;\n'
+                '    if (we_w && waddr_w < 4\'d12) sram_w[waddr_w] <= wdata_w;\n'
+                '  end\n'
+                '\n'
+                '  wire [31:0]  rd_reg_s   = sram_s[raddr_s_q];\n'
+                '  wire [31:0]  rd_const_s = sram_s[4\'d3];\n'
+                '  wire [3:0]   mux_addr   = mux_sel ? raddr_s_q : 4\'d7;\n'
+                '  wire [31:0]  rd_mux_s   = sram_s[mux_addr];\n'
+                '  wire [127:0] rd_reg_w   = (raddr_w_q < 4\'d12) ? sram_w[raddr_w_q] : 128\'h0;\n'
+                '\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (reset) begin\n'
+                '      cons_a_q     <= 32\'h1111_2222;\n'
+                '      cons_b_q     <= 32\'h3333_4444;\n'
+                '      cons_local_q <= 32\'h5555_6666;\n'
+                '      cons_wide_q  <= 128\'h0;\n'
+                '    end else begin\n'
+                '      cons_a_q     <= (rd_reg_s + 32\'h1) ^ cons_a_q;\n'
+                '      cons_b_q     <= (rd_reg_s ^ rd_const_s) + cons_b_q;\n'
+                '      cons_local_q <= rd_mux_s ^ cons_local_q;\n'
+                '      cons_wide_q  <= rd_reg_w ^ {4{rd_const_s}};\n'
+                '    end\n'
+                '  end\n'
+                '\n'
+                '  assign out_reg_a    = cons_a_q;\n'
+                '  assign out_reg_b    = cons_b_q;\n'
+                '  assign out_comb_c   = rd_reg_s ^ rd_const_s ^ 32\'ha5a5_5a5a;\n'
+                '  assign out_local    = cons_local_q;\n'
+                '  assign out_wide_reg = cons_wide_q;\n'
+                'endmodule\n'
+            )
+            mem_grhb = tdir / 'memory.grhb'
+            subprocess.run([
+                str(frontend), str(mem_grhb), 'MemCutTop', str(sv_path),
+            ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            base_env = {k: v for k, v in os.environ.items()
+                        if not k.startswith(('WOLVRIX_GRHSIM_', 'WOLVRIX_REPCUT_'))}
+            base_ig = tdir / 'ig_base'
+            cut_ig = tdir / 'ig_cut'
+            res_base_ig = subprocess.run([
+                str(init_graph), str(mem_grhb), str(base_ig), 'clock',
+                '--state-edge-scale', '16',
+                '--export-postcut-model', str(base_ig / 'postcut_model.bin'),
+                '--export-postcut-op-table', str(base_ig / 'postcut_op_table.bin'),
+            ], env=base_env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            res_cut_ig = subprocess.run([
+                str(init_graph), str(mem_grhb), str(cut_ig), 'clock',
+                '--cut-registered-memory-reads',
+                '--state-edge-scale', '16',
+                '--export-postcut-model', str(cut_ig / 'postcut_model.bin'),
+                '--export-postcut-op-table', str(cut_ig / 'postcut_op_table.bin'),
+            ], env=base_env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            def _parse_atoms(txt: str) -> int:
+                for line in txt.splitlines():
+                    if line.startswith('INITIAL MODEL atoms='):
+                        return int(line.split('=')[1].strip())
+                raise AssertionError(f'missing INITIAL MODEL atoms in:\n{txt}')
+
+            base_atoms = _parse_atoms(res_base_ig.stdout)
+            cut_atoms = _parse_atoms(res_cut_ig.stdout)
+            # Cutting registered/constant-addr memory reads must split cons_a, cons_b, cons_wide out of sram's ASC!
+            self.assertGreater(cut_atoms, base_atoms)
+            self.assertIn('cuttable_mem_reads total=', res_cut_ig.stdout)
+            self.assertTrue((cut_ig / 'postcut_model.bin').is_file())
+            self.assertTrue((cut_ig / 'postcut_op_table.bin').is_file())
+
+            # Spread atoms round-robin across 3 partitions so memories and consumers land in different partitions!
+            base_assign = tdir / 'base_assign.txt'
+            base_assign.write_text(''.join(f'{i % 3}\n' for i in range(base_atoms)))
+            cut_assign = tdir / 'cut_assign.txt'
+            cut_assign.write_text(''.join(f'{i % 3}\n' for i in range(cut_atoms)))
+
+            driver_cpp = tdir / 'driver.cpp'
+            driver_cpp.write_text(
+                '#include "grhsim_MemCutTop.hpp"\n'
+                '#include <cstdint>\n'
+                '#include <cstdio>\n'
+                'int main() {\n'
+                '  GrhSIM_MemCutTop sim;\n'
+                '  sim.init();\n'
+                '  sim.clock = 0; sim.reset = 1; sim.we_s = 0; sim.we_w = 0;\n'
+                '  sim.waddr_s = 0; sim.wdata_s = 0; sim.waddr_w = 0;\n'
+                '  sim.wdata_w = {0, 0}; sim.raddr_en = 0; sim.raddr_in = 0; sim.mux_sel = 0;\n'
+                '  sim.eval();\n'
+                '  for (int cyc = 0; cyc < 220; ++cyc) {\n'
+                '    const bool rst = (cyc < 3) || (cyc == 100);\n'
+                '    // Cycle-varying schedule covering: write+raddr same cycle, write-only, raddr-only, const row 3 write, OOB addr\n'
+                '    const bool we_s = !rst && ((cyc % 3) != 0);\n'
+                '    const uint8_t wa_s = static_cast<uint8_t>((cyc % 7 == 0) ? 3u : ((cyc * 5 + 1) & 15));\n'
+                '    const uint32_t wd_s = static_cast<uint32_t>(0x13579bdfu * (cyc + 1u) ^ (cyc << 16));\n'
+                '    const bool we_w = !rst && ((cyc % 2) == 0);\n'
+                '    const uint8_t wa_w = static_cast<uint8_t>((cyc * 3 + 2) & 15);\n'
+                '    const bool ra_en = !rst && ((cyc % 4) != 1);\n'
+                '    const uint8_t ra_in = static_cast<uint8_t>((cyc % 5 == 0) ? wa_s : ((cyc * 7 + 3) & 15));\n'
+                '    sim.reset = rst ? 1 : 0;\n'
+                '    sim.we_s = we_s ? 1 : 0;\n'
+                '    sim.waddr_s = wa_s;\n'
+                '    sim.wdata_s = wd_s;\n'
+                '    sim.we_w = we_w ? 1 : 0;\n'
+                '    sim.waddr_w = wa_w;\n'
+                '    sim.wdata_w[0] = static_cast<uint64_t>(wd_s) | (static_cast<uint64_t>(wd_s ^ 0xdeadbeefu) << 32);\n'
+                '    sim.wdata_w[1] = static_cast<uint64_t>(wd_s ^ 0xcafebabeu) | (static_cast<uint64_t>(cyc) << 32);\n'
+                '    sim.raddr_en = ra_en ? 1 : 0;\n'
+                '    sim.raddr_in = ra_in;\n'
+                '    sim.mux_sel = (cyc & 1);\n'
+                '    sim.clock = 1; sim.eval();\n'
+                '    sim.clock = 0; sim.eval();\n'
+                '    std::printf("C%03d a=%08x b=%08x c=%08x l=%08x w=%016llx_%016llx\\n",\n'
+                '                cyc, (unsigned)sim.out_reg_a, (unsigned)sim.out_reg_b,\n'
+                '                (unsigned)sim.out_comb_c, (unsigned)sim.out_local,\n'
+                '                (unsigned long long)sim.out_wide_reg[1],\n'
+                '                (unsigned long long)sim.out_wide_reg[0]);\n'
+                '  }\n'
+                '  return 0;\n'
+                '}\n'
+            )
+
+            prod_env = dict(base_env,
+                WOLVRIX_REPCUT_SINGLE_EVAL_FUSED='1',
+                WOLVRIX_REPCUT_RECEIVER_PULL='1',
+                WOLVRIX_REPCUT_DEFER_NEGEDGE='1',
+                WOLVRIX_GRHSIM_OUTPUT_DIRTY_TRACKING='1',
+                WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING='1',
+                WOLVRIX_REPCUT_INPUT_SUMMARY='1',
+                WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES='1',
+            )
+
+            def _emit_build_run(tag: str, assign_path: Path, cut_flag: bool, pgo_hooks: bool):
+                st = tdir / tag
+                pkg = st / 'package'
+                cmd = [
+                    str(partition), 'replay', str(mem_grhb), str(st), '3', str(assign_path),
+                    '--emit-package', str(pkg), '--no-store-json',
+                ]
+                if cut_flag:
+                    cmd.append('--cut-registered-memory-reads')
+                if pgo_hooks:
+                    cmd.append('--emit-pgo-probe-hooks')
+                subprocess.run(cmd, env=prod_env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                subprocess.run(['make', '-C', str(pkg), '-j4', f'CXX={cxx}', f'AR={ar}',
+                                'CXXFLAGS=-std=c++20 -O1 -pthread'],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                exe = st / 'sim'
+                subprocess.run([cxx, '-std=c++20', '-O1', '-pthread', '-I', str(pkg),
+                                str(driver_cpp), str(pkg / 'libgrhsim_MemCutTop.a'), '-o', str(exe)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                out_1t = subprocess.run([str(exe)], env=dict(os.environ, XS_EMU_THREADS='1'),
+                                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+                out_3t = subprocess.run([str(exe)], env=dict(os.environ, XS_EMU_THREADS='3'),
+                                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+                return st, out_1t, out_3t
+
+            _, ref_1t, ref_3t = _emit_build_run('ref_nocut', base_assign, cut_flag=False, pgo_hooks=False)
+            cut_stage, cut_1t, cut_3t = _emit_build_run('cut_mem', cut_assign, cut_flag=True, pgo_hooks=True)
+
+            # 100% bit-exact cycle-by-cycle parity across 1T and 3T parallel execution (scalar + wide + comb top out)!
+            self.assertEqual(ref_3t, ref_1t)
+            self.assertEqual(cut_1t, ref_1t)
+            self.assertEqual(cut_3t, ref_1t)
+
+            # Verify native PGO probe overlay builds and profiles cleanly on cut memory reads!
+            def _build_harness(pstage: Path) -> Path:
+                out_bin = pstage / 'memcut_probe'
+                subprocess.run([
+                    cxx, '-std=c++20', '-O1', '-pthread',
+                    '-I', str(pstage / 'package'),
+                    str(driver_cpp), str(pstage / 'package/libgrhsim_MemCutTop.a'),
+                    '-o', str(out_bin),
+                ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return out_bin
+
+            probe_stage = tdir / 'memcut_pgo_probe'
+            built = build_pgo_probe_stage(
+                cut_stage, probe_stage,
+                cxx=cxx, ar=ar, objcopy=objcopy,
+                align_object_fn=lambda _p, _o: None,
+                harness_fn=_build_harness,
+                env=dict(os.environ),
+                jobs=2, num_buckets=1,
+            )
+            raw_dump = tdir / 'memcut_raw.bin'
+            subprocess.run([str(built['emu'])], check=True, env=dict(
+                os.environ,
+                XS_EMU_THREADS='3',
+                WOLVRIX_PGO_RAW_OUT=str(raw_dump),
+                WOLVRIX_PGO_WARMUP_CYCLES='10',
+                WOLVRIX_PGO_SAMPLE_CYCLES='100',
+            ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            summary = merge_raw_counts_to_pgo_profile(
+                [{'label': 'memcut', 'raw_path': raw_dump}],
+                built['manifest'],
+                tdir / 'memcut_prof.bin',
+            )
+            self.assertEqual(summary['sampled_cycles'], 100)
+            self.assertGreater(summary['mapped_compute_ops'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -124,6 +124,7 @@ int main(int argc, char **argv)
         bool storePartitionedJson = true;
         bool emitPgoProbeHooks = envFlagEnabled("WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
         bool foldClockGate = (!statsOnly && !isMemory) && envFlagEnabled("WOLVRIX_FOLD_CLOCK_GATE");
+        bool cutRegisteredMemoryReads = envFlagEnabled("WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS");
 
         int argIndex = 6;
         if ((isReplay || statsOnly) && argIndex < argc && !std::string_view(argv[argIndex]).starts_with("--"))
@@ -140,6 +141,16 @@ int main(int argc, char **argv)
             if (flag == "--fold-clock-gate" && (isReplay || isPartition))
             {
                 foldClockGate = true;
+                continue;
+            }
+            if (flag == "--cut-registered-memory-reads" && (isReplay || isPartition || statsOnly))
+            {
+                cutRegisteredMemoryReads = true;
+                continue;
+            }
+            if (flag == "--no-cut-registered-memory-reads" && (isReplay || isPartition || statsOnly))
+            {
+                cutRegisteredMemoryReads = false;
                 continue;
             }
             if (!isReplay) usageError();
@@ -201,6 +212,7 @@ int main(int argc, char **argv)
         {
             options.replicateClockGateLatches = true;
         }
+        options.cutRegisteredMemoryReads = cutRegisteredMemoryReads;
         manager.addPass(std::make_unique<RepcutPass>(options));
         if (!statsOnly)
         {

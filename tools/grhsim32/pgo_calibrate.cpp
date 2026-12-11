@@ -2061,10 +2061,11 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
     // Keep non-replicable negedge latch/state owners co-located with their consumers so fused
     // single-eval partitions never incur a mid-cycle cross-partition negedge spin-wait barrier.
     for (const auto &[na, da] : collectNegOwnerConsumerPairs(m))
-        valueEdges.emplace_back(std::vector<uint32_t>{na, da}, 50000u);
+        if (na != da)
+            valueEdges.emplace_back(std::vector<uint32_t>{std::min(na, da), std::max(na, da)}, 50000u);
 
-    std::vector<uint32_t> pieceEdgeWeights(m.pieceCount(), 0u);
     std::size_t pieceMultiCount = 0;
+    std::vector<uint32_t> pieceEdgeWeights(m.pieceCount(), 0u);
     for (uint32_t p = 0; p < m.pieceCount(); ++p)
     {
         const auto pins = m.pieceSpan(p);
@@ -2075,10 +2076,48 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         const double meanAct = sumAct / static_cast<double>(pins.size());
         const double factor = opts.pieceStaticFloor + (1.0 - opts.pieceStaticFloor) * meanAct;
         const double w = static_cast<double>(m.pieceWeights[p]) * factor;
-        pieceEdgeWeights[p] = static_cast<uint32_t>(std::clamp<int64_t>(std::llround(w), 1LL, 65535LL));
+        pieceEdgeWeights[p] = static_cast<uint32_t>(
+            std::clamp<int64_t>(std::llround(w), 1LL, static_cast<int64_t>(INT_MAX)));
     }
 
-    const std::size_t totalEdges = pieceMultiCount + valueEdges.size();
+    // Exact km1-preserving hyperedge deduplication (merges identical sorted pin sets, summing weights).
+    struct DedupSpanHash {
+        std::size_t operator()(std::span<const uint32_t> s) const noexcept {
+            uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(s.size()) * 0x9e3779b97f4a7c15ULL);
+            for (uint32_t v : s)
+                h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct DedupSpanEq {
+        bool operator()(std::span<const uint32_t> a, std::span<const uint32_t> b) const noexcept {
+            return a.size() == b.size() &&
+                   (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(uint32_t)) == 0);
+        }
+    };
+    struct DedupEdge {
+        std::span<const uint32_t> pins;
+        uint64_t weight = 0;
+    };
+    std::vector<DedupEdge> dedupEdges;
+    std::unordered_map<std::span<const uint32_t>, std::size_t, DedupSpanHash, DedupSpanEq> dedupIdx;
+    dedupEdges.reserve(m.pieceCount() + valueEdges.size());
+    dedupIdx.reserve(m.pieceCount() + valueEdges.size());
+    auto addDedupEdge = [&](std::span<const uint32_t> pins, uint32_t w) {
+        if (pins.size() <= 1 || w == 0) return;
+        auto [it, inserted] = dedupIdx.emplace(pins, dedupEdges.size());
+        if (inserted) dedupEdges.push_back({pins, static_cast<uint64_t>(w)});
+        else dedupEdges[it->second].weight += static_cast<uint64_t>(w);
+    };
+    for (uint32_t p = 0; p < m.pieceCount(); ++p)
+    {
+        const auto pins = m.pieceSpan(p);
+        if (pins.size() > 1) addDedupEdge(pins, pieceEdgeWeights[p]);
+    }
+    for (const auto &[pins, weight] : valueEdges)
+        addDedupEdge(pins, weight);
+
+    const std::size_t totalEdges = dedupEdges.size();
     std::filesystem::create_directories(outDir);
     const auto hgrPath = outDir / "initial_pgo.hgr";
     {
@@ -2087,7 +2126,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         output.putChar(' ');
         output.putUint(nAtoms);
         output.putStr(" 11 6\n");
-        auto emitEdge = [&](const auto &pins, uint32_t weight) {
+        auto emitEdge = [&](std::span<const uint32_t> pins, uint32_t weight) {
             output.putUint(weight);
             for (const uint32_t atom : pins)
             {
@@ -2096,12 +2135,12 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             }
             output.putChar('\n');
         };
-        for (uint32_t p = 0; p < m.pieceCount(); ++p)
+        for (const auto &e : dedupEdges)
         {
-            const auto pins = m.pieceSpan(p);
-            if (pins.size() > 1) emitEdge(pins, pieceEdgeWeights[p]);
+            const uint32_t cw = static_cast<uint32_t>(
+                std::min<uint64_t>(std::max<uint64_t>(1ULL, e.weight), static_cast<uint64_t>(INT_MAX)));
+            emitEdge(e.pins, cw);
         }
-        for (const auto &[pins, weight] : valueEdges) emitEdge(pins, weight);
         for (const auto &load : weights)
         {
             for (std::size_t ax = 0; ax < 6; ++ax)
@@ -2143,7 +2182,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         blankHdr.push_back('\n');
         reducedOut.putStr(blankHdr);
         std::vector<uint32_t> remappedPins;
-        auto emitReducedEdge = [&](const auto &pins, uint32_t weight) {
+        auto emitReducedEdge = [&](std::span<const uint32_t> pins, uint32_t weight) {
             remappedPins.clear();
             for (const uint32_t atom : pins)
             {
@@ -2162,12 +2201,12 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
                 ++keptEdges;
             }
         };
-        for (uint32_t p = 0; p < m.pieceCount(); ++p)
+        for (const auto &e : dedupEdges)
         {
-            const auto pins = m.pieceSpan(p);
-            if (pins.size() > 1) emitReducedEdge(pins, pieceEdgeWeights[p]);
+            const uint32_t cw = static_cast<uint32_t>(
+                std::min<uint64_t>(std::max<uint64_t>(1ULL, e.weight), static_cast<uint64_t>(INT_MAX)));
+            emitReducedEdge(e.pins, cw);
         }
-        for (const auto &[pins, weight] : valueEdges) emitReducedEdge(pins, weight);
         for (uint32_t node : remaining)
         {
             for (std::size_t ax = 0; ax < 6; ++ax)

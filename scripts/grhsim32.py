@@ -350,6 +350,7 @@ class Pipeline:
             ('repcut_receiver_pull', 'WOLVRIX_REPCUT_RECEIVER_PULL'),
             ('compact_input_changes', 'WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES'),
             ('repcut_replicate_clock_gate', 'WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE'),
+            ('repcut_cut_registered_memory_reads', 'WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS'),
             ('decouple_cold_event_sinks', 'WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS'),
             ('fold_clock_gate', 'WOLVRIX_FOLD_CLOCK_GATE'),
             ('repcut_single_eval_fused', 'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED'),
@@ -1890,6 +1891,8 @@ def main():
                         help='pack RepCut unit input_changes_ to 1 byte per port instead of 64-byte strided slots')
     parser.add_argument('--repcut-replicate-clock-gate', action=argparse.BooleanOptionalAction, default=None,
                         help='replicate 1-bit clock-gate latches into consumer partitions and isolate negedge boundary bundles')
+    parser.add_argument('--repcut-cut-registered-memory-reads', action=argparse.BooleanOptionalAction, default=None,
+                        help='treat constant/registered-address kMemoryReadPort ops as cuttable state-read sources (co-locating address register with memory writer)')
     parser.add_argument('--decouple-cold-event-sinks', action=argparse.BooleanOptionalAction, default=None,
                         help='decouple cold single-edge kSystemTask and configured stateless assertion kDpicCall sinks out of compute supernodes')
     parser.add_argument('--cold-assert-dpi-imports', default=None, metavar='SYMBOLS',

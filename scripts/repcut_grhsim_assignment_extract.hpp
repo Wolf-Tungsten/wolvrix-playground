@@ -62,7 +62,7 @@ namespace
         RepcutAssignmentModel model;
         uint64_t readOnlyValues = 0, memoryValues = 0, effectValues = 0;
 
-        explicit Extractor(const grh::Graph &graph) : g(graph)
+        explicit Extractor(const grh::Graph &graph, bool cutRegisteredMemoryReads = false) : g(graph)
         {
             std::unordered_set<grh::ValueId, grh::ValueIdHash> inoutInputs;
             for (const auto &p : g.inoutPorts()) inoutInputs.insert(p.in);
@@ -71,7 +71,7 @@ namespace
             };
             a = buildPhaseAData(g);
             std::cout << "PHASE_A nodes=" << a.nodeToOp.size() << std::endl;
-            b = buildAscs(g, a, inoutInputs, log);
+            b = buildAscs(g, a, inoutInputs, log, cutRegisteredMemoryReads);
             buildPieces(b, a, log);
             std::vector<uint32_t> nodeWeights;
             std::vector<uint64_t> receiverExposure;
@@ -191,8 +191,11 @@ namespace
                         if (memory)
                         {
                             ++memoryValues;
-                            for (const auto atom : consumers)
-                                if (atom != ownerAtom) throw std::runtime_error("memory ownership constraint failed");
+                            if (!b.cuttableMemReadOps.contains(rd))
+                            {
+                                for (const auto atom : consumers)
+                                    if (atom != ownerAtom) throw std::runtime_error("memory ownership constraint failed");
+                            }
                         }
                         model.values.push_back({value.index, ownerAtom,
                                                 static_cast<uint64_t>(g.valueWidth(value)), consumers});

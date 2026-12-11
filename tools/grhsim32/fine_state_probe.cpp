@@ -33,6 +33,12 @@ int main(int argc, char **argv) {
         bool bitHoldFix = false;
         bool fullPrimitiveWork = false;
         bool staticSparsityPrior = false;
+        bool cutRegisteredMemoryReads = []() -> bool {
+            const char *v = std::getenv("WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS");
+            return v != nullptr &&
+                   (std::string_view(v) == "1" || std::string_view(v) == "true" ||
+                    std::string_view(v) == "yes" || std::string_view(v) == "on");
+        }();
         bool exportPostcutOnly = false;
         bool exportOpTableOnly = false;
         std::optional<uint32_t> stateEdgeScale;
@@ -50,6 +56,8 @@ int main(int argc, char **argv) {
             else if (arg == "--bit-hold-fix") bitHoldFix = true;
             else if (arg == "--full-primitive-work") fullPrimitiveWork = true;
             else if (arg == "--static-sparsity-prior") staticSparsityPrior = true;
+            else if (arg == "--cut-registered-memory-reads") cutRegisteredMemoryReads = true;
+            else if (arg == "--no-cut-registered-memory-reads") cutRegisteredMemoryReads = false;
             else if (arg == "--export-postcut-model" && i + 1 < argc && exportPostcutModelPath.empty()) {
                 exportPostcutModelPath = argv[++i];
             }
@@ -102,7 +110,7 @@ int main(int argc, char **argv) {
         auto clock = graph.inputPortValue(argv[3]);
         if (!clock.valid() || graph.valueWidth(clock) != 1) throw std::runtime_error("invalid scenario clock");
         const auto extractStart = std::chrono::steady_clock::now();
-        Extractor extract(graph);
+        Extractor extract(graph, cutRegisteredMemoryReads);
         std::optional<postcut::PreScheduleAtomFacts> preFacts;
         if (!exportPostcutModelPath.empty() || !exportPostcutOpTablePath.empty()) {
             preFacts = postcut::collectPreScheduleAtomFacts(extract);

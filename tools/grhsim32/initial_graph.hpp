@@ -5,6 +5,9 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <span>
+#include <unordered_map>
 #include "state_cut.hpp"
 
 struct InitialGraphOptions {
@@ -278,6 +281,51 @@ public:
     }
 };
 
+struct DedupHyperedgeTable {
+    struct Entry {
+        std::span<const uint32_t> pins;
+        uint64_t weight = 0;
+    };
+    struct SpanHash {
+        std::size_t operator()(std::span<const uint32_t> s) const noexcept {
+            uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(s.size()) * 0x9e3779b97f4a7c15ULL);
+            for (uint32_t v : s) {
+                h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct SpanEq {
+        bool operator()(std::span<const uint32_t> a, std::span<const uint32_t> b) const noexcept {
+            return a.size() == b.size() &&
+                   (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(uint32_t)) == 0);
+        }
+    };
+
+    std::vector<Entry> edges;
+    std::unordered_map<std::span<const uint32_t>, std::size_t, SpanHash, SpanEq> indexByPins;
+
+    void reserve(std::size_t n) {
+        edges.reserve(n);
+        indexByPins.reserve(n);
+    }
+
+    void add(std::span<const uint32_t> sortedUniquePins, uint32_t weight) {
+        if (sortedUniquePins.size() <= 1 || weight == 0) return;
+        auto [it, inserted] = indexByPins.emplace(sortedUniquePins, edges.size());
+        if (inserted) {
+            edges.push_back({sortedUniquePins, static_cast<uint64_t>(weight)});
+        } else {
+            edges[it->second].weight += static_cast<uint64_t>(weight);
+        }
+    }
+
+    static uint32_t clampWeight(uint64_t w) noexcept {
+        return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(1ULL, w),
+                                                        static_cast<uint64_t>(INT_MAX)));
+    }
+};
+
 } // namespace detail_hgr_io
 
 inline std::vector<std::array<uint64_t, 6>>
@@ -287,7 +335,13 @@ writeInitialGraphFromWeights(const Extractor &extract,
                              const InitialGraphOptions &opts)
 {
     // Preserve the accepted piece weights and phase-specific compute capacities.
-    RepcutAssignmentEvaluator normalized(extract.model);
+    wolvrix::lib::transform::RepcutAssignmentModel commModel;
+    commModel.adapter = "grhsim32-state-cuts-v1";
+    commModel.atomCount = extract.model.atomCount;
+    commModel.featureNames = {"unused"};
+    commModel.values = extract.model.values;
+    commModel.inferredOwners = extract.model.inferredOwners;
+    RepcutAssignmentEvaluator normalized(std::move(commModel));
     std::vector<std::pair<std::vector<uint32_t>, uint32_t>> valueEdges;
     for (const auto &value : normalized.model().values)
     {
@@ -295,8 +349,14 @@ writeInitialGraphFromWeights(const Extractor &extract,
         if (pins.size() > 1)
             valueEdges.emplace_back(std::move(pins), grhsim32::stateCutWeight(value.width, opts.stateEdgeScale));
     }
-    std::size_t edges = valueEdges.size();
-    for (const auto &piece : extract.model.pieces) edges += piece.atoms.size() > 1;
+    detail_hgr_io::DedupHyperedgeTable dedup;
+    dedup.reserve(valueEdges.size() + extract.model.pieces.size() / 2u + 64u);
+    for (std::size_t p = 0; p < extract.model.pieces.size(); ++p)
+        if (extract.model.pieces[p].atoms.size() > 1)
+            dedup.add(extract.model.pieces[p].atoms, extract.hyperWeights.at(p));
+    for (const auto &[pins, weight] : valueEdges)
+        dedup.add(pins, weight);
+    const std::size_t edges = dedup.edges.size();
     const auto hgrPath = opts.outputHgrPath.empty() ? (folder / "initial.hgr") : opts.outputHgrPath;
     std::filesystem::create_directories(hgrPath.parent_path());
     {
@@ -305,7 +365,7 @@ writeInitialGraphFromWeights(const Extractor &extract,
         output.putChar(' ');
         output.putUint(weights.size());
         output.putStr(" 11 6\n");
-        const auto emitEdge = [&](const auto &pins, uint32_t weight)
+        const auto emitEdge = [&](std::span<const uint32_t> pins, uint32_t weight)
         {
             output.putUint(weight);
             for (const auto atom : pins) {
@@ -314,10 +374,8 @@ writeInitialGraphFromWeights(const Extractor &extract,
             }
             output.putChar('\n');
         };
-        for (std::size_t p = 0; p < extract.model.pieces.size(); ++p)
-            if (extract.model.pieces[p].atoms.size() > 1)
-                emitEdge(extract.model.pieces[p].atoms, extract.hyperWeights.at(p));
-        for (const auto &[pins, weight] : valueEdges) emitEdge(pins, weight);
+        for (const auto &e : dedup.edges)
+            emitEdge(e.pins, detail_hgr_io::DedupHyperedgeTable::clampWeight(e.weight));
         for (const auto &load : weights)
         {
             for (std::size_t axis = 0; axis < 6; ++axis)
@@ -380,10 +438,8 @@ writeInitialGraphFromWeights(const Extractor &extract,
                     ++keptEdges;
                 }
             };
-            for (std::size_t p = 0; p < extract.model.pieces.size(); ++p)
-                if (extract.model.pieces[p].atoms.size() > 1)
-                    emitReducedEdge(extract.model.pieces[p].atoms, extract.hyperWeights.at(p));
-            for (const auto &[pins, weight] : valueEdges) emitReducedEdge(pins, weight);
+            for (const auto &e : dedup.edges)
+                emitReducedEdge(e.pins, detail_hgr_io::DedupHyperedgeTable::clampWeight(e.weight));
             for (uint32_t node : remaining)
             {
                 for (std::size_t axis = 0; axis < 6; ++axis) {
@@ -443,3 +499,4 @@ inline void writeInitialGraph(const Extractor &extract, const arrival_context::M
     opts.stateEdgeScale = stateEdgeScale;
     writeInitialGraphWithOptions(extract, backend, folder, opts);
 }
+
