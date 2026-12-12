@@ -2461,6 +2461,296 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(summary['sampled_cycles'], 100)
             self.assertGreater(summary['mapped_compute_ops'], 0)
 
+    def test_whole_graph_dce_eliminates_cross_partition_zombies_and_wires_pipeline(self):
+        tools_bin = flow.ROOT / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        partition = tools_bin / 'grhsim32_partition'
+        if not (frontend.exists() and init_graph.exists() and partition.exists()):
+            self.skipTest('grhsim32 native tools not built')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rtl = tdir / 'DceTop.sv'
+            rtl.write_text(
+                'module DceTop(\n'
+                '  input logic clock,\n'
+                '  input logic reset,\n'
+                '  input logic [7:0] din,\n'
+                '  output logic [7:0] q_out\n'
+                ');\n'
+                '  logic [7:0] live_a, live_b, obs_reg;\n'
+                '  logic [7:0] dead_a, dead_b, dead_c;\n'
+                '  logic [31:0] unused_rand_mem [0:3];\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (reset) begin\n'
+                '      live_a <= 8\'h0; live_b <= 8\'h0; obs_reg <= 8\'h0;\n'
+                '      dead_a <= 8\'h0; dead_b <= 8\'h0; dead_c <= 8\'h0;\n'
+                '    end else begin\n'
+                '      live_a <= din ^ 8\'h5a;\n'
+                '      live_b <= live_a + 8\'h1;\n'
+                '      obs_reg <= live_a + din;\n'
+                '      dead_a <= din + 8\'h3;\n'
+                '      dead_b <= dead_a ^ 8\'ha5;\n'
+                '      dead_c <= dead_b + dead_a;\n'
+                '      if (obs_reg == 8\'hff) $display("OBS=%0d", obs_reg);\n'
+                '    end\n'
+                '  end\n'
+                '  assign q_out = live_b;\n'
+                'endmodule\n'
+            )
+
+            raw_grhb = tdir / 'raw.grhb'
+            dce_inline_grhb = tdir / 'dce_inline.grhb'
+            dce_post_grhb = tdir / 'dce_post.grhb'
+
+            subprocess.run([str(frontend), str(raw_grhb), 'DceTop', '--', str(rtl)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            res_inline = subprocess.run(
+                [str(frontend), str(dce_inline_grhb), 'DceTop', '--whole-graph-dce', '--', str(rtl)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertIn('[whole-graph-dce]', res_inline.stderr)
+            res_post = subprocess.run(
+                [str(partition), 'dce', str(raw_grhb), str(dce_post_grhb)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertIn('[whole-graph-dce]', res_post.stderr)
+
+            # Inline frontend --whole-graph-dce and standalone partition dce must produce identical HGR/isolation
+            raw_ig = tdir / 'raw_ig'
+            dce_inline_ig = tdir / 'dce_inline_ig'
+            dce_ig = tdir / 'dce_ig'
+            subprocess.run([str(init_graph), str(raw_grhb), str(raw_ig), 'clock', '--partitions', '2'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(init_graph), str(dce_inline_grhb), str(dce_inline_ig), 'clock', '--partitions', '2'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(init_graph), str(dce_post_grhb), str(dce_ig), 'clock', '--partitions', '2'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual((dce_inline_ig / 'initial.hgr').read_bytes(), (dce_ig / 'initial.hgr').read_bytes())
+            self.assertEqual((dce_inline_ig / 'reduced.hgr').read_bytes(), (dce_ig / 'reduced.hgr').read_bytes())
+            self.assertEqual(flow.read(dce_inline_ig / 'isolation.json'), flow.read(dce_ig / 'isolation.json'))
+            raw_nodes = int((raw_ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            dce_nodes = int((dce_ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            self.assertLess(dce_nodes, raw_nodes)
+
+            # Split alternating atoms across 2 partitions so dead_a/dead_b/dead_c cross the cut!
+            raw_assign = tdir / 'raw_assign.txt'
+            dce_assign = tdir / 'dce_assign.txt'
+            raw_assign.write_text(''.join(f'{i % 2}\n' for i in range(raw_nodes)))
+            dce_assign.write_text(''.join(f'{i % 2}\n' for i in range(dce_nodes)))
+            raw_pkg = tdir / 'raw_stage/package'
+            dce_pkg = tdir / 'dce_stage/package'
+            subprocess.run([str(partition), 'replay', str(raw_grhb), str(tdir / 'raw_stage'), '2',
+                            str(raw_assign), '--emit-package', str(raw_pkg), '--no-store-json'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(partition), 'replay', str(dce_post_grhb), str(tdir / 'dce_stage'), '2',
+                            str(dce_assign), '--emit-package', str(dce_pkg), '--no-store-json'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            dce_cpp = '\n'.join(p.read_text() for p in sorted(dce_pkg.glob('grhsim_Gpart_*_model_sched_*.cpp')))
+            for dead_sym in ('dead_a', 'dead_b', 'dead_c', 'unused_rand_mem'):
+                self.assertNotIn(dead_sym, dce_cpp)
+            for live_sym in ('live_a', 'live_b', 'obs_reg'):
+                self.assertIn(live_sym, dce_cpp)
+
+            # Pipeline wiring: inputs() passes --whole-graph-dce; solve() invokes partition dce on pre-staged memory.grhb
+            out_a = tdir / 'pipe_inputs'
+            out_a.mkdir()
+            args_a = arguments(out_a)
+            args_a.whole_graph_dce = True
+            args_a.rtl.mkdir()
+            (args_a.rtl / 'SimTop.sv').write_text('module SimTop; endmodule\n')
+            pipe_a = flow.Pipeline(args_a)
+            calls_a = []
+            with patch.object(pipe_a, 'run_command',
+                              side_effect=lambda cmd, *a, **kw: calls_a.append(list(map(str, cmd)))):
+                pipe_a.inputs()
+            fe_cmd = next(cmd for cmd in calls_a if Path(cmd[0]).name == 'grhsim32_frontend')
+            self.assertIn('--whole-graph-dce', fe_cmd)
+            self.assertLess(fe_cmd.index('--whole-graph-dce'), fe_cmd.index('--mem-to-reg'))
+
+            out_b = tdir / 'pipe_cached'
+            out_b.mkdir()
+            (out_b / 'memory.grhb').write_bytes(b'stub')
+            args_b = arguments(out_b)
+            args_b.whole_graph_dce = True
+            pipe_b = flow.Pipeline(args_b)
+            calls_b = []
+
+            def _fake_dce(cmd, *a, **kw):
+                calls_b.append(list(map(str, cmd)))
+                if Path(cmd[0]).name == 'grhsim32_partition' and cmd[1] == 'dce':
+                    Path(cmd[3]).write_bytes(b'dce-stub')
+
+            with patch.object(pipe_b, 'run_command', side_effect=_fake_dce):
+                pipe_b.ensure_whole_graph_dce()
+            self.assertEqual(len(calls_b), 1)
+            self.assertEqual(calls_b[0][1], 'dce')
+            self.assertEqual(pipe_b.memory_checkpoint(), out_b / 'memory.dce.grhb')
+
+    def test_derived_clock_event_edge_colocated_zero_slice_guards(self):
+        tools_bin = flow.ROOT / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        refiner = tools_bin / 'grhsim32_postcut_refine'
+        partition = tools_bin / 'grhsim32_partition'
+        if not (frontend.exists() and init_graph.exists() and refiner.exists() and partition.exists()):
+            self.skipTest('grhsim32 native tools not built')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rtl = tdir / 'DivClkTop.sv'
+            rtl.write_text(
+                'module DivClkTop(\n'
+                '  input logic clock,\n'
+                '  input logic reset,\n'
+                '  input logic [7:0] din,\n'
+                '  output logic [7:0] q_main,\n'
+                '  output logic [7:0] q_slow\n'
+                ');\n'
+                '  logic div_clk;\n'
+                '  logic [7:0] main_a, main_b, slow_a, slow_b;\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (reset) begin\n'
+                '      div_clk <= 1\'b0;\n'
+                '      main_a <= 8\'h0;\n'
+                '      main_b <= 8\'h0;\n'
+                '    end else begin\n'
+                '      div_clk <= ~div_clk;\n'
+                '      main_a <= din ^ 8\'h33;\n'
+                '      main_b <= main_a + 8\'h1;\n'
+                '    end\n'
+                '  end\n'
+                '  always_ff @(posedge div_clk) begin\n'
+                '    slow_a <= main_b ^ 8\'h55;\n'
+                '    slow_b <= slow_a + 8\'h7;\n'
+                '  end\n'
+                '  assign q_main = main_b;\n'
+                '  assign q_slow = slow_b;\n'
+                'endmodule\n'
+            )
+            grhb = tdir / 'divclk.grhb'
+            ig = tdir / 'ig'
+            subprocess.run([str(frontend), str(grhb), 'DivClkTop', '--', str(rtl)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(init_graph), str(grhb), str(ig), 'clock', '--partitions', '2',
+                            '--export-postcut-model', str(ig / 'postcut_model.bin')],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            n_atoms = int((ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            self.assertGreaterEqual(n_atoms, 3)
+
+            # Find a balanced 2-way split (both partitions non-empty even after co-locating div_clk's component)
+            # that cuts div_clk from its posedge div_clk consumers (neg_cut_pairs > 0).
+            split_assign = tdir / 'split_assign.txt'
+            sel_json = tdir / 'sel.json'
+            fixed_assign = tdir / 'fixed_assign.txt'
+            rep_json = tdir / 'refine_rep.json'
+            found_cut = False
+            for seed_mask in range(1, min(1 << n_atoms, 256)):
+                labels = [(seed_mask >> i) & 1 for i in range(n_atoms)]
+                if labels.count(0) < 2 or labels.count(1) < 2:
+                    continue
+                split_assign.write_text(''.join(f'{p}\n' for p in labels))
+                subprocess.run([str(refiner), 'select-seed', str(ig / 'postcut_model.bin'), '0', '256',
+                                str(sel_json), '--fused-barrier', str(split_assign)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                neg_cuts = json.loads(sel_json.read_text())['seeds'][0]['summary']['neg_cut_pairs']
+                if neg_cuts > 0:
+                    subprocess.run([str(refiner), 'refine', str(ig / 'postcut_model.bin'), '0', '256',
+                                    str(split_assign), str(fixed_assign), str(rep_json),
+                                    '--fused-barrier', '--max-passes', '2'],
+                                   check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    fixed_labels = [int(x) for x in fixed_assign.read_text().split()]
+                    if len(set(fixed_labels)) >= 2:
+                        found_cut = True
+                        break
+            self.assertTrue(found_cut, 'expected postcut_model to capture derived-clock eventEdge neg_cut_pairs')
+
+            rep = json.loads(rep_json.read_text())
+            self.assertGreater(rep['before']['neg_cut_pairs'], 0)
+            self.assertEqual(rep['after']['neg_cut_pairs'], 0)
+
+            # Replay both split_assign and fixed_assign with defer-negedge + single-eval-fused enabled:
+            # split_assign must emit a cross-partition slice guard on div_clk; fixed_assign must emit zero!
+            replay_env = os.environ.copy()
+            replay_env.update({
+                'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH': '1',
+                'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE': '1',
+                'WOLVRIX_REPCUT_INPUT_SUMMARY': '1',
+                'WOLVRIX_REPCUT_DEFER_NEGEDGE': '1',
+                'WOLVRIX_REPCUT_RECEIVER_PULL': '1',
+                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
+            })
+            split_pkg = tdir / 'split_stage/package'
+            subprocess.run([str(partition), 'replay', str(grhb), str(tdir / 'split_stage'), '2',
+                            str(split_assign), '--emit-package', str(split_pkg), '--no-store-json'],
+                           check=True, env=replay_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            split_common = (split_pkg / 'wolvi_repcut_grhsim_sim_common.cpp').read_text()
+            self.assertIn('can_defer_negedge_step_()', split_common)
+            split_defer = split_common.split('can_defer_negedge_step_()', 1)[1].split('return true;', 1)[0]
+            self.assertIn('unit_part_', split_defer,
+                          'split derived clock should trigger a cross-partition slice guard before refine')
+
+            pkg = tdir / 'fixed_stage/package'
+            subprocess.run([str(partition), 'replay', str(grhb), str(tdir / 'fixed_stage'), '2',
+                            str(fixed_assign), '--emit-package', str(pkg), '--no-store-json'],
+                           check=True, env=replay_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            common_cpp = (pkg / 'wolvi_repcut_grhsim_sim_common.cpp').read_text()
+            self.assertIn('can_defer_negedge_step_()', common_cpp)
+            can_defer = common_cpp.split('can_defer_negedge_step_()', 1)[1].split('return true;', 1)[0]
+            self.assertNotIn('unit_part_', can_defer,
+                             'co-located derived clock must emit zero cross-partition slice guards')
+
+    def test_select_seed_ccx_groups_metadata(self):
+        tools_bin = Path(__file__).resolve().parents[1] / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        postcut_refine = tools_bin / 'grhsim32_postcut_refine'
+        if not (frontend.is_file() and init_graph.is_file() and postcut_refine.is_file()):
+            self.skipTest('grhsim32 native tools not built')
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sv = tdir / 'top.sv'
+            sv.write_text(
+                'module SimTop(input logic clock, input logic reset, input logic [7:0] a, output logic [7:0] y);\n'
+                '  logic [7:0] r0, r1, r2, r3;\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (reset) begin r0 <= 0; r1 <= 0; r2 <= 0; r3 <= 0; end\n'
+                '    else begin r0 <= a + 8\'d1; r1 <= r0 ^ 8\'h5a; r2 <= r1 + r0; r3 <= r2 ^ a; end\n'
+                '  end\n'
+                '  assign y = r3;\n'
+                'endmodule\n'
+            )
+            grhb = tdir / 'mem.grhb'
+            subprocess.run([str(frontend), str(grhb), 'SimTop', '--', str(sv)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ig_dir = tdir / 'ig'
+            model_bin = ig_dir / 'postcut_model.bin'
+            subprocess.run([str(init_graph), str(grhb), str(ig_dir), 'clock', '--partitions', '4',
+                            '--export-postcut-model', str(model_bin)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            iso = json.loads((ig_dir / 'isolation.json').read_text())
+            n_atoms = int(iso['nodes'])
+            s0 = tdir / 's0.txt'
+            s1 = tdir / 's1.txt'
+            s0.write_text('\n'.join(str(i % 2) for i in range(n_atoms)) + '\n')
+            s1.write_text('\n'.join(str(i % 4) for i in range(n_atoms)) + '\n')
+            sel_json = tdir / 'sel.json'
+            subprocess.run([str(postcut_refine), 'select-seed', str(model_bin), '0', '256', str(sel_json),
+                            '--fused-barrier', '--ccx-groups', '4', '--ccx-host-lane', '9', str(s0), str(s1)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            sel = json.loads(sel_json.read_text())
+            self.assertEqual(sel['ccx_groups'], 4)
+            self.assertGreater(sel['ccx_cross_weight'], 0.0)
+            self.assertEqual(len(sel['seeds']), 2)
+            for entry in sel['seeds']:
+                self.assertIn('selection_objective', entry)
+                self.assertIn('ccx_total_active_comm', entry)
+                self.assertIn('ccx_cross_active_comm', entry)
+                self.assertIn('ccx_intra_active_after_pct', entry)
+                expected = entry['summary']['objective'] + sel['ccx_cross_weight'] * entry['ccx_cross_active_comm']
+                self.assertAlmostEqual(entry['selection_objective'], expected, places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

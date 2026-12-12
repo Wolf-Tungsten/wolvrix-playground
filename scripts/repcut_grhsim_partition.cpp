@@ -3,6 +3,7 @@
 #include "core/transform.hpp"
 #include "emit/grhsim_repcut_package.hpp"
 #include "selected_mem_to_reg.hpp"
+#include "whole_graph_dce.hpp"
 #include "transform/clock_gate_fold.hpp"
 #include "transform/memory_write_coalesce.hpp"
 #include "transform/reg_to_mem.hpp"
@@ -29,7 +30,8 @@ namespace
             "usage: partition raw.json out_dir K threads [--fold-clock-gate] | "
             "replay raw.json out_dir K assignment [max_bundle_bits] [--emit-package package_dir] [--no-store-json] [--postcut-reg-to-mem-report groups.jsonl] [--fold-clock-gate] | "
             "replay-stats raw.json out_dir K assignment [max_bundle_bits] | "
-            "memory raw.json out.json selected.txt row_limit");
+            "memory raw.json out.json selected.txt row_limit [--whole-graph-dce] | "
+            "dce in.grhb out.grhb");
     }
 
     bool envFlagEnabled(const char *name)
@@ -45,14 +47,17 @@ int main(int argc, char **argv)
 {
     try
     {
-        if (argc < 6) usageError();
+        if (argc < 4) usageError();
         const std::string_view mode(argv[1]);
+        const bool isDce = (mode == "dce");
         const bool isMemory = (mode == "memory");
         const bool isPartition = (mode == "partition");
         const bool isReplay = (mode == "replay");
         const bool statsOnly = (mode == "replay-stats");
-        if (!isMemory && !isPartition && !isReplay && !statsOnly) usageError();
-        if (isMemory && argc != 6) usageError();
+        if (!isDce && !isMemory && !isPartition && !isReplay && !statsOnly) usageError();
+        if (isDce && argc != 4) usageError();
+        if (!isDce && argc < 6) usageError();
+        if (isMemory && argc != 6 && !(argc == 7 && std::string_view(argv[6]) == "--whole-graph-dce")) usageError();
         if (isPartition && argc != 6 && argc != 7) usageError();
         if (statsOnly && argc != 6 && argc != 7) usageError();
 
@@ -81,11 +86,20 @@ int main(int argc, char **argv)
         const auto top = design.topGraphs()[0];
         std::filesystem::path output(argv[3]);
 
-        if (isMemory)
+        if (isDce || isMemory)
         {
-            const auto memStart = std::chrono::steady_clock::now();
-            grhsim32::applySelectedMemToReg(design, argv[4], std::stoll(argv[5]));
-            logTiming("selected_mem_to_reg", memStart);
+            if (isMemory)
+            {
+                const auto memStart = std::chrono::steady_clock::now();
+                grhsim32::applySelectedMemToReg(design, argv[4], std::stoll(argv[5]));
+                logTiming("selected_mem_to_reg", memStart);
+            }
+            if (isDce || (isMemory && argc == 7 && std::string_view(argv[6]) == "--whole-graph-dce"))
+            {
+                const auto dceStart = std::chrono::steady_clock::now();
+                grhsim32::applyWholeGraphDce(design);
+                logTiming("whole_graph_dce", dceStart);
+            }
             if (!output.parent_path().empty())
             {
                 std::filesystem::create_directories(output.parent_path());

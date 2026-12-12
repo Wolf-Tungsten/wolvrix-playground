@@ -2840,6 +2840,240 @@ inline ModelData buildUntruncatedPostcutModel(
         }
     }
 
+    // 4b. Co-locate localized state-driven non-primary eventEdge triggers (e.g., divided/derived clocks)
+    //     with their triggered consumers. Matches VerilatorRepcutPackageEmitter's can_defer_negedge_step_()
+    //     slice-guard condition (`!(edge == "posedge" && isZeroWhenClockLow(evVal, clock))`): if such an
+    //     event signal crosses a partition cut, every toggle aborts single_eval_fused and injects an extra
+    //     mid-cycle global barrier. Skip wide fanout triggers (>256 distinct consumer atoms, e.g. chip-wide
+    //     async resets that span all partitions and stay quiescent in steady state).
+    if (clock.valid())
+    {
+        using ZeroMask = std::vector<uint8_t>;
+        std::unordered_map<uint32_t, ZeroMask> zeroClockLowMemo;
+        std::unordered_set<uint32_t> zeroClockLowVisiting;
+        auto computeZeroWhenClockLow = [&](auto &&self, wolvrix::lib::grh::ValueId v) -> ZeroMask {
+            if (!v.valid() || graph.valueWidth(v) <= 0) return {};
+            const int32_t w = graph.valueWidth(v);
+            if (const auto it = zeroClockLowMemo.find(v.index); it != zeroClockLowMemo.end())
+                return it->second;
+            ZeroMask res(static_cast<std::size_t>(w), 0u);
+            if (!zeroClockLowVisiting.insert(v.index).second) return res;
+            if (v == clock)
+            {
+                std::fill(res.begin(), res.end(), 1u);
+            }
+            else if (!graph.valueIsInput(v))
+            {
+                const auto def = graph.valueDef(v);
+                if (def.valid())
+                {
+                    const auto k = graph.opKind(def);
+                    const auto args = graph.opOperands(def);
+                    auto allOne = [](const ZeroMask &zm) {
+                        return !zm.empty() && std::all_of(zm.begin(), zm.end(), [](uint8_t b) { return b != 0u; });
+                    };
+                    if (k == OpKind::kConstant)
+                    {
+                        if (const auto cv = state_hold::parseConstant(graph, v);
+                            cv && !cv->hasUnknown() && cv->getBitWidth() == res.size())
+                        {
+                            for (std::size_t i = 0; i < res.size(); ++i)
+                                res[i] = ((*cv)[static_cast<int32_t>(i)].value == 0) ? 1u : 0u;
+                        }
+                    }
+                    else if (k == OpKind::kConcat)
+                    {
+                        ZeroMask cat;
+                        cat.reserve(res.size());
+                        for (std::size_t i = args.size(); i > 0; --i)
+                        {
+                            auto cm = self(self, args[i - 1]);
+                            cat.insert(cat.end(), cm.begin(), cm.end());
+                        }
+                        if (cat.size() == res.size()) res = std::move(cat);
+                    }
+                    else if (args.size() == 1u)
+                    {
+                        if (k == OpKind::kAssign || k == OpKind::kSliceStatic || k == OpKind::kReplicate ||
+                            k == OpKind::kReduceAnd || k == OpKind::kReduceOr || k == OpKind::kReduceXor)
+                        {
+                            auto cm = self(self, args[0]);
+                            if (k == OpKind::kAssign && cm.size() == res.size())
+                                res = std::move(cm);
+                            else if (k == OpKind::kSliceStatic)
+                            {
+                                const auto lo = detail_pre::getOpAttr<int64_t>(graph, def, "sliceStart");
+                                const auto hi = detail_pre::getOpAttr<int64_t>(graph, def, "sliceEnd");
+                                if (lo && hi && *lo >= 0 && *hi >= *lo &&
+                                    static_cast<uint64_t>(*hi) < cm.size() &&
+                                    static_cast<uint64_t>(*hi - *lo + 1) == res.size())
+                                {
+                                    std::copy_n(cm.begin() + *lo, res.size(), res.begin());
+                                }
+                            }
+                            else if (k == OpKind::kReplicate && !cm.empty())
+                            {
+                                for (std::size_t i = 0; i < res.size(); ++i) res[i] = cm[i % cm.size()];
+                            }
+                            else if (k == OpKind::kReduceAnd)
+                            {
+                                res[0] = (std::find(cm.begin(), cm.end(), 1u) != cm.end()) ? 1u : 0u;
+                            }
+                            else if (k == OpKind::kReduceOr || k == OpKind::kReduceXor)
+                            {
+                                res[0] = allOne(cm) ? 1u : 0u;
+                            }
+                        }
+                    }
+                    else if (args.size() == 2u &&
+                             (k == OpKind::kAnd || k == OpKind::kOr || k == OpKind::kXor ||
+                              k == OpKind::kLogicAnd || k == OpKind::kLogicOr))
+                    {
+                        auto am = self(self, args[0]);
+                        auto bm = self(self, args[1]);
+                        if (k == OpKind::kLogicAnd)
+                            res[0] = (allOne(am) || allOne(bm)) ? 1u : 0u;
+                        else if (k == OpKind::kLogicOr)
+                            res[0] = (allOne(am) && allOne(bm)) ? 1u : 0u;
+                        else if (am.size() == res.size() && bm.size() == res.size())
+                        {
+                            for (std::size_t i = 0; i < res.size(); ++i)
+                                res[i] = (k == OpKind::kAnd) ? ((am[i] || bm[i]) ? 1u : 0u)
+                                                             : ((am[i] && bm[i]) ? 1u : 0u);
+                        }
+                    }
+                    else if (k == OpKind::kMux && args.size() == 3u)
+                    {
+                        auto sm = self(self, args[0]);
+                        auto ym = self(self, args[1]);
+                        auto nm = self(self, args[2]);
+                        if (ym.size() == res.size() && nm.size() == res.size())
+                        {
+                            if (sm.size() == 1u && sm[0] != 0u)
+                                res = std::move(nm);
+                            else if (sm.size() == 1u && detail_pre::constBit(graph, args[0]).value_or(false))
+                                res = std::move(ym);
+                            else
+                                for (std::size_t i = 0; i < res.size(); ++i)
+                                    res[i] = (ym[i] && nm[i]) ? 1u : 0u;
+                        }
+                    }
+                }
+            }
+            zeroClockLowVisiting.erase(v.index);
+            zeroClockLowMemo.emplace(v.index, res);
+            return res;
+        };
+        auto isZeroWhenClockLow = [&](wolvrix::lib::grh::ValueId v) -> bool {
+            if (!v.valid() || graph.valueWidth(v) != 1) return false;
+            const auto zm = computeZeroWhenClockLow(computeZeroWhenClockLow, v);
+            return !zm.empty() && zm[0] != 0u;
+        };
+
+        std::unordered_map<uint32_t, std::vector<uint32_t>> eventDriverOwnersCache;
+        auto collectEventDriverOwners = [&](wolvrix::lib::grh::ValueId rootVal) -> const std::vector<uint32_t> & {
+            if (const auto it = eventDriverOwnersCache.find(rootVal.index); it != eventDriverOwnersCache.end())
+                return it->second;
+            std::vector<uint32_t> owners;
+            std::vector<wolvrix::lib::grh::ValueId> wl{rootVal};
+            std::unordered_set<uint32_t> seenVals;
+            bool aborted = false;
+            while (!wl.empty() && !aborted)
+            {
+                const auto v = wl.back();
+                wl.pop_back();
+                if (!v.valid() || !seenVals.insert(v.index).second || graph.valueIsInput(v)) continue;
+                const auto def = graph.valueDef(v);
+                if (!def.valid()) continue;
+                const auto dk = graph.opKind(def);
+                if (dk == OpKind::kConstant || dk == OpKind::kDpicCall || dk == OpKind::kSystemTask ||
+                    dk == OpKind::kRegister || dk == OpKind::kLatch || dk == OpKind::kMemory ||
+                    dk == OpKind::kDpicImport || stateWrite(dk))
+                    continue;
+                if (dk == OpKind::kRegisterReadPort || dk == OpKind::kLatchReadPort || dk == OpKind::kMemoryReadPort)
+                {
+                    const char *key = dk == OpKind::kMemoryReadPort ? "memSymbol"
+                                    : (dk == OpKind::kLatchReadPort ? "latchSymbol" : "regSymbol");
+                    if (const auto sym = detail_pre::getOpAttr<std::string>(graph, def, key);
+                        sym && !stateIsBanked.contains(*sym))
+                    {
+                        if (const auto oIt = stateOwners.find(*sym); oIt != stateOwners.end() && oIt->second < m.atomCount)
+                        {
+                            owners.push_back(oIt->second);
+                            if (owners.size() > 16u) aborted = true;
+                        }
+                    }
+                    continue;
+                }
+                for (auto u : graph.opOperands(def)) wl.push_back(u);
+            }
+            sortUnique(owners);
+            if (aborted || owners.size() > 8u) owners.clear();
+            auto [it, _] = eventDriverOwnersCache.emplace(rootVal.index, std::move(owners));
+            return it->second;
+        };
+
+        std::unordered_map<uint32_t, std::vector<uint32_t>> eventTriggerConsumers;
+        std::vector<uint32_t> fallbackConsumers;
+        for (auto opId : graph.operations())
+        {
+            if (absorbedOp[opId.index] != 0u) continue;
+            const auto edges = detail_pre::getOpAttr<std::vector<std::string>>(graph, opId, "eventEdge");
+            if (!edges || edges->empty()) continue;
+            const auto ops = graph.opOperands(opId);
+            if (ops.size() < edges->size()) continue;
+
+            std::span<const uint32_t> consAtoms;
+            const uint32_t d = opDemand[opId.index];
+            if (d != UINT32_MAX && !demVecs[d].empty())
+            {
+                consAtoms = demVecs[d];
+            }
+            else if (const auto k = graph.opKind(opId); stateWrite(k))
+            {
+                const char *key = k == OpKind::kMemoryWritePort ? "memSymbol"
+                                : (k == OpKind::kLatchWritePort ? "latchSymbol" : "regSymbol");
+                fallbackConsumers.clear();
+                if (const auto sym = detail_pre::getOpAttr<std::string>(graph, opId, key))
+                {
+                    if (const auto oIt = stateOwners.find(*sym); oIt != stateOwners.end() && oIt->second < m.atomCount)
+                        fallbackConsumers.push_back(oIt->second);
+                }
+                consAtoms = fallbackConsumers;
+            }
+            if (consAtoms.empty()) continue;
+
+            for (std::size_t ei = 0; ei < edges->size(); ++ei)
+            {
+                const auto evVal = ops[ops.size() - edges->size() + ei];
+                if (!evVal.valid()) continue;
+                if ((*edges)[ei] == "posedge" && isZeroWhenClockLow(evVal)) continue;
+                const auto &drivers = collectEventDriverOwners(evVal);
+                for (uint32_t oa : drivers)
+                {
+                    auto &dst = eventTriggerConsumers[oa];
+                    for (uint32_t da : consAtoms)
+                        if (da < m.atomCount && da != oa) dst.push_back(da);
+                }
+            }
+        }
+
+        constexpr std::size_t kMaxLocalizedEventConsumers = 256u;
+        for (auto &[oa, consumers] : eventTriggerConsumers)
+        {
+            sortUnique(consumers);
+            if (consumers.empty() || consumers.size() > kMaxLocalizedEventConsumers) continue;
+            const uint32_t negS = internOwners({oa});
+            for (uint32_t da : consumers)
+            {
+                std::vector<uint32_t> singleAtom{da};
+                auto [dIt, added] = demMap.try_emplace(singleAtom, static_cast<uint32_t>(demVecs.size()));
+                if (added) demVecs.push_back(std::move(singleAtom));
+                condMap.try_emplace(CondKey{dIt->second, 0u, negS, 0u}, CondAcc{});
+            }
+        }
+    }
+
     // 5. Pack CSR arrays into ModelData
     const uint32_t nDem = static_cast<uint32_t>(demVecs.size());
     fixedAcc.resize(nDem);

@@ -43,7 +43,9 @@ inline RefineLimits defaultRefineLimitsForModel(const ModelData &m)
     if (m.pgoCalibrated)
     {
         lim.maxPasses = 8;
-        lim.maxSlice = 32;
+        // Close the [33..999] slice-granularity dead zone below kMinContractClusterAtoms (1000) in reweight-hgr
+        // so cohesive medium-sized register arrays/queues can relocate cleanly out of overloaded partitions.
+        lim.maxSlice = 1000;
         lim.commSlackPct = 5.0;
         lim.activeCommSlackPct = 2.0;
         lim.endCapSlackPct = 5.0;
@@ -178,6 +180,7 @@ struct RefinerTopology
     const std::vector<uint32_t> *rsAtomsPtr = nullptr;
     uint32_t nRs = 0;
 
+    std::vector<uint8_t> hardPinnedAtom;
     std::vector<uint8_t> basePinnedAtom;
     std::vector<uint32_t> atomDemOffsets, atomDemIds;
     std::vector<uint32_t> ownSize;
@@ -216,11 +219,15 @@ struct RefinerTopology
         }
         nRs = rsOffsetsPtr->empty() ? 0u : static_cast<uint32_t>(rsOffsetsPtr->size() - 1);
 
-        // Assignment-independent pins: inferred read-only storage & negedge/latch owners/consumers
-        basePinnedAtom.assign(nAtoms, 0u);
+        // Assignment-independent pins:
+        //   hardPinnedAtom: inferred read-only storage (must not move because infPart_ is static)
+        //   basePinnedAtom: hardPinnedAtom + negedge/derived-clock owners/consumers (pinned during greedy balance
+        //                   passes after initial negCutPairs connected-component repair co-locates them)
+        hardPinnedAtom.assign(nAtoms, 0u);
         for (const auto &inf : m.inferredOwners)
             for (const auto &ua : inf.userAtoms)
-                for (uint32_t a : ua) basePinnedAtom[a] = 1u;
+                for (uint32_t a : ua) hardPinnedAtom[a] = 1u;
+        basePinnedAtom = hardPinnedAtom;
         for (const auto &ci : m.condItems)
         {
             if (ci.negOwnerSet != 0)
@@ -407,6 +414,7 @@ public:
     const AssignmentSummary &summary() const { return summary_; }
     const std::vector<std::pair<uint32_t, uint32_t>> &negPairs() const { return topo_->negPairs; }
     bool isPinned(uint32_t a) const { return pinnedAtom_[a] != 0; }
+    bool isHardPinned(uint32_t a) const { return topo_->hardPinnedAtom[a] != 0 || assign_[a] < isolated_; }
     uint32_t demOcc(uint32_t d, uint32_t p) const { return demOcc_[static_cast<std::size_t>(d) * kMaxParts + p]; }
     uint64_t demandTotalExp(uint32_t d) const { return topo_->demandTotalExp[d]; }
 
@@ -1431,12 +1439,65 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
 
     const uint32_t groupSize = kMaxParts / groups;
     const auto sum = evaluateFull(m, assign, /*isolatedCount=*/0u);
-    const auto objParams = defaultObjectiveParamsForModel(m);
+    auto objParams = defaultObjectiveParamsForModel(m);
+    if (m.pgoCalibrated) objParams.fusedBarrier = true;
     const auto ps = computePhaseScores(
         sum.parts, sum.bundledTotalWords, /*isolatedCount=*/0u, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
     std::array<double, kMaxParts> partLoad{};
+    std::array<double, kMaxParts> hostScore{};
+    const bool hasBuckets = m.pgoCalibrated && objParams.pgoBucketCount >= 2u &&
+                            objParams.pgoBucketCount <= kMaxPgoBuckets;
+    const uint32_t nBuck = hasBuckets ? objParams.pgoBucketCount : 0u;
+    const uint32_t nWl = hasBuckets
+        ? std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, objParams.pgoWorkloadCount))
+        : 0u;
+    std::array<double, kMaxPgoBuckets> wlWeightSum{};
+    for (uint32_t b = 0; b < nBuck; ++b)
+    {
+        const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
+        wlWeightSum[wl] += std::max(0.0, objParams.pgoBucketWeights[b]);
+    }
     for (uint32_t p = 0; p < kMaxParts; ++p)
+    {
         partLoad[p] = ps.load0[p] + ps.load1[p];
+        double worstLoad = partLoad[p];
+        if (hasBuckets)
+        {
+            const auto &pm = sum.parts[p];
+            const double sf = static_cast<double>(pm.staticFull);
+            const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
+            const double staticFloor = objParams.alphaRaw * sf
+                                     + objParams.bankedRowOps * static_cast<double>(pm.banked)
+                                     + objParams.gammaDpic * dpicBits
+                                     + objParams.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
+                                     + objParams.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
+                                                                     + 0.20 * static_cast<double>(pm.unbundledRecvWords));
+            std::array<double, kMaxPgoBuckets> wlAcc{};
+            for (uint32_t b = 0; b < nBuck; ++b)
+            {
+                const double wb = std::max(0.0, objParams.pgoBucketWeights[b]);
+                if (wb <= 0.0) continue;
+                const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
+                const double eB = static_cast<double>(pm.bucketExp0[b]) / 64.0;
+                const double sentB = static_cast<double>(pm.bucketActSentUnits[b]) / static_cast<double>(kFlipRateScale);
+                const double recvB = static_cast<double>(pm.bucketActRecvUnits[b]) / static_cast<double>(kFlipRateScale);
+                const double lB = staticFloor
+                                + (1.0 - objParams.alphaRaw) * eB
+                                + objParams.pgoSendCommScale * (4.0 * sentB)
+                                + objParams.pgoRecvCommScale * (10.0 * recvB);
+                wlAcc[wl] += wb * lB;
+            }
+            for (uint32_t wl = 0; wl < nWl; ++wl)
+            {
+                if (wlWeightSum[wl] > 1e-9)
+                    worstLoad = std::max(worstLoad, wlAcc[wl] / wlWeightSum[wl]);
+            }
+        }
+        // Host lane shares its physical core with the driver / NEMU DiffTest thread:
+        // discount the PGO static regularizer floor (alphaRaw + lambda * staticPrior) embedded in worstLoad
+        // so host_lane receives the lowest true runtime active CPU load rather than a compact hot partition.
+        hostScore[p] = worstLoad - (m.pgoCalibrated ? (0.020 * static_cast<double>(sum.parts[p].staticFull)) : 0.0);
+    }
 
     // Resolve inferred owners identically to evaluateFull
     std::vector<uint32_t> infPart(m.inferredOwners.size(), 0u);
@@ -1635,11 +1696,11 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
     for (uint32_t p = 0; p < kMaxParts; ++p)
         members[bestGrp[p]].push_back(p);
 
-    // Put the globally lightest partition on hostLane (by assigning its CCX group to hostGroup)
+    // Put the most host-friendly (lightest worst-workload + compact .text) partition on hostLane
     uint32_t pLight = 0u;
     for (uint32_t p = 1; p < kMaxParts; ++p)
     {
-        if (partLoad[p] + 1e-9 < partLoad[pLight]) pLight = p;
+        if (hostScore[p] + 1e-9 < hostScore[pLight]) pLight = p;
     }
     const uint32_t hostGroupSlot = hostLane / groupSize;
     const uint32_t lightOrigGroup = bestGrp[pLight];
@@ -1713,6 +1774,19 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
     res.intraStaticAfter = sumIntra(finalGrp, statW);
     return res;
 }
+
+struct RefineLimits;
+void runSingleRefineTask(const ModelData &m,
+                         const RefinerTopology &topo,
+                         uint32_t isolated,
+                         uint32_t maxBundleBits,
+                         const ObjectiveParams &objParams,
+                         const RefineLimits &lim,
+                         const std::filesystem::path &inPath,
+                         const std::filesystem::path &outPath,
+                         const std::filesystem::path &repPath,
+                         std::ostream &logOs,
+                         std::chrono::steady_clock::time_point tStart);
 
 int runSelfTest()
 {
@@ -1988,6 +2062,38 @@ int runSelfTest()
         const double slackAfter = psAfter.bucketEnvMean - psAfter.scalarEnvCombined;
         if (!(psAfter.objective < psMid.objective && slackAfter < 1e-6))
             throw std::runtime_error("self-test complementary swap did not collapse Jensen barrier slack to zero");
+
+        // Self-test #4b: Cold-saturated starved worker core incurs starvedPenalty while normal-density
+        // underloaded partition does not, and backfilling dynamic load monotonically reduces the penalty.
+        {
+            auto partsNormal = refC.summary().parts;
+            partsNormal[3].exp0 = 64ULL * 5000ULL;
+            partsNormal[3].bucketExp0[0] = 64ULL * 5000ULL;
+            partsNormal[3].bucketExp0[1] = 64ULL * 5000ULL;
+            partsNormal[3].staticFull = 500ULL; // proportional static & dynamic (~0.5x mean) => coldExcess ~ 0
+            ObjectiveParams objNoAlpha = objC;
+            objNoAlpha.alphaRaw = 0.0;
+            const auto psNorm = computePhaseScores(partsNormal, 0, 1, objNoAlpha, 0, 0);
+
+            auto partsColdLocked = partsNormal;
+            partsColdLocked[3].staticFull = 3000ULL; // ~2.8x mean static at ~0.5x mean dynamic => coldExcess > 1.0
+            const auto psCold = computePhaseScores(partsColdLocked, 0, 1, objNoAlpha, 0, 0);
+            if (!(psCold.objective > psNorm.objective + 2000.0))
+                throw std::runtime_error("self-test cold-saturated starved core did not incur starvedPenalty");
+
+            auto partsBackfilled = partsColdLocked;
+            partsBackfilled[3].exp0 = 64ULL * 7000ULL;
+            partsBackfilled[3].bucketExp0[0] = 64ULL * 7000ULL;
+            partsBackfilled[3].bucketExp0[1] = 64ULL * 7000ULL;
+            partsBackfilled[3].staticFull = 3200ULL;
+            partsBackfilled[4].exp0 = 64ULL * 8400ULL;
+            partsBackfilled[4].bucketExp0[0] = 64ULL * 8400ULL;
+            partsBackfilled[4].bucketExp0[1] = 64ULL * 8400ULL;
+            partsBackfilled[4].staticFull = 800ULL;
+            const auto psBackfilled = computePhaseScores(partsBackfilled, 0, 1, objNoAlpha, 0, 0);
+            if (!(psBackfilled.objective < psCold.objective))
+                throw std::runtime_error("self-test backfilling active work into cold-starved core did not improve objective");
+        }
     }
     // 5. Verify 4x8 CCX communication clustering recovers 4 disjoint cliques to 100% intra-CCX
     //    and places the globally lightest partition onto host_lane=9.
@@ -2044,6 +2150,60 @@ int runSelfTest()
         for (uint32_t p = 0; p < kMaxParts; ++p) seen[res.oldToNew[p]] = 1u;
         for (uint32_t p = 0; p < kMaxParts; ++p)
             if (!seen[p]) throw std::runtime_error("self-test cluster-ccx permutation is not a bijection");
+
+        // Self-test #5b: CCX-aware seed selection helper prefers higher intra-CCX locality (0 cross-CCX)
+        // over a diffuse topology with identical objective, while preserving pure objective ranking when disabled.
+        {
+            ModelData mDiff = mCcx;
+            mDiff.values.clear();
+            mDiff.valueReaderAtoms.clear();
+            mDiff.valueReaderOffsets = {0};
+            mDiff.valueFlipRateQ.clear();
+            uint64_t vk2 = 1;
+            // Same total cut edges (32 * 7 = 224) as 4 cliques of 8, but connected in a 32-ring stride that
+            // forces substantial cross-CCX traffic under any 4x8 grouping.
+            for (uint32_t p = 0; p < kMaxParts; ++p)
+            {
+                for (uint32_t s = 1; s <= 7; ++s)
+                {
+                    const uint32_t q = (p + s * 5u) % kMaxParts;
+                    mDiff.values.push_back(ValueEntry{
+                        .key = vk2++, .writerAtom = p, .inferredOwner = wolvrix::lib::transform::kRepcutNoAtom, .width = 128});
+                    mDiff.valueReaderAtoms.push_back(q);
+                    mDiff.valueReaderOffsets.push_back(static_cast<uint32_t>(mDiff.valueReaderAtoms.size()));
+                    mDiff.valueFlipRateQ.push_back(512u);
+                }
+            }
+            const auto resDiff = clusterPartitionsForCcx(mDiff, assignCcx, /*groups=*/4u, /*hostLane=*/9u);
+            const double crossClique = std::max(0.0, res.totalActiveComm - res.intraActiveAfter);
+            const double crossDiff = std::max(0.0, resDiff.totalActiveComm - resDiff.intraActiveAfter);
+            if (!(crossClique < 1e-6 && crossDiff > 0.20 * resDiff.totalActiveComm))
+                throw std::runtime_error("self-test ccx-aware seed selection failed to separate clique vs diffuse cross-CCX");
+
+            // Self-test #5c: hostLane avoids a giant static-footprint / workload-spiking partition in favor
+            // of a genuinely light steady partition even if scalar average load looks slightly lower on the giant one.
+            ModelData mHost = mCcx;
+            mHost.pgoWorkloadCount = 2u;
+            mHost.pgoBucketCount = 2u;
+            mHost.pgoBucketWorkload = {0u, 1u};
+            mHost.pgoBucketWeights = {0.5, 0.5};
+            mHost.demandBucketExp0.assign(static_cast<std::size_t>(kMaxParts) * 2u, 1500u * 64u);
+            // Part 23: low scalar exp0 (180) due to wl0=60, but huge staticFull=40000 and spikes on wl1=900
+            mHost.demandStaticFull[23] = 40000u;
+            mHost.demandFixedRaw0[23] = 40000u;
+            mHost.demandFixedExp0[23] = 180ULL * 64ULL;
+            mHost.demandBucketExp0[23 * 2 + 0] = 60u * 64u;
+            mHost.demandBucketExp0[23 * 2 + 1] = 900u * 64u;
+            // Part 14: compact staticFull=300 and steady light 300 on both workloads
+            mHost.demandStaticFull[14] = 300u;
+            mHost.demandFixedRaw0[14] = 300u;
+            mHost.demandFixedExp0[14] = 300ULL * 64ULL;
+            mHost.demandBucketExp0[14 * 2 + 0] = 300u * 64u;
+            mHost.demandBucketExp0[14 * 2 + 1] = 300u * 64u;
+            const auto resHost = clusterPartitionsForCcx(mHost, assignCcx, /*groups=*/4u, /*hostLane=*/9u);
+            if (resHost.newToOld[9] != 14u || resHost.hostLaneOrigPart != 14u)
+                throw std::runtime_error("self-test cluster-ccx hostLane failed to avoid workload-spiking giant-static partition");
+        }
 
         // Verify computeBundledExposureFast matches legacy buildCommunicationEvaluator bit-for-bit
         // AND verify compact 'R' binary round-trip + canonicalized ReaderSet IncrementalRefiner parity!
@@ -2118,6 +2278,75 @@ int runSelfTest()
             dupExact.activeTotalWordUnits != dupRef.summary().activeTotalWordUnits)
             throw std::runtime_error("self-test ReaderSet IncrementalRefiner mismatch vs evaluateFull");
     }
+    // 6. Verify localized non-primary eventEdge / negedge connected-component repair collapses
+    //    negCutPairs to 0 even when consumers are split across >= 3 partitions.
+    {
+        ModelData mEv;
+        mEv.pgoCalibrated = true;
+        mEv.atomCount = 32;
+        mEv.atomSinkCount.assign(32, 1u);
+        mEv.atomBankedCount.assign(32, 0u);
+        mEv.atomDpicCalls.assign(32, 0u);
+        mEv.atomDpicOperandBits.assign(32, 0u);
+        mEv.atomDpicResultBits.assign(32, 0u);
+        mEv.atomHgrWeights.assign(32, {10, 10, 10, 10, 10, 10});
+        mEv.pieceOffsets = {0};
+        mEv.valueReaderOffsets = {0};
+        mEv.demandOffsets.push_back(0);
+        for (uint32_t a = 0; a < 32; ++a)
+        {
+            mEv.demandAtoms.push_back(a);
+            mEv.demandOffsets.push_back(static_cast<uint32_t>(mEv.demandAtoms.size()));
+            mEv.demandStaticFull.push_back(100);
+            mEv.demandFixedRaw0.push_back(100);
+            mEv.demandFixedRaw1.push_back(0);
+            mEv.demandFixedLeg0.push_back(100);
+            mEv.demandFixedLeg1.push_back(0);
+            mEv.demandFixedExp0.push_back(6400);
+            mEv.demandFixedExp1.push_back(0);
+        }
+        // Owner atom 0 drives localized eventEdge consumers {1, 2, 3} via zero-work condItems
+        mEv.ownerOffsets = {0, 0, 1};
+        mEv.ownerAtoms = {0};
+        for (uint32_t da : {1u, 2u, 3u})
+        {
+            mEv.condItems.push_back({.demandId = da, .posOwnerSet = 0, .negOwnerSet = 1, .fixedMask = 0,
+                                     .expWork = 0, .rawWork = 0, .legWork = 0});
+        }
+        std::vector<uint32_t> initAssign(32);
+        for (uint32_t a = 0; a < 32; ++a) initAssign[a] = a;
+        // Put owner atom 0 in P5, two consumers {1, 2} in P2, and one stray consumer {3} in P7
+        initAssign[0] = 5;
+        initAssign[1] = 2;
+        initAssign[2] = 2;
+        initAssign[3] = 7;
+        const auto tmpDir = std::filesystem::temp_directory_path() /
+            ("grhsim32_negcomp_test_" + std::to_string(static_cast<unsigned long>(::getpid())));
+        std::filesystem::create_directories(tmpDir);
+        const auto inPath = tmpDir / "in.txt";
+        const auto outPath = tmpDir / "out.txt";
+        const auto repPath = tmpDir / "rep.json";
+        {
+            std::ofstream os(inPath);
+            for (uint32_t p : initAssign) os << p << "\n";
+        }
+        const RefinerTopology evTopo(mEv);
+        ObjectiveParams evObj = defaultObjectiveParamsForModel(mEv);
+        evObj.fusedBarrier = true;
+        RefineLimits evLim{};
+        evLim.maxPasses = 2;
+        std::ostringstream dummyLog;
+        runSingleRefineTask(mEv, evTopo, /*isolated=*/0u, /*maxBundleBits=*/256u, evObj, evLim,
+                            inPath, outPath, repPath, dummyLog, std::chrono::steady_clock::now());
+        const auto fixedAssign = readAssignmentFile(outPath, mEv.atomCount);
+        std::filesystem::remove_all(tmpDir);
+        const auto afterSum = evaluateFull(mEv, fixedAssign, 0u);
+        if (afterSum.negCutPairs != 0u ||
+            fixedAssign[0] != fixedAssign[1] || fixedAssign[1] != fixedAssign[2] || fixedAssign[2] != fixedAssign[3])
+        {
+            throw std::runtime_error("self-test failed: localized negPairs connected-component repair did not co-locate split consumers");
+        }
+    }
     std::cout << "PASS postcut_refine self-test" << std::endl;
     return 0;
 }
@@ -2180,30 +2409,97 @@ void runSingleRefineTask(const ModelData &m,
 
     uint64_t totalAcceptedMoves = 0;
     uint64_t totalMovedAtoms = 0;
-    if (objParams.pgoLedger && objParams.fusedBarrier && ref.summary().negCutPairs > 0)
+    if (objParams.fusedBarrier && ref.summary().negCutPairs > 0)
     {
-        std::unordered_map<uint32_t, std::vector<uint32_t>> negConsumers;
+        // Group negedge / localized non-primary eventEdge trigger pairs into connected components
+        // and co-locate every localized component (size <= 256) into its pinned partition (if unique)
+        // or its majority non-isolated partition so single_eval_fused never cuts derived clocks.
+        std::unordered_map<uint32_t, uint32_t> ufParent;
+        auto ufFind = [&](auto &&self, uint32_t x) -> uint32_t {
+            uint32_t &p = ufParent[x];
+            if (p == x) return x;
+            p = self(self, p);
+            return p;
+        };
+        auto ufEnsure = [&](uint32_t x) {
+            ufParent.try_emplace(x, x);
+        };
+        std::unordered_set<uint32_t> consumerSet;
         for (const auto &[na, da] : ref.negPairs())
-            negConsumers[na].push_back(da);
-        for (const auto &[na, consumers] : negConsumers)
         {
-            if (ref.isPinned(na)) continue;
-            const uint32_t srcP = ref.assignment()[na];
-            if (srcP < isolated) continue;
-            uint32_t targetP = UINT32_MAX;
-            bool uniqueTarget = true;
-            for (uint32_t da : consumers)
+            ufEnsure(na);
+            ufEnsure(da);
+            consumerSet.insert(da);
+            const uint32_t ra = ufFind(ufFind, na);
+            const uint32_t rb = ufFind(ufFind, da);
+            if (ra != rb) ufParent[rb] = ra;
+        }
+        std::unordered_map<uint32_t, std::vector<uint32_t>> comps;
+        for (const auto &[atom, _] : ufParent)
+            comps[ufFind(ufFind, atom)].push_back(atom);
+
+        std::vector<uint32_t> compRoots;
+        compRoots.reserve(comps.size());
+        for (const auto &[root, _] : comps) compRoots.push_back(root);
+        std::sort(compRoots.begin(), compRoots.end());
+
+        for (uint32_t root : compRoots)
+        {
+            auto &members = comps[root];
+            if (members.size() <= 1 || members.size() > 256) continue;
+            std::sort(members.begin(), members.end());
+
+            uint32_t pinnedPart = UINT32_MAX;
+            bool multiplePinned = false;
+            std::array<uint32_t, kMaxParts> totalCounts{};
+            std::array<uint32_t, kMaxParts> consCounts{};
+            for (uint32_t a : members)
             {
-                const uint32_t cp = ref.assignment()[da];
-                if (targetP == UINT32_MAX) targetP = cp;
-                else if (targetP != cp) { uniqueTarget = false; break; }
+                const uint32_t p = ref.assignment()[a];
+                if (ref.isHardPinned(a))
+                {
+                    if (pinnedPart == UINT32_MAX) pinnedPart = p;
+                    else if (pinnedPart != p) multiplePinned = true;
+                }
+                if (p < kMaxParts)
+                {
+                    ++totalCounts[p];
+                    if (consumerSet.contains(a)) ++consCounts[p];
+                }
             }
-            if (uniqueTarget && targetP != UINT32_MAX && targetP >= isolated && targetP != srcP)
+            uint32_t targetP = UINT32_MAX;
+            if (!multiplePinned && pinnedPart != UINT32_MAX && pinnedPart >= isolated)
             {
-                const std::vector<uint32_t> one{na};
-                ref.moveAtoms(one, srcP, targetP);
+                targetP = pinnedPart;
+            }
+            else
+            {
+                for (uint32_t p = isolated; p < kMaxParts; ++p)
+                {
+                    if (totalCounts[p] == 0) continue;
+                    if (targetP == UINT32_MAX ||
+                        consCounts[p] > consCounts[targetP] ||
+                        (consCounts[p] == consCounts[targetP] && totalCounts[p] > totalCounts[targetP]))
+                    {
+                        targetP = p;
+                    }
+                }
+            }
+            if (targetP == UINT32_MAX || targetP < isolated) continue;
+
+            std::unordered_map<uint32_t, std::vector<uint32_t>> bySrc;
+            for (uint32_t a : members)
+            {
+                if (ref.isHardPinned(a)) continue;
+                const uint32_t sp = ref.assignment()[a];
+                if (sp < isolated || sp == targetP) continue;
+                bySrc[sp].push_back(a);
+            }
+            for (auto &[sp, batch] : bySrc)
+            {
+                ref.moveAtoms(batch, sp, targetP);
                 ++totalAcceptedMoves;
-                ++totalMovedAtoms;
+                totalMovedAtoms += batch.size();
             }
         }
     }
@@ -2682,7 +2978,7 @@ void runSingleRefineTask(const ModelData &m,
                 const bool activeCommOk =
                     !m.pgoCalibrated || (sAfter.activeTotalWordUnits <= maxActiveCommWordUnits);
                 const bool negCutOk =
-                    !(objParams.pgoLedger && objParams.fusedBarrier) || (sAfter.negCutPairs <= curNegCutPairs);
+                    !objParams.fusedBarrier || (sAfter.negCutPairs <= curNegCutPairs);
                 const bool withinCaps =
                     (isCoalesce || isValley[dst] != 0) &&
                     activeCommOk &&
@@ -2842,7 +3138,7 @@ int main(int argc, char **argv)
                 "usage:\n"
                 "  postcut_refine self-test\n"
                 "  postcut_refine audit <model.bin> <isolated> <max_bundle_bits> <assign.txt> <out.json>\n"
-                "  postcut_refine select-seed <model.bin> <isolated> <max_bundle_bits> <out.json> [--threads T] <seed0.txt> [...]\n"
+                "  postcut_refine select-seed <model.bin> <isolated> <max_bundle_bits> <out.json> [--threads T] [--ccx-groups G] [--ccx-host-lane L] [--ccx-cross-weight W] <seed0.txt> [...]\n"
                 "  postcut_refine refine <model.bin> <isolated> <max_bundle_bits> <in.txt> <out.txt> <report.json> [options]\n"
                 "  postcut_refine refine-batch <model.bin> <isolated> <max_bundle_bits> <tasks.tsv> [--threads T] [options]\n"
                 "  postcut_refine cluster-ccx <model.bin> <isolated> <in.txt> <out.txt> <report.json> [--groups 4] [--host-lane 9]");
@@ -2954,12 +3250,18 @@ int main(int argc, char **argv)
             std::filesystem::create_directories(outJson.parent_path());
 
             uint32_t numThreads = std::max<uint32_t>(1u, std::min<uint32_t>(16u, std::thread::hardware_concurrency()));
+            uint32_t ccxGroups = 0u;
+            uint32_t ccxHostLane = 9u;
+            double ccxCrossWeight = -1.0; // < 0 => auto (0.40 * commWeight when ccxGroups >= 2)
             std::vector<std::string> assignPaths;
             for (int i = 6; i < argc; ++i)
             {
                 const std::string_view arg(argv[i]);
                 if (arg == "--fused-barrier") objParams.fusedBarrier = true;
                 else if (arg == "--threads" && i + 1 < argc) numThreads = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(argv[++i])));
+                else if (arg == "--ccx-groups" && i + 1 < argc) ccxGroups = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--ccx-host-lane" && i + 1 < argc) ccxHostLane = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--ccx-cross-weight" && i + 1 < argc) ccxCrossWeight = std::stod(argv[++i]);
                 else if (arg == "--alpha-raw" && i + 1 < argc) objParams.alphaRaw = std::stod(argv[++i]);
                 else if (arg == "--gamma-dpic" && i + 1 < argc) objParams.gammaDpic = std::stod(argv[++i]);
                 else if (arg == "--theta" && i + 1 < argc) objParams.theta = std::stod(argv[++i]);
@@ -2972,6 +3274,14 @@ int main(int argc, char **argv)
             }
             if (assignPaths.empty())
                 throw std::runtime_error("select-seed requires at least one assignment");
+            const bool useCcx = (ccxGroups >= 2u);
+            // Physical calibration: postcut commPenalty charges 0.15 per chip-wide active word (~4.8 / 32 per partition);
+            // adding 0.03 per post-clustering chip-wide cross-CCX active word (~1.0 / 32 per partition, +20% fabric
+            // tie-breaker) breaks near-ties toward higher intra-CCX locality without overriding per-partition primaryEnv.
+            const double autoCcxUnit = objParams.pgoLedger ? 0.03 : 0.40;
+            const double effCcxCrossWeight = useCcx
+                ? ((ccxCrossWeight >= 0.0) ? ccxCrossWeight : (autoCcxUnit * objParams.commWeight))
+                : 0.0;
 
             struct SeedEval
             {
@@ -2980,19 +3290,37 @@ int main(int argc, char **argv)
                 AssignmentSummary sum;
                 grhsim32::CutExposure bundled;
                 PhaseScores ps;
+                bool hasCcx = false;
+                double ccxTotalActive = 0.0;
+                double ccxCrossActive = 0.0;
+                double ccxIntraAfterPct = 0.0;
+                double selectionObjective = 0.0;
+            };
+            auto evalOneSeed = [&](std::size_t idx) -> SeedEval {
+                const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
+                auto sum = evaluateFull(m, assign, isolated);
+                auto bundled = computeBundledExposureFast(m, assign, maxBundleBits);
+                auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
+                SeedEval se{static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps};
+                if (useCcx)
+                {
+                    const auto ccxRes = clusterPartitionsForCcx(m, assign, ccxGroups, ccxHostLane);
+                    se.hasCcx = true;
+                    se.ccxTotalActive = ccxRes.totalActiveComm;
+                    se.ccxCrossActive = std::max(0.0, ccxRes.totalActiveComm - ccxRes.intraActiveAfter);
+                    se.ccxIntraAfterPct = (ccxRes.totalActiveComm > 0.0)
+                        ? (100.0 * ccxRes.intraActiveAfter / ccxRes.totalActiveComm)
+                        : 0.0;
+                }
+                se.selectionObjective = se.ps.objective + effCcxCrossWeight * se.ccxCrossActive;
+                return se;
             };
             std::vector<SeedEval> seeds(assignPaths.size());
             const uint32_t nWorkers = std::min<uint32_t>(numThreads, static_cast<uint32_t>(assignPaths.size()));
             if (nWorkers <= 1u)
             {
                 for (std::size_t idx = 0; idx < assignPaths.size(); ++idx)
-                {
-                    const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
-                    auto sum = evaluateFull(m, assign, isolated);
-                    auto bundled = computeBundledExposureFast(m, assign, maxBundleBits);
-                    auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
-                    seeds[idx] = {static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps};
-                }
+                    seeds[idx] = evalOneSeed(idx);
             }
             else
             {
@@ -3010,11 +3338,7 @@ int main(int argc, char **argv)
                             {
                                 const std::size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
                                 if (idx >= assignPaths.size()) break;
-                                const auto assign = readAssignmentFile(assignPaths[idx], m.atomCount);
-                                auto sum = evaluateFull(m, assign, isolated);
-                                auto bundled = computeBundledExposureFast(m, assign, maxBundleBits);
-                                auto ps = computePhaseScores(sum.parts, bundled.words, isolated, objParams, sum.activeTotalWordUnits, sum.negCutPairs);
-                                seeds[idx] = {static_cast<int>(idx), assignPaths[idx], std::move(sum), std::move(bundled), ps};
+                                seeds[idx] = evalOneSeed(idx);
                             }
                         }
                         catch (...)
@@ -3035,7 +3359,7 @@ int main(int argc, char **argv)
             for (std::size_t i = 0; i < seeds.size(); ++i)
             {
                 if (anyFeasible && !seeds[i].sum.hgrCapacityFeasible) continue;
-                if (bestMaterialized < 0 || seeds[i].ps.objective < seeds[bestMaterialized].ps.objective)
+                if (bestMaterialized < 0 || seeds[i].selectionObjective < seeds[bestMaterialized].selectionObjective)
                     bestMaterialized = static_cast<int>(i);
                 if (bestKm1 < 0 || seeds[i].sum.pieceKm1 < seeds[bestKm1].sum.pieceKm1)
                     bestKm1 = static_cast<int>(i);
@@ -3047,6 +3371,8 @@ int main(int argc, char **argv)
             os << std::fixed << std::setprecision(4);
             os << "{\n";
             os << "  \"fused_barrier\": " << (objParams.fusedBarrier ? "true" : "false") << ",\n";
+            os << "  \"ccx_groups\": " << ccxGroups << ",\n";
+            os << "  \"ccx_cross_weight\": " << effCcxCrossWeight << ",\n";
             os << "  \"selected_materialized_index\": " << bestMaterialized << ",\n";
             os << "  \"selected_materialized_path\": \"" << seeds[bestMaterialized].path << "\",\n";
             os << "  \"selected_km1_index\": " << bestKm1 << ",\n";
@@ -3055,7 +3381,15 @@ int main(int argc, char **argv)
             for (std::size_t i = 0; i < seeds.size(); ++i)
             {
                 os << "    {\"index\": " << seeds[i].index
-                   << ", \"path\": \"" << seeds[i].path << "\", \"summary\": ";
+                   << ", \"path\": \"" << seeds[i].path << "\""
+                   << ", \"selection_objective\": " << seeds[i].selectionObjective;
+                if (seeds[i].hasCcx)
+                {
+                    os << ", \"ccx_total_active_comm\": " << seeds[i].ccxTotalActive
+                       << ", \"ccx_cross_active_comm\": " << seeds[i].ccxCrossActive
+                       << ", \"ccx_intra_active_after_pct\": " << seeds[i].ccxIntraAfterPct;
+                }
+                os << ", \"summary\": ";
                 writeSummaryJson(os, seeds[i].sum, seeds[i].ps, seeds[i].bundled, isolated);
                 os << "}" << (i + 1 < seeds.size() ? "," : "") << "\n";
             }
@@ -3063,7 +3397,13 @@ int main(int argc, char **argv)
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
             std::cout << "SELECT_SEED_DONE elapsed_s=" << sec
                       << " materialized_winner=" << bestMaterialized
-                      << " km1_winner=" << bestKm1 << std::endl;
+                      << " km1_winner=" << bestKm1;
+            if (seeds[bestMaterialized].hasCcx)
+            {
+                std::cout << " ccx_intra_pct=" << seeds[bestMaterialized].ccxIntraAfterPct
+                          << " ccx_cross=" << seeds[bestMaterialized].ccxCrossActive;
+            }
+            std::cout << std::endl;
             return 0;
         }
 

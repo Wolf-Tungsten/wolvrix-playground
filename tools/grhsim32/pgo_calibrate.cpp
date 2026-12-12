@@ -861,45 +861,43 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 ss3 += d3 * d3;
             }
             constexpr double kTau0 = 0.15;
+            // Exact 1-step shared-mode-normalized correlated Gaussian prior on indirect eval-side comm costs:
+            //   u1 = (beta_1 - prRecv) / kTau1,  u2 = (beta_2 - prSend) / kTau2
+            //   Penalty: 0.5 * (u1^2 + u2^2) + 0.5 * (rho / (1 - rho)) * (u1 - u2)^2
+            //          = 0.5 * u^T * [ (1 / (1 - rho)) * [[1, -rho], [-rho, 1]] ] * u
+            // Standardized precision eigenvalues:
+            //   - Shared (+, +) mode: lambda = 1.0 (exact same shrinkage as independent ridge; never weakens by
+            //     1 + rho when both recv & send drift high simultaneously under Stage-1 noise).
+            //   - Difference (+, -) mode: lambda = (1 + rho) / (1 - rho), yielding conditional expectation
+            //     E[u2 | u1] = rho * u1 (forward slope rho*(t2/t1) = 0.86, backward slope rho*(t1/t2) = 0.42).
+            //   - Strictly convex 1-step MAP with zero data-peeking; recovers exact OLS as sigma2 -> 0, and
+            //     shrinks cleanly to (prRecv, prSend) when indirect eval-side coherency cost is zero.
             constexpr double kTau1 = 0.35;
             constexpr double kTau2 = 0.50;
+            constexpr double kCommPriorCorr = 0.60;
             constexpr double kTau3 = 1.00;
-            constexpr double kTauShared = 0.50;
-
-            auto estimateSharedCommPrior = [&](double sigma2, double &muRecv, double &muSend) {
-                muRecv = prRecv;
-                muSend = prSend;
-                const double mx12 = mx1 + mx2;
-                std::array<std::array<double, 2>, 2> A2{};
-                std::array<double, 2> rhs2{};
-                double ss12 = 0.0;
-                for (const auto &rr : rRows)
+            auto addHierarchicalCommPrior = [&](auto &mat, auto &rhsVec, double sigma2, double ss1v, double ss2v) {
+                if (sigma2 > 0.0)
                 {
-                    const double d0 = rr.x0 - mx0;
-                    const double dc = (rr.x1 + rr.x2) - mx12;
-                    const double dy = rr.yU - myU;
-                    A2[0][0] += d0 * d0;
-                    A2[0][1] += d0 * dc;
-                    A2[1][0] += dc * d0;
-                    A2[1][1] += dc * dc;
-                    rhs2[0] += d0 * dy;
-                    rhs2[1] += dc * dy;
-                    ss12 += dc * dc;
+                    const double invOneMinusRho = 1.0 / (1.0 - kCommPriorCorr);
+                    const double p11 = sigma2 * invOneMinusRho / (kTau1 * kTau1);
+                    const double p22 = sigma2 * invOneMinusRho / (kTau2 * kTau2);
+                    const double p12 = -sigma2 * kCommPriorCorr * invOneMinusRho / (kTau1 * kTau2);
+                    mat[1][1] += p11;
+                    mat[2][2] += p22;
+                    mat[1][2] += p12;
+                    mat[2][1] += p12;
+                    rhsVec[1] += p11 * prRecv + p12 * prSend;
+                    rhsVec[2] += p12 * prRecv + p22 * prSend;
                 }
-                if (ss0 <= 1.0 || ss12 <= 1.0) return;
-                const double p0 = sigma2 / (kTau0 * kTau0) + 1e-9 * ss0;
-                const double pc = sigma2 / (kTauShared * kTauShared) + 1e-9 * ss12;
-                const double c0 = 0.5 * (prRecv + prSend);
-                A2[0][0] += p0;
-                rhs2[0] += p0 * 1.0;
-                A2[1][1] += pc;
-                rhs2[1] += pc * c0;
-                std::array<double, 2> b2{};
-                if (solveLinearSystem<2>(A2, rhs2, b2) && b2[0] > 0.30)
+                else
                 {
-                    const double cSh = std::clamp(b2[1] / b2[0], 0.0, 1.20);
-                    muRecv = std::clamp(cSh, prRecv, 1.00);
-                    muSend = std::clamp(cSh, prSend, 1.20);
+                    const double l1 = 1e-9 * std::max(1.0, ss1v);
+                    const double l2 = 1e-9 * std::max(1.0, ss2v);
+                    mat[1][1] += l1;
+                    rhsVec[1] += l1 * prRecv;
+                    mat[2][2] += l2;
+                    rhsVec[2] += l2 * prSend;
                 }
             };
 
@@ -937,19 +935,17 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     sigma2 = rss / dof;
                 }
 
-                double muRecv = prRecv, muSend = prSend;
-                estimateSharedCommPrior(sigma2, muRecv, muSend);
-
+                // Single-step Hierarchical Bayes MAP (zero data-peeking):
+                // diagonal prior on beta_0, beta_3 + exact 2x2 correlated coherency prior on (beta_1, beta_2).
                 auto A4 = A4Base;
                 auto rhs4 = rhs4Base;
-                const std::array<double, 4> mu{1.0, muRecv, muSend, prBanked};
-                const std::array<double, 4> taus{kTau0, kTau1, kTau2, kTau3};
-                for (std::size_t k = 0; k < 4; ++k)
-                {
-                    const double lam = (sigma2 > 0.0) ? (sigma2 / (taus[k] * taus[k])) : (1e-9 * std::max(1.0, ssVec[k]));
-                    A4[k][k] += lam;
-                    rhs4[k] += lam * mu[k];
-                }
+                const double lam0 = (sigma2 > 0.0) ? (sigma2 / (kTau0 * kTau0)) : (1e-9 * std::max(1.0, ssVec[0]));
+                const double lam3 = (sigma2 > 0.0) ? (sigma2 / (kTau3 * kTau3)) : (1e-9 * std::max(1.0, ssVec[3]));
+                A4[0][0] += lam0;
+                rhs4[0] += lam0 * 1.0;
+                A4[3][3] += lam3;
+                rhs4[3] += lam3 * prBanked;
+                addHierarchicalCommPrior(A4, rhs4, sigma2, ssVec[1], ssVec[2]);
 
                 std::array<double, 4> beta4{};
                 if (solveLinearSystem<4>(A4, rhs4, beta4) && beta4[0] > 0.30)
@@ -1015,19 +1011,12 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     sigma2 = rss / dof;
                 }
 
-                double muRecv = prRecv, muSend = prSend;
-                estimateSharedCommPrior(sigma2, muRecv, muSend);
-
                 auto A = ABase;
                 auto rhs = rhsBase;
-                const std::array<double, 3> mu{1.0, muRecv, muSend};
-                const std::array<double, 3> taus{kTau0, kTau1, kTau2};
-                for (std::size_t k = 0; k < 3; ++k)
-                {
-                    const double lam = (sigma2 > 0.0) ? (sigma2 / (taus[k] * taus[k])) : (1e-9 * std::max(1.0, ssVec3[k]));
-                    A[k][k] += lam;
-                    rhs[k] += lam * mu[k];
-                }
+                const double lam0 = (sigma2 > 0.0) ? (sigma2 / (kTau0 * kTau0)) : (1e-9 * std::max(1.0, ssVec3[0]));
+                A[0][0] += lam0;
+                rhs[0] += lam0 * 1.0;
+                addHierarchicalCommPrior(A, rhs, sigma2, ssVec3[1], ssVec3[2]);
 
                 std::array<double, 3> beta{};
                 if (solve3x3(A, rhs, beta) && beta[0] > 0.30)
@@ -3877,6 +3866,87 @@ int runSelfTest()
                 throw std::runtime_error(
                     "self-test failed: noisy suppressor inflated pgoBankedRowOps=" +
                     std::to_string(mSupCal.pgoBankedRowOps));
+            }
+            // Test 14: Verify independent-prior Bayesian MAP respects monotonicity on recv comm scale
+            // when x2 (send) has an unrelated high slope under noise (no data-peeking shared prior).
+            PgoProfileData profMono = profSupSparse;
+            for (uint32_t p = 1; p < kNParts; ++p)
+            {
+                const auto &pm = refSum.parts[p];
+                const double x0 = zsc.load0[p] + zsc.load1[p];
+                const double actR = static_cast<double>(pm.activeRecvWordUnits) / static_cast<double>(kFlipRateScale);
+                const double actS = static_cast<double>(pm.activeSentWordUnits) / static_cast<double>(kFlipRateScale);
+                const double x1 = 10.0 * actR + 1.8 * static_cast<double>(pm.bundledRecvWords) + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                const double x2 = 4.0 * actS + 0.20 * static_cast<double>(pm.uniqueSentWords);
+                const double noise = 3000.0 * std::cos(static_cast<double>(p) * 1.77);
+                // Small true recv (0.25x), large true send (2.0x), small explicit ia/up (0.15x)
+                profMono.partEvalMs[p] = std::max(50.0, kScaleMs * (x0 + 0.10 * x1 + 1.85 * x2 + noise));
+                profMono.partInputApplyMs[p] = kScaleMs * (0.15 * x1);
+                profMono.partUpdatePushMs[p] = kScaleMs * (0.15 * x2);
+            }
+            const auto mMono = calibratePostcutModel(mSup, tabSup, profMono, assignSup, 1, 256, supOpts);
+            if (!(mMono.pgoRecvCommScale <= 0.50))
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error(
+                    "self-test failed: noisy send slope leaked into pgoRecvCommScale=" +
+                    std::to_string(mMono.pgoRecvCommScale));
+            }
+            // Test 15: Verify 1-step shared-mode-normalized correlated Gaussian comm prior:
+            //   (A) On a machine with shared indirect coherency cost (+0.45 recv, +0.55 send) and moderate noise
+            //       where low-SNR x2 is weaker than x1, borrows strength from x1 so send does not collapse to prSend=0.15.
+            //   (B) On a machine with zero indirect eval-side comm cost (0.0 recv, 0.0 send), introduces zero upward bias.
+            //   (C) Under heavy noisy upward drift on both x1 and x2 simultaneously, shared (+,+) mode keeps exact
+            //       unit-variance ridge shrinkage (no 1+rho variance blowup).
+            PgoProfileData profSharedCoh = profSupSparse;
+            PgoProfileData profZeroInd = profSupSparse;
+            PgoProfileData profUpDrift = profSupSparse;
+            for (uint32_t p = 1; p < kNParts; ++p)
+            {
+                const auto &pm = refSum.parts[p];
+                const double x0 = zsc.load0[p] + zsc.load1[p];
+                const double actR = static_cast<double>(pm.activeRecvWordUnits) / static_cast<double>(kFlipRateScale);
+                const double actS = static_cast<double>(pm.activeSentWordUnits) / static_cast<double>(kFlipRateScale);
+                const double x1 = 10.0 * actR + 1.8 * static_cast<double>(pm.bundledRecvWords) + 0.20 * static_cast<double>(pm.unbundledRecvWords);
+                const double x2 = 4.0 * actS + 0.20 * static_cast<double>(pm.uniqueSentWords);
+                const double noise = 750.0 * std::cos(static_cast<double>(p) * 1.77);
+                profSharedCoh.partEvalMs[p] = std::max(50.0, kScaleMs * (x0 + 0.45 * x1 + 0.55 * x2 + noise));
+                profSharedCoh.partInputApplyMs[p] = kScaleMs * (0.15 * x1);
+                profSharedCoh.partUpdatePushMs[p] = kScaleMs * (0.15 * x2);
+
+                const double noiseZero = 500.0 * std::sin(static_cast<double>(p) * 2.13);
+                profZeroInd.partEvalMs[p] = std::max(50.0, kScaleMs * (x0 + noiseZero));
+                profZeroInd.partInputApplyMs[p] = kScaleMs * (0.15 * x1);
+                profZeroInd.partUpdatePushMs[p] = kScaleMs * (0.15 * x2);
+
+                const double noiseHeavy = 3500.0 * std::sin(static_cast<double>(p) * 1.37);
+                profUpDrift.partEvalMs[p] = std::max(50.0, kScaleMs * (x0 + 0.70 * x1 + 1.10 * x2 + noiseHeavy));
+                profUpDrift.partInputApplyMs[p] = kScaleMs * (0.15 * x1);
+                profUpDrift.partUpdatePushMs[p] = kScaleMs * (0.15 * x2);
+            }
+            const auto mSharedCoh = calibratePostcutModel(mSup, tabSup, profSharedCoh, assignSup, 1, 256, supOpts);
+            const auto mZeroInd = calibratePostcutModel(mSup, tabSup, profZeroInd, assignSup, 1, 256, supOpts);
+            const auto mUpDrift = calibratePostcutModel(mSup, tabSup, profUpDrift, assignSup, 1, 256, supOpts);
+            if (!(mSharedCoh.pgoSendCommScale >= 0.45 && mSharedCoh.pgoRecvCommScale >= 0.40))
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error(
+                    "self-test failed: hierarchical comm prior failed to pool shared indirect coherency cost: recv=" +
+                    std::to_string(mSharedCoh.pgoRecvCommScale) + " send=" + std::to_string(mSharedCoh.pgoSendCommScale));
+            }
+            if (!(mZeroInd.pgoRecvCommScale <= 0.25 && mZeroInd.pgoSendCommScale <= 0.30))
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error(
+                    "self-test failed: hierarchical comm prior biased zero-indirect-cost machine upward: recv=" +
+                    std::to_string(mZeroInd.pgoRecvCommScale) + " send=" + std::to_string(mZeroInd.pgoSendCommScale));
+            }
+            if (!(mUpDrift.pgoRecvCommScale <= 0.55 && mUpDrift.pgoSendCommScale <= 0.75))
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error(
+                    "self-test failed: shared-mode-normalized comm prior inflated under heavy noise: recv=" +
+                    std::to_string(mUpDrift.pgoRecvCommScale) + " send=" + std::to_string(mUpDrift.pgoSendCommScale));
             }
         }
     }

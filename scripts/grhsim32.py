@@ -281,6 +281,10 @@ class Pipeline:
         pre_bank_override = getattr(args, 'pre_bank_accumulate', None)
         self.pre_bank_accumulate = bool(self.config.get('pre_bank_accumulate', False)
                                         if pre_bank_override is None else pre_bank_override)
+        dce_override = getattr(args, 'whole_graph_dce', None)
+        self.whole_graph_dce = bool(self.config.get('whole_graph_dce', False)
+                                    if dce_override is None else dce_override)
+        self._frontend_ran_whole_graph_dce = False
         self.pgo_calibrate = bool(getattr(args, 'pgo_calibrate', None) or False)
         self.pgo_global_repartition = bool(getattr(args, 'pgo_global_repartition', None) or False)
         raw_pgo_profile = getattr(args, 'pgo_profile', None)
@@ -605,11 +609,19 @@ class Pipeline:
         frontend_command = [self.bin / 'grhsim32_frontend', self.out / 'memory.grhb', self.config['top']]
         if self.save_raw_json:
             frontend_command += ['--save-raw-json', self.out / 'raw.json']
+        if self.whole_graph_dce:
+            frontend_command.append('--whole-graph-dce')
         frontend_command += ['--mem-to-reg', memory, self.config['memory']['row_limit'],
                              '--', '-f', filelist, *extra]
         self.run_command(frontend_command, self.out / 'logs/frontend.log')
+        if self.whole_graph_dce:
+            self._frontend_ran_whole_graph_dce = True
 
     def memory_checkpoint(self):
+        if self.whole_graph_dce:
+            dce_grhb = self.out / 'memory.dce.grhb'
+            if dce_grhb.exists():
+                return dce_grhb
         grhb = self.out / 'memory.grhb'
         legacy = self.out / 'memory.json'
         if grhb.exists():
@@ -618,8 +630,20 @@ class Pipeline:
             return legacy
         return grhb
 
+    def ensure_whole_graph_dce(self):
+        if not self.whole_graph_dce or self._frontend_ran_whole_graph_dce:
+            return
+        src = self.memory_checkpoint()
+        dst = self.out / 'memory.dce.grhb'
+        if not src.exists() or src == dst:
+            return
+        self.stage('run whole-graph DCE before RepCut')
+        self.run_command([self.bin / 'grhsim32_partition', 'dce', src, dst],
+                         self.out / 'logs/whole-graph-dce.log')
+
     def solve(self):
         from repcut_grhsim_isolated_initial import read_weights, reduce_graph, select_oversized, restore_labels
+        self.ensure_whole_graph_dce()
         self.stage('extract fresh six-axis graph from current RTL')
         folder = self.out / 'initial_graph'
         graph_command = [self.bin / 'grhsim32_initial_graph', self.memory_checkpoint(), folder, 'clock']
@@ -976,15 +1000,24 @@ class Pipeline:
                 cand_paths = [row['assignment'] for row in p2_viable]
 
             p2_sel = pgo_dir / 'p2-seed-selection.json'
+            select_extra = list(postcut_extra)
+            if self.ccx_groups >= 2:
+                select_extra.extend(['--ccx-groups', str(self.ccx_groups), '--ccx-host-lane', '9'])
             self.run_command(
                 [self.bin / 'grhsim32_postcut_refine', 'select-seed',
                  p2_model, refine_isolated, cap, p2_sel,
-                 *postcut_extra, *cand_paths],
+                 *select_extra, *cand_paths],
                 self.out / 'logs/pgo-p2-postcut-select.log',
             )
             sel_data = read(p2_sel)
             for idx, entry in enumerate(sel_data['seeds']):
                 p2_viable[idx]['pgo_postcut_objective'] = entry['summary']['objective']
+                p2_viable[idx]['pgo_postcut_selection_objective'] = entry.get(
+                    'selection_objective', entry['summary']['objective']
+                )
+                if 'ccx_intra_active_after_pct' in entry:
+                    p2_viable[idx]['ccx_intra_active_after_pct'] = entry['ccx_intra_active_after_pct']
+                    p2_viable[idx]['ccx_cross_active_comm'] = entry['ccx_cross_active_comm']
                 p2_viable[idx]['pgo_bundled_total_words'] = entry['summary']['bundled_total_words']
             selected = p2_viable[sel_data['selected_materialized_index']]
             chosen_path = Path(selected['assignment'])
@@ -1737,6 +1770,7 @@ class Pipeline:
                                                   runtime_cpus=self.runtime,
                                                   codepages=self.args.codepages if self.performance else None,
                                                   pre_bank_accumulate=self.pre_bank_accumulate,
+                                                  whole_graph_dce=self.whole_graph_dce,
                                                   postcut_refine=self.postcut_refine,
                                                   postcut_local_refine=self.postcut_local_refine if self.postcut_refine else False,
                                                   postcut_fused_barrier=self.postcut_fused_barrier if self.postcut_refine else False,
@@ -1901,6 +1935,8 @@ def main():
                         help='number of equal-size L3 CCX groups for communication-aware partition label clustering (default: 4; 0 or 1 disables)')
     parser.add_argument('--pre-bank-accumulate', action=argparse.BooleanOptionalAction, default=None,
                         help='run accumulate_bank before initial 6-axis HGR extraction')
+    parser.add_argument('--whole-graph-dce', action=argparse.BooleanOptionalAction, default=None,
+                        help='run whole-graph DeadCodeElimPass(keepDeclaredSymbols=false) after MemToReg and before RepCut')
     parser.add_argument('--repcut-fuse-load-epoch', action=argparse.BooleanOptionalAction, default=None,
                         help='fuse RepCut input load into eval barrier epoch')
     parser.add_argument('--repcut-skip-empty-update', action=argparse.BooleanOptionalAction, default=None,

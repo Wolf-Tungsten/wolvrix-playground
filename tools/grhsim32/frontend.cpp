@@ -13,6 +13,7 @@
 #include "transform/simplify.hpp"
 #include "transform/memory_init_check.hpp"
 #include "selected_mem_to_reg.hpp"
+#include "whole_graph_dce.hpp"
 #include "slang/driver/Driver.h"
 #include "slang/ast/Compilation.h"
 #include "slang/analysis/AnalysisManager.h"
@@ -175,7 +176,7 @@ int main(int argc, char **argv)
         if (argc < 4)
         {
             throw std::runtime_error(
-                "usage: frontend output.json top [--save-raw-json raw.json] [--mem-to-reg list.txt row_limit] -- [slang arguments...]\n"
+                "usage: frontend output.json top [--save-raw-json raw.json] [--whole-graph-dce] [--mem-to-reg list.txt row_limit] -- [slang arguments...]\n"
                 "   or: frontend output.json top [slang arguments...]");
         }
         int sepIdx = -1;
@@ -191,6 +192,7 @@ int main(int argc, char **argv)
         std::optional<std::filesystem::path> saveRawJson;
         std::optional<std::filesystem::path> memListPath;
         std::int64_t memRowLimit = 0;
+        bool wholeGraphDce = false;
         std::vector<const char *> slangArgs;
 
         if (sepIdx >= 0)
@@ -201,6 +203,10 @@ int main(int argc, char **argv)
                 if (flag == "--save-raw-json" && i + 1 < sepIdx)
                 {
                     saveRawJson = std::filesystem::path(argv[++i]);
+                }
+                else if (flag == "--whole-graph-dce")
+                {
+                    wholeGraphDce = true;
                 }
                 else if (flag == "--mem-to-reg" && i + 2 < sepIdx)
                 {
@@ -241,6 +247,13 @@ int main(int argc, char **argv)
             std::cerr << "[frontend] running in-memory selected mem-to-reg (row_limit=" << memRowLimit << ")\n" << std::flush;
             grhsim32::applySelectedMemToReg(design, *memListPath, memRowLimit);
             logFrontendTiming("selected_mem_to_reg", elapsedMs(t0, TimingClock::now()));
+        }
+        if (wholeGraphDce)
+        {
+            const auto t0 = TimingClock::now();
+            std::cerr << "[frontend] running in-memory whole-graph DCE (keepDeclaredSymbols=false)\n" << std::flush;
+            grhsim32::applyWholeGraphDce(design);
+            logFrontendTiming("whole_graph_dce", elapsedMs(t0, TimingClock::now()));
         }
 
         const auto storeStart = TimingClock::now();

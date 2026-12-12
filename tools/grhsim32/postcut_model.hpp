@@ -1253,12 +1253,39 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
         ? (0.15 * (static_cast<double>(activeTotalWordUnits) / static_cast<double>(kFlipRateScale))
            + 0.04 * static_cast<double>(totalCommWords))
         : static_cast<double>(totalCommWords);
-    // In fused-barrier PGO mode, cutting any non-replicable negedge latch/state owner away from
-    // its consumer destroys single_eval_fused on both partitions and injects a mid-cycle spin-wait.
-    const double negCutPenalty = (params.pgoLedger && params.fusedBarrier)
+    // In fused-barrier mode, cutting any non-replicable negedge latch/state owner or localized
+    // derived-clock event trigger away from its consumer destroys single_eval_fused and injects
+    // mid-cycle spin-wait barriers.
+    const double negCutPenalty = params.fusedBarrier
         ? (25000.0 * static_cast<double>(negCutPairs))
         : 0.0;
-    s.objective = primaryEnv + params.etaSum * s.sumAll + params.commWeight * commPenalty + negCutPenalty;
+    // Prevent cold-heavy static-saturated partitions (normalized static share far exceeding dynamic share)
+    // from locking a worker core below 0.85x mean dynamic load, which otherwise shifts 1/32 of active bursts
+    // onto the remaining 31 cores and inflates cycle-by-cycle barrier spin slack.
+    double starvedPenalty = 0.0;
+    if (params.pgoLedger && params.fusedBarrier && ordN >= 16u && s.sumAll > 0.0)
+    {
+        double sumStatic = 0.0;
+        for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+            sumStatic += static_cast<double>(parts[p].staticFull);
+        const double ordMean = s.sumAll / static_cast<double>(ordN);
+        const double ordMeanStatic = sumStatic / static_cast<double>(ordN);
+        if (ordMeanStatic > 0.0)
+        {
+            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+            {
+                const double combP = s.load0[p] + s.load1[p];
+                const double deficit = 0.85 * ordMean - combP;
+                if (deficit <= 0.0) continue;
+                const double sfRatio = static_cast<double>(parts[p].staticFull) / ordMeanStatic;
+                const double combRatio = combP / ordMean;
+                const double coldExcess = sfRatio - combRatio;
+                const double coldGate = std::clamp((coldExcess - 0.50) / 0.50, 0.0, 1.0);
+                starvedPenalty += 1.25 * coldGate * deficit;
+            }
+        }
+    }
+    s.objective = primaryEnv + params.etaSum * s.sumAll + params.commWeight * commPenalty + negCutPenalty + starvedPenalty;
     return s;
 }
 
