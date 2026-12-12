@@ -352,6 +352,7 @@ class Pipeline:
             ('repcut_defer_negedge', 'WOLVRIX_REPCUT_DEFER_NEGEDGE'),
             ('repcut_tsc_timing', 'WOLVRIX_REPCUT_TSC_TIMING'),
             ('repcut_receiver_pull', 'WOLVRIX_REPCUT_RECEIVER_PULL'),
+            ('repcut_bitmask_boundary', 'WOLVRIX_REPCUT_BITMASK_BOUNDARY'),
             ('compact_input_changes', 'WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES'),
             ('repcut_replicate_clock_gate', 'WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE'),
             ('repcut_cut_registered_memory_reads', 'WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS'),
@@ -1953,6 +1954,8 @@ def main():
                         help='use calibrated __rdtsc() for RepCut step timing')
     parser.add_argument('--repcut-receiver-pull', action=argparse.BooleanOptionalAction, default=None,
                         help='replace sender-push second barrier with receiver-pull + 2-bank published outputs + compact input_changes_')
+    parser.add_argument('--repcut-bitmask-boundary', action=argparse.BooleanOptionalAction, default=None,
+                        help='use 64-bit bitmask input/output dirty words, active sender mask, branchless seed byte grouping, and in-place prev_in updates on RepCut pull boundaries')
     parser.add_argument('--compact-input-changes', action=argparse.BooleanOptionalAction, default=None,
                         help='pack RepCut unit input_changes_ to 1 byte per port instead of 64-byte strided slots')
     parser.add_argument('--repcut-replicate-clock-gate', action=argparse.BooleanOptionalAction, default=None,

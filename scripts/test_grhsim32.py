@@ -2751,6 +2751,86 @@ class CleanFlowTests(unittest.TestCase):
                 expected = entry['summary']['objective'] + sel['ccx_cross_weight'] * entry['ccx_cross_active_comm']
                 self.assertAlmostEqual(entry['selection_objective'], expected, places=2)
 
+    def test_repcut_bitmask_boundary_cli_mapping(self):
+        raw = subprocess.check_output(
+            ['python3', str(flow.ROOT / 'scripts/grhsim32.py'), '--dry-run',
+             '--repcut-receiver-pull', '--repcut-bitmask-boundary'],
+            cwd=flow.ROOT, text=True)
+        opts = json.loads(raw)['config']['options']
+        self.assertEqual(opts['WOLVRIX_REPCUT_RECEIVER_PULL'], '1')
+        self.assertEqual(opts['WOLVRIX_REPCUT_BITMASK_BOUNDARY'], '1')
+
+        off_raw = subprocess.check_output(
+            ['python3', str(flow.ROOT / 'scripts/grhsim32.py'), '--dry-run',
+             '--no-repcut-bitmask-boundary'],
+            cwd=flow.ROOT, text=True)
+        off_opts = json.loads(off_raw)['config']['options']
+        self.assertEqual(off_opts['WOLVRIX_REPCUT_BITMASK_BOUNDARY'], '0')
+
+        tools_bin = Path(__file__).resolve().parents[1] / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        partition = tools_bin / 'grhsim32_partition'
+        if not (frontend.is_file() and init_graph.is_file() and partition.is_file()):
+            return
+        import grhsim32_pgo_probe as pgo_probe
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sv = tdir / 'top.sv'
+            sv.write_text(
+                'module SimTop(input logic clock, input logic reset, input logic [127:0] a, output logic [127:0] y);\n'
+                '  logic [127:0] r0, r1;\n'
+                '  always_ff @(posedge clock) begin\n'
+                '    if (reset) begin r0 <= 0; r1 <= 0; end\n'
+                '    else begin r0 <= a + 128\'d1; r1 <= r0 ^ 128\'h5a5a; end\n'
+                '  end\n'
+                '  assign y = r1;\n'
+                'endmodule\n'
+            )
+            grhb = tdir / 'mem.grhb'
+            ig = tdir / 'ig'
+            subprocess.run([str(frontend), str(grhb), 'SimTop', '--', str(sv)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(init_graph), str(grhb), str(ig), 'clock', '--partitions', '2'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            n_atoms = int((ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            assign_txt = tdir / 'assign.txt'
+            assign_txt.write_text(''.join(f'{i % 2}\n' for i in range(n_atoms)))
+            replay_env = os.environ.copy()
+            replay_env.update({
+                'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH': '1',
+                'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE': '1',
+                'WOLVRIX_REPCUT_INPUT_SUMMARY': '1',
+                'WOLVRIX_REPCUT_DEFER_NEGEDGE': '1',
+                'WOLVRIX_REPCUT_RECEIVER_PULL': '1',
+                'WOLVRIX_REPCUT_BITMASK_BOUNDARY': '1',
+                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
+            })
+            stage1 = tdir / 'stage1'
+            pkg1 = stage1 / 'package'
+            subprocess.run([str(partition), 'replay', str(grhb), str(stage1), '2', str(assign_txt),
+                            '--emit-package', str(pkg1), '--emit-pgo-probe-hooks', '--no-store-json'],
+                           check=True, env=replay_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run(['make', '-C', str(pkg1), '-j4'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertTrue((pkg1 / 'libgrhsim_SimTop.a').is_file())
+            probe_stage = tdir / 'probe_stage'
+            cxx = os.environ.get('CXX', 'g++')
+            pgo_probe.build_pgo_probe_stage(
+                stage1,
+                probe_stage,
+                cxx=cxx,
+                ar='ar',
+                objcopy='objcopy',
+                align_object_fn=lambda *_: None,
+                harness_fn=lambda *_: None,
+                env=os.environ.copy(),
+                jobs=4,
+                num_parts=2,
+                num_buckets=4,
+            )
+            self.assertTrue((probe_stage / 'package/libgrhsim_SimTop.a').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()
