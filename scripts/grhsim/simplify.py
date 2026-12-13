@@ -26,8 +26,8 @@ STATS_LABELS = {
     "-part=emit": ("grhsim-emit-stats", "grhsim-stats/emit"),
 }
 OPTIMIZATION_PASSES = ("fold", "share", "cheapen", "state")
-# Give rewrites from the first sweep one more chance to expose savings across passes.
-MAX_OPTIMIZATION_ROUNDS = 2
+# Bound cross-pass convergence on long pipelines.
+MAX_OPTIMIZATION_ROUNDS = 8
 CHECKPOINT = "simplify.json"
 MODEL = "model.json"
 TIMING = "timing.json"
@@ -154,6 +154,8 @@ def optimization_loop(session, stage_pass, stats_path):
         if not accepted:
             return normalized_stats, iterations, "fixed-point"
     print(f"simplify iteration limit {MAX_OPTIMIZATION_ROUNDS} reached", flush=True)
+    if edits[-1]["accepted"]:
+        stage_pass("fold", args=["-require-dead-operation"], iteration=MAX_OPTIMIZATION_ROUNDS + 1)
     return normalized_stats, iterations, "round-limit"
 
 
