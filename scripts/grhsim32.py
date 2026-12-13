@@ -353,6 +353,8 @@ class Pipeline:
             ('repcut_tsc_timing', 'WOLVRIX_REPCUT_TSC_TIMING'),
             ('repcut_receiver_pull', 'WOLVRIX_REPCUT_RECEIVER_PULL'),
             ('repcut_bitmask_boundary', 'WOLVRIX_REPCUT_BITMASK_BOUNDARY'),
+            ('tzcnt_compute_dispatch', 'WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH'),
+            ('pgo_cold_split', 'WOLVRIX_GRHSIM_PGO_COLD_SPLIT'),
             ('compact_input_changes', 'WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES'),
             ('repcut_replicate_clock_gate', 'WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE'),
             ('repcut_cut_registered_memory_reads', 'WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS'),
@@ -1139,7 +1141,18 @@ class Pipeline:
             replay.append('--emit-pgo-probe-hooks')
         if not self.save_partitioned_json:
             replay.append('--no-store-json')
-        self.run_command(replay, stage / 'replay.log')
+        replay_env = self.env
+        if not emit_pgo_probe_hooks and (
+            self.env.get('WOLVRIX_GRHSIM_PGO_COLD_SPLIT') == '1'
+            or self.env.get('WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH') == '1'
+        ):
+            cand_prof = self.pgo_profile if (self.pgo_profile is not None and self.pgo_profile.is_file()) else (self.out / 'pgo/pgo_profile.bin')
+            if cand_prof.is_file() and not self.env.get('WOLVRIX_GRHSIM_PGO_PROFILE_PATH'):
+                replay_env = dict(self.env, WOLVRIX_GRHSIM_PGO_PROFILE_PATH=str(cand_prof.resolve()))
+        if replay_env is not self.env:
+            self.run_command(replay, stage / 'replay.log', env=replay_env)
+        else:
+            self.run_command(replay, stage / 'replay.log')
         self.compile(stage)
 
     def harness(self, stage):
@@ -1969,6 +1982,10 @@ def main():
                         help='replace sender-push second barrier with receiver-pull + 2-bank published outputs + compact input_changes_')
     parser.add_argument('--repcut-bitmask-boundary', action=argparse.BooleanOptionalAction, default=None,
                         help='use 64-bit bitmask input/output dirty words, active sender mask, branchless seed byte grouping, and in-place prev_in updates on RepCut pull boundaries')
+    parser.add_argument('--tzcnt-compute-dispatch', action=argparse.BooleanOptionalAction, default=None,
+                        help='use tzcnt sparse bit/byte compute supernode dispatch and full-byte dead-writeback elision')
+    parser.add_argument('--pgo-cold-split', action=argparse.BooleanOptionalAction, default=None,
+                        help='place cold compute batches and outlined cold supernode runs into .text.unlikely using Stage-1 PGO profile')
     parser.add_argument('--compact-input-changes', action=argparse.BooleanOptionalAction, default=None,
                         help='pack RepCut unit input_changes_ to 1 byte per port instead of 64-byte strided slots')
     parser.add_argument('--repcut-replicate-clock-gate', action=argparse.BooleanOptionalAction, default=None,

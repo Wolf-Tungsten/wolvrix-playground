@@ -2857,6 +2857,178 @@ class CleanFlowTests(unittest.TestCase):
                 )
                 self.assertTrue(json.loads(out_rep.read_text()).get('pgo_bitmask_boundary'))
 
+    def test_tzcnt_compute_dispatch_and_pgo_cold_split_e2e(self):
+        on_raw = subprocess.check_output(
+            ['python3', str(flow.ROOT / 'scripts/grhsim32.py'), '--dry-run',
+             '--tzcnt-compute-dispatch', '--pgo-cold-split'],
+            cwd=flow.ROOT, text=True)
+        on_opts = json.loads(on_raw)['config']['options']
+        self.assertEqual(on_opts['WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH'], '1')
+        self.assertEqual(on_opts['WOLVRIX_GRHSIM_PGO_COLD_SPLIT'], '1')
+
+        off_raw = subprocess.check_output(
+            ['python3', str(flow.ROOT / 'scripts/grhsim32.py'), '--dry-run',
+             '--no-tzcnt-compute-dispatch', '--no-pgo-cold-split'],
+            cwd=flow.ROOT, text=True)
+        off_opts = json.loads(off_raw)['config']['options']
+        self.assertEqual(off_opts['WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH'], '0')
+        self.assertEqual(off_opts['WOLVRIX_GRHSIM_PGO_COLD_SPLIT'], '0')
+
+        tools_bin = Path(__file__).resolve().parents[1] / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        partition = tools_bin / 'grhsim32_partition'
+        if not (frontend.is_file() and init_graph.is_file() and partition.is_file()):
+            return
+        import grhsim32_pgo_probe as pgo_probe
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sv = tdir / 'top.sv'
+            lines = [
+                'module SimTop(input logic clock, input logic reset,',
+                '              input logic [63:0] hot_in, input logic cold_trig, input logic [63:0] cold_in,',
+                '              output logic [63:0] out_hot, output logic [63:0] out_cold);',
+                '  logic [63:0] hot_r0;',
+                '  logic [63:0] cold_seed = 64\'d0;',
+            ]
+            for i in range(10):
+                lines.append(f'  logic [{33 + i * 3}:0] cold_r{i} = \'0;')
+            lines += [
+                '  always_ff @(posedge clock) if (reset) hot_r0 <= 64\'d0; else hot_r0 <= hot_in + 64\'h9e3779b97f4a7c15;',
+                '  always_ff @(posedge clock) if (cold_trig) cold_seed <= cold_in ^ 64\'hfeedfacecafebeef;',
+            ]
+            for i in range(10):
+                w = 33 + i * 3
+                prev = f'cold_r{(i - 1) % 10}'
+                lines.append(
+                    f'  always_ff @(posedge clock) if (cold_trig) '
+                    f'cold_r{i} <= {w}\'((({prev} + cold_seed[{w-1}:0]) ^ ({prev} >> {(i % 5) + 1})) * {w}\'d{i * 13 + 5} + {w}\'d{i + 11});'
+                )
+            cold_xor = ' ^ '.join(f'64\'(cold_r{i})' for i in range(10))
+            lines.append('  assign out_hot = hot_r0 ^ (hot_in << 1);')
+            lines.append(f'  assign out_cold = {cold_xor};')
+            lines.append('endmodule')
+            sv.write_text('\n'.join(lines) + '\n')
+
+            grhb = tdir / 'mem.grhb'
+            ig = tdir / 'ig'
+            subprocess.run([str(frontend), str(grhb), 'SimTop', '--', str(sv)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(init_graph), str(grhb), str(ig), 'clock', '--partitions', '4'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            n_atoms = int((ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            assign_txt = tdir / 'assign.txt'
+            assign_txt.write_text(''.join(f'{i % 4}\n' for i in range(n_atoms)))
+
+            base_env = os.environ.copy()
+            base_env.update({
+                'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH': '1',
+                'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE': '1',
+                'WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH': '1',
+                'WOLVRIX_REPCUT_INPUT_SUMMARY': '1',
+                'WOLVRIX_REPCUT_DEFER_NEGEDGE': '1',
+                'WOLVRIX_REPCUT_RECEIVER_PULL': '1',
+                'WOLVRIX_REPCUT_BITMASK_BOUNDARY': '1',
+                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
+            })
+            stage1 = tdir / 'stage1'
+            pkg1 = stage1 / 'package'
+            subprocess.run([str(partition), 'replay', str(grhb), str(stage1), '4', str(assign_txt), '0',
+                            '--emit-package', str(pkg1), '--emit-pgo-probe-hooks', '--no-store-json'],
+                           check=True, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run(['make', '-C', str(pkg1), '-j4'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            probe_stage = tdir / 'probe_stage'
+            cxx = os.environ.get('CXX', 'g++')
+            pgo_probe.build_pgo_probe_stage(
+                stage1, probe_stage, cxx=cxx, ar='ar', objcopy='objcopy',
+                align_object_fn=lambda *_: None, harness_fn=lambda *_: None,
+                env=os.environ.copy(), jobs=4, num_parts=4, num_buckets=4,
+            )
+
+            driver_cpp = tdir / 'driver.cpp'
+            driver_cpp.write_text(
+                '#include "grhsim_SimTop.hpp"\n'
+                '#include <cstdio>\n'
+                '#include <cstdint>\n'
+                '#include <cstdlib>\n'
+                'int main(int argc, char **argv) {\n'
+                '    const bool fire_cold = (argc > 1 && std::atoi(argv[1]) != 0);\n'
+                '    GrhSIM_SimTop top;\n'
+                '    top.init();\n'
+                '    top.clock = 0; top.reset = 1; top.hot_in = 0; top.cold_trig = 0; top.cold_in = 0;\n'
+                '    for (int c = 0; c < 4; ++c) { top.clock = 0; top.eval(); top.clock = 1; top.eval(); }\n'
+                '    top.reset = 0;\n'
+                '    std::uint64_t acc = 0;\n'
+                '    for (int c = 0; c < 400; ++c) {\n'
+                '        top.hot_in = static_cast<std::uint64_t>(c) * 1315423911ULL + 7ULL;\n'
+                '        top.cold_trig = (fire_cold && (c % 29 == 13)) ? 1 : 0;\n'
+                '        if (top.cold_trig) top.cold_in = static_cast<std::uint64_t>(c) * 2654435761ULL ^ 0x123456789abcdef0ULL;\n'
+                '        top.clock = 0; top.eval();\n'
+                '        top.clock = 1; top.eval();\n'
+                '        acc = (acc * 1099511628211ULL) ^ (static_cast<std::uint64_t>(top.out_hot) + static_cast<std::uint64_t>(top.out_cold));\n'
+                '    }\n'
+                '    std::printf("%016llx\\n", static_cast<unsigned long long>(acc));\n'
+                '    return 0;\n'
+                '}\n'
+            )
+
+            def build_and_run_driver(pkg_dir: Path, exe_name: str, fire_cold: bool, extra_env=None) -> str:
+                exe = tdir / exe_name
+                subprocess.run(
+                    [cxx, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
+                     f'-I{pkg_dir}', str(driver_cpp), str(pkg_dir / 'libgrhsim_SimTop.a'),
+                     '-pthread', '-o', str(exe)],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                run_env = os.environ.copy()
+                if extra_env:
+                    run_env.update(extra_env)
+                out = subprocess.check_output([str(exe), '1' if fire_cold else '0'], env=run_env, text=True)
+                return out.strip()
+
+            raw_counts = tdir / 'pgo_raw_counts.bin'
+            base_hash_hot = build_and_run_driver(
+                probe_stage / 'package', 'drv_probe', fire_cold=False,
+                extra_env={
+                    'WOLVRIX_PGO_RAW_OUT': str(raw_counts),
+                    'WOLVRIX_PGO_WARMUP_CYCLES': '20',
+                    'WOLVRIX_PGO_SAMPLE_CYCLES': '360',
+                },
+            )
+            self.assertTrue(raw_counts.is_file())
+            manifest = pgo_probe.load_native_pgo_layout(pkg1)
+            prof_bin = tdir / 'pgo_profile.bin'
+            pgo_probe.merge_raw_counts_to_pgo_profile(
+                [{'label': 'hot_only', 'raw_path': raw_counts, 'clean_part_timings': None}],
+                manifest, prof_bin,
+            )
+            self.assertTrue(prof_bin.is_file())
+
+            # Baseline reference checksum WITH cold cones intermittently firing at runtime
+            ref_hash = build_and_run_driver(pkg1, 'drv_base', fire_cold=True)
+            ref_hash_hot = build_and_run_driver(pkg1, 'drv_base_hot', fire_cold=False)
+            self.assertEqual(base_hash_hot, ref_hash_hot)
+
+            # Stage-2 with P4 (--tzcnt-compute-dispatch + --pgo-cold-split + WOLVRIX_GRHSIM_PGO_PROFILE_PATH)
+            p4_env = dict(base_env,
+                          WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH='1',
+                          WOLVRIX_GRHSIM_PGO_COLD_SPLIT='1',
+                          WOLVRIX_GRHSIM_PGO_PROFILE_PATH=str(prof_bin))
+            stage2 = tdir / 'stage2_p4'
+            pkg2 = stage2 / 'package'
+            subprocess.run([str(partition), 'replay', str(grhb), str(stage2), '4', str(assign_txt), '0',
+                            '--emit-package', str(pkg2), '--no-store-json'],
+                           check=True, env=p4_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            sched_texts = '\n'.join(p.read_text() for p in sorted(pkg2.glob('*_sched_*.cpp')))
+            self.assertTrue('__attribute__((cold))' in sched_texts or '__attribute__((noinline, cold))' in sched_texts)
+            subprocess.run(['make', '-C', str(pkg2), '-j4', f'CXX={cxx}'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertIn(b'.text.unlikely', (pkg2 / 'libgrhsim_SimTop.a').read_bytes())
+            p4_hash = build_and_run_driver(pkg2, 'drv_p4', fire_cold=True)
+            self.assertEqual(p4_hash, ref_hash)
+
 
 if __name__ == '__main__':
     unittest.main()
