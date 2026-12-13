@@ -76,6 +76,12 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                 options["skeleton"].append(f"-activity-word-direct-dispatch={activity_word_dispatch}")
             for switch, steps in GENERATION_SWITCHES.items():
                 setting = getattr(args, switch.replace("-", "_"), None)
+                # The pass also handles environment overrides for direct users.
+                # A compiler-only request must reach both planning steps here.
+                if (switch == "elide-perf-counters" and setting is None
+                        and not os.environ.get("GRHSIM_EVENT_ELIDE_PERF_COUNTERS")
+                        and "-DWOLVRIX_GRHSIM_PERF=1" in getattr(args, "cxxflags", "").split()):
+                    setting = 0
                 if setting is not None:
                     for step in steps:
                         options[step].append(f"-{switch}={int(setting)}")
