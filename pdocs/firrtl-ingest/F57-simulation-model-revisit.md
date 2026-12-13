@@ -170,7 +170,7 @@ grh_runtime::fixedPoint(maxFixedPointRounds, diagnostic, [this] {  // 默认上�
 
 | 维度 | `legacy`（默认） | `precise`（可选） |
 | --- | --- | --- |
-| 就地状态写实际改值 | **无条件置 `changed = true`** | 仅在以下任一条件成立时置 `changed = true`：① 唤醒目标中存在**后向位**（目标槽 `<= 写者槽`）且发生 **0→1 跳变**（`(mask & backward & ~previous) != 0`）；② 该状态被 `Event` 锥读取（`eventResample`）；③ 存在可被数据逻辑观察的事件脉冲（`observableEventPulses`） |
+| 就地状态写实际改值 | **无条件置 `changed = true`** | 仅在以下任一条件成立时置 `changed = true`：① 唤醒目标中存在**后向位**（目标槽 `<= 写者槽`）且发生 **0→1 跳变**（`(mask & backward & ~previous) != 0`）；② 该状态被 `Event` 锥读取（`eventResample`）；③ 存在被数据逻辑直接读取的边沿检测信号（`observableEventPulses`） |
 | 组合/调用边界值变化 | 不直接置 `changed`（组合节点仅前向传播；若有后向边在无环约束下仅来自固定点或状态写） | 若该边界值被 `Event` 锥读取且定义在 `Event` 锥外（`value.eventResample`），或存在后向目标 0→1 跳变，置 `changed = true` |
 | 带门副作用调用重新激活 | 仅 `setActive(self)`，不直接置 `changed` | 当 `!observableEventPulses` 时，自身位视作后向位经 `activateBackward` 判定（因执行前刚清位，0→1 跳变为真，会触发续轮；若 `observableEventPulses` 为真则仅置位） |
 | NBA 写实际改值 | **无条件置 `changed = true`** | **无条件置 `changed = true`** |
@@ -269,7 +269,7 @@ $$\text{sn\_event}(N) = \begin{cases} S(N), & \text{if } S(N) \neq \varnothing \
 
 - **边界值变化**：唤醒值读者超节点。
 - **状态写口 `W`**（幂等）：仅在 `en == 1 && next != S` 实际改变 `S` 时，唤醒 **`S` 的全部读者超节点（含包含 `S` 读口的任何超节点）** 以及 **`S` 的其他写超节点**（`readers(S) | (writers(S) \ {self})`）。所有写口（包括标量全写、掩码写、数组部分写）在自身操作数不变且无其他写口改 `S` 时均严格幂等，因此**写口本身从不 self-reactivate**；若 `q <= q + 1` 的读口与写口恰在同一超节点内，该节点被置位是因为它属于 `readers(S)`（通过读口）。
-- **带事件调用 `C`**（非幂等）：在 `en == 1` 实际执行时视作改变了外部世界 `World`，因此唤醒 `C` 自己（`setActive(self)`，reactivate；若带返回值且返回值变化，额外唤醒返回值读者）。当上次执行发现 `en == 0` 且此后输入未变时，`active` 保持 `0` 精确跳过——香山基线共有 7,950 个带事件调用（6,920 `fatal` + 880 `write` + ~150 DPI），此机制可零开销跳过其中约 7,800 个常年 `en == 0` 的断言与打印。
+- **带事件调用 `C`**（非幂等）：在 `en == 1` 实际执行时视作改变了外部世界 `World`，因此唤醒 `C` 自己（`setActive(self)`，reactivate；若带返回值且返回值变化，额外唤醒返回值读者）。当上次执行发现 `en == 0` 且此后输入未变时，`active` 保持 `0` 精确跳过——香山基线共有 7,950 个带事件调用（6,920 条断言终止任务 + 880 条打印任务 + ~150 个 DPI），此机制可零开销跳过其中约 7,800 个常年 `en == 0` 的断言与打印。
 - **采样类系统函数**（`$time` / `$random` 等）：视作读取隐式输入“当前 `eval()` 步数”，每次 `eval()` 由 `p_input()` 唤醒 `active`（节点内凭 `epoch` 防同次 `eval()` 多轮重复采样）。
 
 ### 7.3 三条极简合法性约束
@@ -342,13 +342,13 @@ eval():
     p_delayed_effects()                   // 执行延迟副作用（monitor 与 strobe）
 ```
 
-*(注：若手工检查点把边沿脉冲直接当作普通数据读取，即 `observableEventPulses`，则在 `p_nba` 后追加 `if has_event: need_event = true` 以在下一轮归零脉冲。)*
+*(注：若手工检查点把边沿检测信号直接当作普通数据读取，即 `observableEventPulses`，则在 `p_nba` 后追加 `if has_event: need_event = true` 以在下一轮归零边沿信号。)*
 
 **精确续轮条件说明：**
 由上述循环可见，本轮结束时**仅当以下任一条件成立才进入下一轮**：
 1. **`need_event == true`**：被 `Event` 锥读取的状态或边界值发生改变，需要下一轮重跑 `p_event()` 以捕获派生时钟或内部复位边沿；
 2. **`again == true`**：存在 **`sn_event(N) = ⊤`** 的超节点其 `active` 发生后向 0→1 置位（或被 `p_nba()` 置位）。因为数据边与效果序边均为前向，这只能由状态写口改值唤醒更早的 `sn_event = ⊤` 读者/写者引起，具体只对应三类 RTL 场景：① 寄存器驱动电平锁存器（`latchWritePort`）；② 寄存器驱动无边沿副作用调用（如 `always_comb` 的 `$display`/DPI）；③ 寄存器经 Compute 中保留的组合节点喂给 `Event` 锥；
-3. **`observableEventPulses`（仅手工检查点）**：存在被数据逻辑直接当作普通值读取的边沿脉冲，需要下一轮归零。
+3. **`observableEventPulses`（仅手工检查点）**：存在被数据逻辑直接当作普通值读取的边沿检测信号，需要下一轮归零。
 
 > **为什么普通同步状态写与带边沿调用的 reactivate 都不再触发 Round 1？**
 > - 在 `sn_event` 继承下，读状态 `q` 的组合超节点带着 `sn_event = {posedge clk}`。当写口在 Round 0 写完 `q_new` 并后向置位其读者 `active = 1` 时，若没有 `Event` 锥变化，下一轮 `has_event == false`，这些读者根本不会执行。因此轮尾直接收敛退出，`active = 1` 保留到下一个上升沿消费；顶层组合输出由收敛后的 `p_output()` 基于 `q_new` 发布，对外 100% 保持 Verilog `eval()` 时序。

@@ -150,6 +150,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                             split_activity_min_members=split_activity_min_members))
                         if semantic_ownership_output is not None:
                             args.append(f"-semantic-ownership-output={semantic_ownership_output.resolve()}")
+                        if event_two_layer and duplicate_epsilon is not None:
+                            args.append(f"-epsilon={duplicate_epsilon}")
                         if same_source_adjacent:
                             args.append("-same-source-adjacent")
                         if topo_min_cut:
@@ -389,7 +391,8 @@ def main():
         if name == "run":
             command.add_argument("--input", type=Path, required=True)
             command.add_argument("--duplicate-epsilon", type=float,
-                                 help="copy budget as a fraction of the pre-duplication graph operation count")
+                                 help="copy budget as a fraction of original graph size (emission size for "
+                                      "zero-sample event-two-layer, operation count for legacy duplication)")
             command.add_argument("--duplicate-decisions", action="store_true", default=None)
             command.add_argument("--activity-driven-outputs", type=int, choices=(0, 1))
             command.add_argument("--structure-output", type=Path)

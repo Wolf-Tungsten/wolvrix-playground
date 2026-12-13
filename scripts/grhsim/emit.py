@@ -84,6 +84,7 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                 options["shape"].append(f"-round-continuation={round_continuation}")
             dispatch = getattr(args, "dispatch", None)
             if dispatch is not None:
+                options["shape"].append(f"-dispatch={dispatch}")
                 options["skeleton"].append(f"-dispatch={dispatch}")
             for name in (STEPS[:3] if verify_only else STEPS):
                 if name == "stats":
@@ -634,7 +635,7 @@ def main():
     parser.add_argument("--max-tu-functions", type=int, default=32,
                         help="limit functions or activity tables per translation unit in the skeleton plan")
     parser.add_argument("--max-eval-rounds", type=int, default=256)
-    parser.add_argument("--dispatch", choices=("switch", "straight"),
+    parser.add_argument("--dispatch", choices=("switch", "straight", "gsim-byte"),
                         help="event-staged activity-word dispatch (default: switch)")
     parser.add_argument("--round-continuation", choices=("legacy", "precise"),
                         help="event-staged continuation rule (default: legacy)")
