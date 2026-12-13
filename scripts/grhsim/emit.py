@@ -62,6 +62,10 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
                              f"-max-eval-rounds={args.max_eval_rounds}"],
                 "emit": [f"-output={model_dir}"],
             }
+            for budget in ("gsim-byte-node-budget", "gsim-byte-batch-budget"):
+                value = getattr(args, budget.replace("-", "_"), None)
+                if value is not None:
+                    options["skeleton"].append(f"-{budget}={value}")
             segment_max_ops = getattr(args, "segment_max_ops", None)
             if segment_max_ops is not None:
                 options["shape"].append(f"-segment-max-ops={segment_max_ops}")
@@ -641,6 +645,8 @@ def main():
     parser.add_argument("--max-tu-functions", type=int, default=32,
                         help="limit functions or activity tables per translation unit in the skeleton plan")
     parser.add_argument("--max-eval-rounds", type=int, default=256)
+    parser.add_argument("--gsim-byte-node-budget", type=int, default=32 * 1024)
+    parser.add_argument("--gsim-byte-batch-budget", type=int, default=64 * 1024)
     parser.add_argument("--dispatch", choices=("switch", "straight", "gsim-byte"),
                         help="event-staged activity-word dispatch (default: switch)")
     parser.add_argument("--round-continuation", choices=("legacy", "precise"),
@@ -687,6 +693,7 @@ def main():
     if getattr(args, "semantic_ownership_output", None) is not None and (not event_two_layer or args.from_partition):
         parser.error("--semantic-ownership-output requires partitioning in event-two-layer mode")
     for name in ("threads", "capacity", "max_function_ops", "max_tu_functions",
+                 "gsim_byte_node_budget", "gsim_byte_batch_budget",
                  "max_eval_rounds", "compile_jobs", "case_jobs"):
         if getattr(args, name, 1) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")

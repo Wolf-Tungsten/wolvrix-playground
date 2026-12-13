@@ -265,7 +265,10 @@ def variable_names(root, sources, xs_options):
         if name.startswith("GRHSIM_")
     )
 
-    paths = [root / f"{TRANSFORM}/grhsim-emit/skeleton.cpp",
+    paths = [root / f"{TRANSFORM}/grhsim-simplify/passes.cpp",
+             root / f"{TRANSFORM}/grhsim-partition/duplicate.cpp",
+             root / f"{TRANSFORM}/grhsim-partition/effect-census-aggregation.cpp",
+             root / f"{TRANSFORM}/grhsim-emit/skeleton.cpp",
              *sorted((root / "wolvrix/lib/emit/grhsim-emit").glob("*.[ch]pp"))]
     for path in paths:
         source = without_cpp_comments(path.read_text(encoding="utf-8"))
