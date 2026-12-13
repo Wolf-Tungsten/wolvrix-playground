@@ -101,3 +101,15 @@ R00 的 13,204,882 条整机静态指令差额中，**10,634,654 条（80.5%）�
 | 静态指令／GSIM | 2.349× | 2.220× | — |
 
 后续先验证无统计构建的整机正确性与动态指令，再把 ROB 帧传递和 RAT 式跨箱发布分别做固定分图消融。静态体积若另有独立目标，可单测状态转储的代码体积；初始化需保留其行为。R01 未用消融版重跑 CoreMark 性能。模块与整机复现目标见 [R01 Make 入口](../../ptmp/firrtl-ingest/F60/rounds/R01/work.mk)。
+
+## R03 错拍定位与修复
+
+R03 的第一版读口实验在提交 14,230 看到 6 拍延迟。逐拍对照把真正的错误定位到了 StoreQueue 的向量部分匹配 CAM，而不是寄存器更新本身：第 20,248 拍，两版查询地址都是 `0x80003ad0`，StoreQueue 第 48 项都是 `0x80003960`。两地址的 cache line 不同，因此 `vaddrModule.forwardMmask[2][48]` 必须为 0；候选机器码却把它算成了 1。错误位进入 `needForward` 后，在第 20,309 拍置位 16 个字节通道的 `needCheck0Reg`，之后让 LoadUnit_2 选错转发项，`ld` 从第 20,315 拍推迟到第 20,321 拍。
+
+根因是 56 个一位比较结果平铺为一个 `concat`。Clang 22.1.2 在 `-O3 -march=native` 下把长位运算序列做 SLP 向量化，生成了错误的比较掩码。单独抽出同一个 StoreQueue 计算箱，以逐项 C++ 比较作参考，10,113 组定向与随机输入中，原机器码有 1,059 组不匹配；关闭 SLP 向量化或使用 `-O0` 时全部匹配。
+
+修复对 33–64 位、实参数均为一位的无形状 `Logic concat` 分组：每最多 16 个比较位先在较窄的无符号暂存值中组装，再按偏移合并。`native-wide-concat` 回归增加了 64 个独立等值比较及 33、48、56、64 位输出；R04 的 47 个完整生成模型对照通过。RAT 三项仍能合用：静态指令从 117,045 降至 114,634（−2.06%），静态分支从 11,069 降至 8,500（−23.21%）。[逐拍探针与 10,113 组回放](../../ptmp/firrtl-ingest/F60/rounds/R04) · [新增拼接回归通过记录](../../ptmp/firrtl-ingest/F60/rounds/R04/emit-reference.log)
+
+修复版 SimTop 完整通过 NEMU Difftest：提交 72,349 条、UART 观测 35 条，终点 `[73580, 49996, 50001, "0x80001312"]`。相对 F59 R05 `gsim-byte`，静态指令从 22,996,245 降至 22,796,792（−0.87%），静态分支从 2,130,612 降至 1,977,529（−7.18%）。同一 CPU 2、ASLR 关闭、无跟踪的单次配对中，候选墙钟 123.02 秒，基线 125.01 秒；退休指令反而增加 4.32%，退休分支减少 0.17%。[整机轨迹](../../ptmp/firrtl-ingest/F60/rounds/R04/simtop/gsim-byte-k15/trace/correctness-comparison.json) · [整机静态计数](../../ptmp/firrtl-ingest/F60/rounds/R04/simtop-static.json) · [动态配对记录](../../ptmp/firrtl-ingest/F60/rounds/R04/perf/summary.json)
+
+状态读优化也保留：全图化简不合并独立 `registerReadArrayPort` 定义；分箱可在下标为合法常量、结果为不超过 64 位单叶等受限条件下复制读口，并重建读旧值先于同状态写的顺序。RAT 的 `spec_table[5]` 因此由更新和快照各自在自己的箱读取，不需要跨箱旧值槽。R04 的 simplify、partition、partition interpreter 三项 CTest 及规则表检查全部通过。[修复版 RAT 读口归属](../../ptmp/firrtl-ingest/F60/rounds/R04/rat/old-slot.json) · [完整测试日志](../../ptmp/firrtl-ingest/F60/rounds/R04/test.log) · [规则检查](../../ptmp/firrtl-ingest/F60/rounds/R04/rules.log)
