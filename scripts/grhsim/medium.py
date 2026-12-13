@@ -28,8 +28,11 @@ def run(args):
         elif args.route == "r04":
             with emit.measure_staged_generation(row, output, started, cpu):
                 first, second = output / "simplify", output / "partition"
-                simplify.run_simplify(source, TOP, first, args.threads, project_two_state=True)
-                partition.run_partition(first / simplify.CHECKPOINT, TOP, second, args.threads, args.capacity, in_memory=False)
+                is_checkpoint = source.suffix.lower() == ".json"
+                simplify.run_simplify(source, TOP, first, args.threads, project_two_state=True,
+                                      keep_declared_symbols=is_checkpoint)
+                partition.run_partition(first / simplify.CHECKPOINT, TOP, second, args.threads, args.capacity,
+                                        in_memory=False, keep_declared_symbols=is_checkpoint)
                 model.mkdir(exist_ok=True)
                 emit.run_emit(second / partition.CHECKPOINT, TOP, output, model, args)
         else:

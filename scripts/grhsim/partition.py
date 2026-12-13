@@ -69,7 +69,7 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=(), input_stats_args=(),
                verify_events=False, verify_events_diagnostic_limit=None, legacy_verifier_report=None,
-               semantic_ownership_output=None):
+               semantic_ownership_output=None, keep_declared_symbols=True):
     event_two_layer = partition_mode == EVENT_TWO_LAYER_MODE
     if event_contract is None:
         setting = os.environ.get("GRHSIM_EVENT_CONTRACT", "")
@@ -122,7 +122,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                     guide_args.append(f"-source={guide_source}")
                 if sample_prefix:
                     guide_args.append(f"-sample-signatures={Path(sample_prefix).resolve()}")
-                simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args)
+                simplify.run_pass(session, guide_passes, "grhsim-guide", simplify.DESIGN, 1, guide_args,
+                                  keep_declared_symbols=keep_declared_symbols)
             stage_wall, stage_cpu = time.perf_counter(), time.process_time()
             try:
                 for name in selected_steps:
@@ -175,14 +176,17 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                         args.extend(stats_args)
                     if name == "verify-events":
                         verify_event_schedule(session, passes, top, threads, verify_events_diagnostic_limit,
-                                              in_memory=in_memory, checkpoint=work / CHECKPOINT if checkpoint else None)
+                                              in_memory=in_memory, keep_declared_symbols=keep_declared_symbols,
+                                              checkpoint=work / CHECKPOINT if checkpoint else None)
                     else:
-                        simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args)
+                        simplify.run_pass(session, passes, pass_name, simplify.DESIGN, threads, args,
+                                          keep_declared_symbols=keep_declared_symbols)
                     if name == "cones" and input_stats_args:
                         simplify.run_pass(session, passes, simplify.STATS_PASS, simplify.DESIGN, threads,
                                           [f"-top={top}", f"-threads={threads}",
                                            *(["-in-memory"] if in_memory else []),
-                                           "-part=partition", *input_stats_args])
+                                           "-part=partition", *input_stats_args],
+                                          keep_declared_symbols=keep_declared_symbols)
                     if name == "duplicate" and duplicate_decisions:
                         (work / DUPLICATE_DECISIONS).replace(output / DUPLICATE_DECISIONS)
             finally:
@@ -208,19 +212,20 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
     return timing
 
 
-def verifier_diagnostics(session, name, args):
+def verifier_diagnostics(session, name, args, keep_declared_symbols=True):
     print_level = session.diagnostics_print_min_level
     raise_level = session.diagnostics_raise_min_level
     session.diagnostics_print_min_level = "none"
     session.diagnostics_raise_min_level = "none"
     try:
-        return session.run_pass(name, design=simplify.DESIGN, args=args)
+        return session.run_pass(name, design=simplify.DESIGN, args=args, keep_declared_symbols=keep_declared_symbols)
     finally:
         session.diagnostics_print_min_level = print_level
         session.diagnostics_raise_min_level = raise_level
 
 
-def verify_event_schedule(session, steps, top, threads, diagnostic_limit, *, in_memory=False, checkpoint=None):
+def verify_event_schedule(session, steps, top, threads, diagnostic_limit, *, in_memory=False, checkpoint=None,
+                          keep_declared_symbols=True):
     name = "grhsim-partition-verify-events"
     args = [f"-top={top}", f"-threads={threads}"]
     if in_memory:
@@ -231,7 +236,7 @@ def verify_event_schedule(session, steps, top, threads, diagnostic_limit, *, in_
         args.append(f"-diagnostic-limit={diagnostic_limit}")
 
     def check():
-        for diagnostic in verifier_diagnostics(session, name, args):
+        for diagnostic in verifier_diagnostics(session, name, args, keep_declared_symbols):
             print(diagnostic["text"], file=sys.stderr)
         sys.stderr.flush()
         simplify.require_success(session, name)

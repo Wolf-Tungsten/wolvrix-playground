@@ -80,9 +80,9 @@ def measure(steps, name, threads, action, *, report_name=None, **details):
         print(f"{name} {wall:.6f}s wall {cpu:.6f}s CPU {rss} KiB RSS", flush=True)
 
 
-def run_pass(session, steps, name, design, threads, args, **details):
+def run_pass(session, steps, name, design, threads, args, *, keep_declared_symbols=True, **details):
     def action():
-        diagnostics = session.run_pass(name, design=design, args=args)
+        diagnostics = session.run_pass(name, design=design, args=args, keep_declared_symbols=keep_declared_symbols)
         prefixes = {"grhsim-partition-order": ("partition ",),
                     "grhsim-partition-merge": ("partition same activity", "partition activity split",
                                                "partition split shared", "partition expression capacity"),
@@ -167,7 +167,7 @@ def elapsed_metrics(steps, wall_start, cpu_start, threads):
 
 
 def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=None, project_two_state=False,
-               flat_output=None, session=None, checkpoint=True):
+               flat_output=None, session=None, checkpoint=True, keep_declared_symbols=True):
     source = source.resolve()
     output.mkdir(parents=True, exist_ok=True)
     prefix_steps = []
@@ -197,7 +197,7 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
             if not is_checkpoint:
                 run_pass(session, prefix_steps, "xmr-resolve", DESIGN, 1, [])
                 run_pass(session, prefix_steps, "hier-flatten", DESIGN, threads,
-                         [f"-threads={threads}", "-sym-protect=hierarchy"])
+                         [f"-threads={threads}", "-sym-protect=stateful"])
             top = session.graph_metadata(design=DESIGN, top=top)["symbol"]
             timing["top"] = top
             if flat_output is not None:
@@ -217,7 +217,8 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
                 if name == "stats":
                     pass_name = STATS_PASS
                     args = ["-part=simplify", *args]
-                run_pass(session, passes, pass_name, DESIGN, threads, [*stage_args, *args], **details)
+                run_pass(session, passes, pass_name, DESIGN, threads, [*stage_args, *args],
+                         keep_declared_symbols=keep_declared_symbols, **details)
 
             checkpoint_path = work / CHECKPOINT
             stats = work / MODEL
@@ -231,7 +232,8 @@ def run_simplify(source, top, output, threads, *, frontend=None, ingest_threads=
                 timing["optimization_iterations"] = iterations
                 timing["optimization_stop_reason"] = stop_reason
                 # Keep decoder annotations in the verified simplify checkpoint.
-                run_pass(session, passes, DECODE_PASS, DESIGN, threads, stage_args)
+                run_pass(session, passes, DECODE_PASS, DESIGN, threads, stage_args,
+                         keep_declared_symbols=keep_declared_symbols)
                 stage_pass("verify", args=[f"-checkpoint={checkpoint_path}"] if checkpoint else [])
                 stage_pass("stats", args=[f"-model-output={stats}"], role="final")
             finally:

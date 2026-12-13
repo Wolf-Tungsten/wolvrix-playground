@@ -141,12 +141,13 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
         provenance_passes = []
         if session is not None:
             first, second = output / "simplify", output / "partition"
+            is_checkpoint = frontend is None and source.suffix.lower() == ".json"
             result = simplify.run_simplify(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
                                        project_two_state=True, flat_output=flat_output,
-                                       session=session, checkpoint=checkpoints)
+                                       session=session, checkpoint=checkpoints, keep_declared_symbols=is_checkpoint)
             top = result["top"]
             second_result = partition.run_partition(source, top, second, args.threads, args.capacity,
-                              session=session, checkpoint=checkpoints,
+                              session=session, checkpoint=checkpoints, keep_declared_symbols=is_checkpoint,
                               fixed_cost=getattr(args, "fixed_cost", 0),
                               boundary_cost=getattr(args, "boundary_cost", None),
                               partition_mode=getattr(args, "partition_mode", None),
