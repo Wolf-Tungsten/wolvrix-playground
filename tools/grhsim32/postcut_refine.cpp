@@ -42,7 +42,7 @@ inline RefineLimits defaultRefineLimitsForModel(const ModelData &m)
     RefineLimits lim;
     if (m.pgoCalibrated)
     {
-        lim.maxPasses = 8;
+        lim.maxPasses = 14;
         // Close the [33..999] slice-granularity dead zone below kMinContractClusterAtoms (1000) in reweight-hgr
         // so cohesive medium-sized register arrays/queues can relocate cleanly out of overloaded partitions.
         lim.maxSlice = 1000;
@@ -1457,21 +1457,38 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
         const uint32_t wl = std::min<uint32_t>(nWl - 1u, objParams.pgoBucketWorkload[b]);
         wlWeightSum[wl] += std::max(0.0, objParams.pgoBucketWeights[b]);
     }
+    double sumStaticAll = 0.0;
+    double sumLoadAll = 0.0;
     for (uint32_t p = 0; p < kMaxParts; ++p)
     {
+        sumStaticAll += static_cast<double>(sum.parts[p].staticFull);
+        sumLoadAll += (ps.load0[p] + ps.load1[p]);
+    }
+    const double meanStaticAll = sumStaticAll / static_cast<double>(kMaxParts);
+    const double meanLoadAll = sumLoadAll / static_cast<double>(kMaxParts);
+    const double loadPerSf = (meanStaticAll > 1.0 && meanLoadAll > 1.0)
+        ? (meanLoadAll / meanStaticAll)
+        : 0.25;
+    for (uint32_t p = 0; p < kMaxParts; ++p)
+    {
+        const double sf = static_cast<double>(sum.parts[p].staticFull);
         partLoad[p] = ps.load0[p] + ps.load1[p];
         double worstLoad = partLoad[p];
         if (hasBuckets)
         {
             const auto &pm = sum.parts[p];
-            const double sf = static_cast<double>(pm.staticFull);
             const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
             const double staticFloor = objParams.alphaRaw * sf
+                                     + pgoBundledRecvOverflowHinge(pm.bundledRecvWords,
+                                                                   meanStaticAll,
+                                                                   objParams.pgoBitmaskBoundary)
                                      + objParams.bankedRowOps * static_cast<double>(pm.banked)
+                                     + pgoBankedOverflowHinge(pm.banked, meanStaticAll)
                                      + objParams.gammaDpic * dpicBits
                                      + objParams.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
-                                     + objParams.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
-                                                                     + 0.20 * static_cast<double>(pm.unbundledRecvWords));
+                                     + objParams.pgoRecvCommScale * pgoStaticRecvBasis(pm.bundledRecvWords,
+                                                                                       pm.unbundledRecvWords,
+                                                                                       objParams.pgoBitmaskBoundary);
             std::array<double, kMaxPgoBuckets> wlAcc{};
             for (uint32_t b = 0; b < nBuck; ++b)
             {
@@ -1492,11 +1509,18 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
                 if (wlWeightSum[wl] > 1e-9)
                     worstLoad = std::max(worstLoad, wlAcc[wl] / wlWeightSum[wl]);
             }
+            partLoad[p] = 0.50 * partLoad[p] + 0.50 * worstLoad;
         }
-        // Host lane shares its physical core with the driver / NEMU DiffTest thread:
-        // discount the PGO static regularizer floor (alphaRaw + lambda * staticPrior) embedded in worstLoad
-        // so host_lane receives the lowest true runtime active CPU load rather than a compact hot partition.
-        hostScore[p] = worstLoad - (m.pgoCalibrated ? (0.020 * static_cast<double>(sum.parts[p].staticFull)) : 0.0);
+        // Host lane shares its physical core (L1I/L2 + execution units) with the driver / NEMU DiffTest thread:
+        // avoid stateful C++ DPI CModels (BPU/RAT tables thrash L1/L2 alongside NEMU) and giant .text monsters,
+        // while keeping mild static preference so host_lane picks a genuinely light and cache-friendly worker.
+        const double pureDynWorstLoad = worstLoad - objParams.alphaRaw * sf;
+        const double dpicHostPen =
+            2.0 * static_cast<double>(sum.parts[p].dpicOperandBits + sum.parts[p].dpicResultBits) +
+            400.0 * static_cast<double>(sum.parts[p].dpicCalls);
+        const double sfHostPen =
+            loadPerSf * (0.04 * sf + 0.25 * std::max(0.0, sf - 1.50 * meanStaticAll));
+        hostScore[p] = pureDynWorstLoad + (m.pgoCalibrated ? (sfHostPen + dpicHostPen) : 0.0);
     }
 
     // Resolve inferred owners identically to evaluateFull
@@ -1585,7 +1609,7 @@ CcxClusterResult clusterPartitionsForCcx(const ModelData &m,
     for (uint32_t p = 0; p < kMaxParts; ++p) totalPartLoad += partLoad[p];
     const double meanCcxLoad = totalPartLoad / static_cast<double>(groups);
     const double balScale = (meanCcxLoad > 1e-9 && totalOpt > 0.0)
-                                ? (4.0 * totalOpt / (meanCcxLoad * meanCcxLoad))
+                                ? (16.0 * totalOpt / (meanCcxLoad * meanCcxLoad))
                                 : 0.0;
     auto evalObj = [&](const std::array<uint32_t, kMaxParts> &grp, std::vector<double> &ccxL) -> double {
         ccxL.assign(groups, 0.0);
@@ -2203,6 +2227,16 @@ int runSelfTest()
             const auto resHost = clusterPartitionsForCcx(mHost, assignCcx, /*groups=*/4u, /*hostLane=*/9u);
             if (resHost.newToOld[9] != 14u || resHost.hostLaneOrigPart != 14u)
                 throw std::runtime_error("self-test cluster-ccx hostLane failed to avoid workload-spiking giant-static partition");
+
+            // Self-test #5d: Even when a giant-static partition (staticFull=40000) has slightly lower dynamic
+            // worstLoad (290) than a compact partition (staticFull=300, worstLoad=300), hostLane MUST avoid
+            // placing the giant .text monster on the host/DiffTest core.
+            mHost.demandFixedExp0[23] = 290ULL * 64ULL;
+            mHost.demandBucketExp0[23 * 2 + 0] = 290u * 64u;
+            mHost.demandBucketExp0[23 * 2 + 1] = 290u * 64u;
+            const auto resHost2 = clusterPartitionsForCcx(mHost, assignCcx, /*groups=*/4u, /*hostLane=*/9u);
+            if (resHost2.newToOld[9] != 14u || resHost2.hostLaneOrigPart != 14u)
+                throw std::runtime_error("self-test cluster-ccx hostLane selected giant-static monster over compact light partition");
         }
 
         // Verify computeBundledExposureFast matches legacy buildCommunicationEvaluator bit-for-bit
@@ -2376,13 +2410,14 @@ void runSingleRefineTask(const ModelData &m,
         std::llround(static_cast<double>(beforeSum.bundledTotalWords) * (1.0 + lim.commSlackPct / 100.0)));
     const uint64_t maxActiveCommWordUnits = static_cast<uint64_t>(
         std::llround(static_cast<double>(beforeSum.activeTotalWordUnits) * (1.0 + lim.activeCommSlackPct / 100.0)));
-    uint64_t baseMaxSent = 0, baseMaxRecv = 0, baseMaxStatic = 0;
+    uint64_t baseMaxSent = 0, baseMaxRecv = 0, baseMaxStatic = 0, baseSumStatic = 0;
     std::vector<uint64_t> ordInitStatic, ordInitBundledPort;
     for (uint32_t p = isolated; p < kMaxParts; ++p)
     {
         baseMaxSent = std::max(baseMaxSent, beforeSum.parts[p].unbundledSentWords);
         baseMaxRecv = std::max(baseMaxRecv, beforeSum.parts[p].unbundledRecvWords);
         baseMaxStatic = std::max(baseMaxStatic, beforeSum.parts[p].staticFull);
+        baseSumStatic += beforeSum.parts[p].staticFull;
         ordInitStatic.push_back(beforeSum.parts[p].staticFull);
         ordInitBundledPort.push_back(beforeSum.parts[p].bundledSentWords + beforeSum.parts[p].bundledRecvWords);
     }
@@ -2395,6 +2430,13 @@ void runSingleRefineTask(const ModelData &m,
         std::llround(static_cast<double>(baseMaxRecv) * (1.0 + lim.endCapSlackPct / 100.0)));
     const uint64_t capStatic = static_cast<uint64_t>(
         std::llround(static_cast<double>(baseMaxStatic) * (1.0 + lim.staticCapSlackPct / 100.0)));
+    const bool enforceTotalStaticCap =
+        m.pgoCalibrated && !ordInitStatic.empty() &&
+        (static_cast<double>(baseSumStatic) / static_cast<double>(ordInitStatic.size()) >= 50000.0);
+    // Allow +2.5% transient total-static headroom during hill-climbing so valley load-balancing moves
+    // can split shared cones before coalescing moves re-compact total static work, while guarding
+    // against runaway cone replication.
+    const uint64_t maxTotalOrdStatic = baseSumStatic + (baseSumStatic / 40ULL);
 
     const uint32_t ordCount = kMaxParts - isolated;
     const double initMean = beforePs.sumAll / std::max<uint32_t>(1u, ordCount);
@@ -2542,17 +2584,31 @@ void runSingleRefineTask(const ModelData &m,
         constexpr double kExpScale = 64.0;
         constexpr double kFlipScale = static_cast<double>(kFlipRateScale);
         const auto &parts = ref.summary().parts;
+        double ordMeanSf = 0.0;
+        if (ordN >= 16u)
+        {
+            double sSf = 0.0;
+            for (uint32_t p = isolated; p < kMaxParts; ++p)
+                sSf += static_cast<double>(parts[p].staticFull);
+            ordMeanSf = sSf / static_cast<double>(ordN);
+        }
         std::array<double, kMaxParts> staticFloor{};
         for (uint32_t p = isolated; p < kMaxParts; ++p)
         {
             const auto &pm = parts[p];
+            const double sf = static_cast<double>(pm.staticFull);
             const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
-            staticFloor[p] = objParams.alphaRaw * static_cast<double>(pm.staticFull)
+            staticFloor[p] = objParams.alphaRaw * sf
+                           + pgoBundledRecvOverflowHinge(pm.bundledRecvWords,
+                                                         ordMeanSf,
+                                                         objParams.pgoBitmaskBoundary)
                            + objParams.bankedRowOps * static_cast<double>(pm.banked)
+                           + pgoBankedOverflowHinge(pm.banked, ordMeanSf)
                            + objParams.gammaDpic * dpicBits
                            + objParams.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
-                           + objParams.pgoRecvCommScale * (1.8 * static_cast<double>(pm.bundledRecvWords)
-                                                           + 0.20 * static_cast<double>(pm.unbundledRecvWords));
+                           + objParams.pgoRecvCommScale * pgoStaticRecvBasis(pm.bundledRecvWords,
+                                                                             pm.unbundledRecvWords,
+                                                                             objParams.pgoBitmaskBoundary);
         }
 
         const uint32_t nWl = std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, objParams.pgoWorkloadCount));
@@ -2979,10 +3035,17 @@ void runSingleRefineTask(const ModelData &m,
                     !m.pgoCalibrated || (sAfter.activeTotalWordUnits <= maxActiveCommWordUnits);
                 const bool negCutOk =
                     !objParams.fusedBarrier || (sAfter.negCutPairs <= curNegCutPairs);
+                uint64_t candTotalOrdStatic = 0;
+                if (enforceTotalStaticCap)
+                {
+                    for (uint32_t p = isolated; p < kMaxParts; ++p)
+                        candTotalOrdStatic += sAfter.parts[p].staticFull;
+                }
                 const bool withinCaps =
                     (isCoalesce || isValley[dst] != 0) &&
                     activeCommOk &&
                     negCutOk &&
+                    (!enforceTotalStaticCap || candTotalOrdStatic <= maxTotalOrdStatic) &&
                     (sAfter.unbundledTotalWords <= maxTotalCommWords) &&
                     (sAfter.bundledTotalWords <= maxBundledCommWords) &&
                     (pSrcA.unbundledSentWords <= capSent) &&
@@ -2997,9 +3060,11 @@ void runSingleRefineTask(const ModelData &m,
                         sAfter.parts, sAfter.bundledTotalWords, isolated, objParams,
                         sAfter.activeTotalWordUnits, sAfter.negCutPairs);
                     const double dstComb = candPs.load0[dst] + candPs.load1[dst];
+                    const double tightValleyCap = std::min(bucketScalarCeiling, 1.050 * curMean);
+                    const double tightCoalesceCap = std::max(1.035 * curMean, curPs.maxCombined - 1e-6);
                     const bool envAndPeakOk = bucketMode
                         ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
-                           (isCoalesce || dstComb <= bucketScalarCeiling))
+                           dstComb <= (isCoalesce ? tightCoalesceCap : tightValleyCap))
                         : (objParams.fusedBarrier
                             ? (candPs.envCombined <= curPs.envCombined + 1e-6 &&
                                dstComb < curPs.maxCombined &&
@@ -3312,7 +3377,13 @@ int main(int argc, char **argv)
                         ? (100.0 * ccxRes.intraActiveAfter / ccxRes.totalActiveComm)
                         : 0.0;
                 }
-                se.selectionObjective = se.ps.objective + effCcxCrossWeight * se.ccxCrossActive;
+                const double km1Penalty = objParams.pgoLedger
+                    ? (0.00022 * static_cast<double>(se.sum.pieceKm1))
+                    : 0.0;
+                const double peakPenalty = (objParams.pgoLedger && objParams.fusedBarrier)
+                    ? (0.25 * se.ps.maxCombined)
+                    : 0.0;
+                se.selectionObjective = se.ps.objective + effCcxCrossWeight * se.ccxCrossActive + km1Penalty + peakPenalty;
                 return se;
             };
             std::vector<SeedEval> seeds(assignPaths.size());

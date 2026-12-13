@@ -138,7 +138,7 @@ struct MappedOpSample
     uint64_t opSymHash = 0;
     uint32_t minFires = 0;   // min fire count across partition copies
     uint32_t maxFires = 0;   // max fire count across partition copies
-    uint8_t isCommitEn = 0;  // 1 if observed directly on a commit enable guard, 0 if compute supernode
+    uint8_t isCommitEn = 0;  // bit 0: 1 if commit enable guard, 0 if compute supernode; bits 1..7 (when bit 0 == 0): clamped mean supernode op count [1..127] (0 => legacy unknown)
     uint8_t copyCount = 1;
     uint16_t emittedStmtQ4 = 0; // fixed-point (1/16) emitted C++ statement units from Stage-1 sched_*.cpp (0 => fallback)
     uint32_t sumFires = 0;   // sum of fire counts across partition copies (for exact 32-core work conservation)

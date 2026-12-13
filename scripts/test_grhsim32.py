@@ -1313,6 +1313,9 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(op_map[probe.fnv1a64('_op_10')][0], 2450)
             self.assertEqual(op_map[probe.fnv1a64('_op_20')][0], 2100)
             self.assertEqual(op_map[probe.fnv1a64('_op_30')][0], 1900)
+            self.assertEqual(op_map[probe.fnv1a64('_op_10')][2] & 1, 0)
+            self.assertGreater(op_map[probe.fnv1a64('_op_10')][2] >> 1, 0)
+            self.assertEqual(op_map[probe.fnv1a64('_op_30')][2], 1)
             # Mixed clean/probe timing must not mix -O3 and -O1 scales
             prof_mixed = root / 'profile_mixed.bin'
             summary_mixed = probe.merge_raw_counts_to_pgo_profile(
@@ -2791,7 +2794,9 @@ class CleanFlowTests(unittest.TestCase):
             ig = tdir / 'ig'
             subprocess.run([str(frontend), str(grhb), 'SimTop', '--', str(sv)],
                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            subprocess.run([str(init_graph), str(grhb), str(ig), 'clock', '--partitions', '2'],
+            subprocess.run([str(init_graph), str(grhb), str(ig), 'clock', '--partitions', '2',
+                            '--export-postcut-model', str(ig / 'postcut_model.bin'),
+                            '--export-postcut-op-table', str(ig / 'postcut_op_table.bin')],
                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             n_atoms = int((ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
             assign_txt = tdir / 'assign.txt'
@@ -2830,6 +2835,27 @@ class CleanFlowTests(unittest.TestCase):
                 num_buckets=4,
             )
             self.assertTrue((probe_stage / 'package/libgrhsim_SimTop.a').is_file())
+            pgo_cal = tools_bin / 'grhsim32_pgo_calibrate'
+            if pgo_cal.is_file():
+                import struct
+                assign32 = tdir / 'assign32.txt'
+                assign32.write_text(''.join(f'{i % 32}\n' for i in range(n_atoms)))
+                prof_bin = tdir / 'prof.bin'
+                with prof_bin.open('wb') as f:
+                    f.write(pgo_probe.PGO_PROFILE_MAGIC)
+                    f.write(struct.pack('<QQ', 100, 1000))
+                    f.write(struct.pack('<32d', *[10.0 + float(p) for p in range(32)]))
+                    f.write(struct.pack('<32d', *[0.5 for _ in range(32)]))
+                    f.write(struct.pack('<32d', *[0.5 for _ in range(32)]))
+                    f.write(struct.pack('<QQ', 0, 0))
+                out_m = tdir / 'm_bm.bin'
+                out_rep = tdir / 'rep_bm.json'
+                subprocess.run(
+                    [str(pgo_cal), 'calibrate', str(ig / 'postcut_model.bin'), str(ig / 'postcut_op_table.bin'),
+                     str(prof_bin), str(assign32), '0', '256', str(out_m), str(out_rep), '--bitmask-boundary'],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                self.assertTrue(json.loads(out_rep.read_text()).get('pgo_bitmask_boundary'))
 
 
 if __name__ == '__main__':

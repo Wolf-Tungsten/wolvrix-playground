@@ -905,7 +905,9 @@ class Pipeline:
             '--lambda', str(self.pgo_lambda),
         ]
         if self.pgo_global_repartition:
-            calib_cmd.extend(['--gamma-emp', '0.55', '--rho-min', '0.85', '--rho-max', '1.35'])
+            calib_cmd.extend(['--gamma-emp', '0.35', '--rho-min', '0.86', '--rho-max', '1.25'])
+        if self.env.get('WOLVRIX_REPCUT_BITMASK_BOUNDARY') == '1':
+            calib_cmd.append('--bitmask-boundary')
         self.run_command(calib_cmd, self.out / 'logs/pgo-calibrate.log')
         postcut_extra = ['--fused-barrier'] if self.postcut_fused_barrier else []
         prev_selection = read(self.out / 'selection.json') if (self.out / 'selection.json').is_file() else {}
@@ -960,6 +962,17 @@ class Pipeline:
             if not p2_viable:
                 save(pgo_dir / 'p2_solves/result.json', p2_results)
                 raise RuntimeError('all Phase P2 solver attempts failed; see pgo/p2_solves/seed*/solver.log')
+            if (refine_isolated == len(self._isolated_atoms)
+                    and Path(stage1_assign_for_calib).is_file()):
+                s1_fb_dir = pgo_dir / 'p2_solves' / 'stage1_fallback'
+                s1_fb_dir.mkdir(parents=True, exist_ok=True)
+                s1_fb_assign = s1_fb_dir / 'assignment.txt'
+                shutil.copyfile(stage1_assign_for_calib, s1_fb_assign)
+                p2_viable.append(dict(
+                    seed='stage1_fallback',
+                    assignment=str(s1_fb_assign),
+                    status='pass',
+                ))
 
             if self.postcut_local_refine:
                 refine_threads = min(len(p2_viable), max(1, self.jobs))

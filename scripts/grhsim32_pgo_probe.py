@@ -1090,11 +1090,12 @@ def _parse_raw_counts_dump(
         for bit_idx, op_hashes in pm["bit_to_ops"].items():
             f = min(comp_fires[int(bit_idx)], 4 * sampled_cycles)
             stmts_arr = bit_to_op_stmts.get(bit_idx) or bit_to_op_stmts.get(str(bit_idx)) or ()
+            sn_len = max(1, len(op_hashes))
             for pos, h in enumerate(op_hashes):
                 sq = int(stmts_arr[pos]) if pos < len(stmts_arr) else 0
                 rec = compute_obs.get(h)
                 if rec is None:
-                    compute_obs[h] = [f, f, 1, f, sq, 1 if sq > 0 else 0]
+                    compute_obs[h] = [f, f, 1, f, sq, 1 if sq > 0 else 0, sn_len, 1]
                 else:
                     if f < rec[0]:
                         rec[0] = f
@@ -1105,6 +1106,8 @@ def _parse_raw_counts_dump(
                     if sq > 0:
                         rec[4] += sq
                         rec[5] += 1
+                    rec[6] += sn_len
+                    rec[7] += 1
 
         for bit_idx, val_hashes in pm["bit_to_val_slices"].items():
             f = min(comp_fires[int(bit_idx)], sampled_cycles)
@@ -1315,6 +1318,8 @@ def merge_raw_counts_to_pgo_profile(
         cnt = 1
         sum_sq = 0
         sq_cnt = 0
+        sum_sn = 0
+        sn_cnt = 0
         for r, s in zip(parsed, scales):
             rec = r[obs_key].get(h)
             if rec is None:
@@ -1329,11 +1334,18 @@ def merge_raw_counts_to_pgo_profile(
                 if sq_cnt == 0 and rec[5] > 0:
                     sum_sq = rec[4]
                     sq_cnt = rec[5]
+                if not is_commit and sn_cnt == 0 and len(rec) >= 8 and rec[7] > 0:
+                    sum_sn = rec[6]
+                    sn_cnt = rec[7]
         mn = min(0xFFFFFFFF, max(0, int(round(scalar_blend(mn_vals)))))
         mx = min(0xFFFFFFFF, max(mn, int(round(scalar_blend(mx_vals)))))
         sm = min(0xFFFFFFFF, max(mn, int(round(scalar_blend(sm_vals)))))
         mean_sq = min(65535, int(round(sum_sq / sq_cnt))) if sq_cnt > 0 else 0
-        MAPPED_OP_STRUCT.pack_into(op_buf, idx * MAPPED_OP_STRUCT.size, h, mn, mx, is_commit, cnt, mean_sq, sm)
+        is_commit_flag = is_commit
+        if not is_commit and sn_cnt > 0:
+            sn_code = min(127, max(1, int(round(sum_sn / sn_cnt))))
+            is_commit_flag = (sn_code << 1)
+        MAPPED_OP_STRUCT.pack_into(op_buf, idx * MAPPED_OP_STRUCT.size, h, mn, mx, is_commit_flag, cnt, mean_sq, sm)
 
     val_keys = sorted(all_val_keys)
     val_buf = bytearray(len(val_keys) * MAPPED_VAL_STRUCT.size)
