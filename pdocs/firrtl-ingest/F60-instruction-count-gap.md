@@ -765,3 +765,28 @@ SimTop 16 线程生成 `460.76 s`（八项校验全 0，`peeled_writers=0`），
 | **仿真吞吐（拍／秒）** | **1,701.8** | 405.7 | 1,756.2 | **1,944.8** | **+10.74%** | **+379.35%（4.79×）** | **1.143×（吞吐高出 GSIM 14.27%！）** |
 
 复现与审计记录见 [R17 审阅摘要](../../ptmp/firrtl-ingest/F60/rounds/R17/review-digest.md) · [R17 实测报告](../../ptmp/firrtl-ingest/F60/rounds/R17/codex-summary.md) · [R17 Make 入口](../../ptmp/firrtl-ingest/F60/rounds/R17/work.mk) · [整机静态归属](../../ptmp/firrtl-ingest/F60/rounds/R17/whole.json) · [生成源码统计](../../ptmp/firrtl-ingest/F60/rounds/R17/source.json) · [结构统计](../../ptmp/firrtl-ingest/F60/rounds/R17/structure.json) · [逐节解码](../../ptmp/firrtl-ingest/F60/rounds/R17/static.json) · [同批 PMU](../../ptmp/firrtl-ingest/F60/rounds/R17/perf/summary.json) · [哈希清单](../../ptmp/firrtl-ingest/F60/rounds/R17/binaries.sha256)。**性能前沿里程碑更新**：`F60-R17`（ELF `ptmp/firrtl-ingest/F60/rounds/R17/simtop/gsim-byte-k15/emit/emu/grhsim-compile/emu`，SHA-256 `4fee96a43767261ae99554cce912035b91b79dae74e372a54c5fe9f0248dff0e`）正式接替 `F60-R14` 成为新的冻结静态与动态性能基线！相较同批 `F60-R14`（`28.47 s`），`F60-R17` 将 CoreMark 50k 墙钟一举压至 **`25.71 s`（`−9.69%`／`−2.76 s`，较起点 F59-R05 `123.24 s` 提速 `4.793×`；宿主周期 `146.522 G`，CPI 降至 `2.237`）**，同时静态指令降至 **`10,827,833`（`−3.11%`，`1.106×` GSIM；静态 `mov_load` `0.775×`、`mov_store` `0.867×`）**、动态退休指令降至 **`65.497 G`（`0.826×` GSIM）**。
+
+---
+
+## R18 · 宽 `_BitInt` 持久槽缓存／`limb64` 切片与单叶 `op::assign` 视图折叠消融及跨段宽帧槽副作用定位（归档候选，保留 R17 为性能基线）
+
+围绕 `F60-R17` 距 `≤ 1.10×` GSIM 静态指令目标（`10,770,499`）的 `57,334` 条差额及残留 `11,154` 行 `std::array<T, 1>`，先完成只读画像（[R18 只读画像](../../ptmp/firrtl-ingest/F60/rounds/R18/forensics.md) · [R18 方案](../../ptmp/firrtl-ingest/F60/rounds/R18/plan.md)），并在冻结 Stage-2 分图（`K=15`、`64 KiB` 批预算、`512 KiB` TU 预算不变，零新增 CLI 参数）的前提下实施 `a → ab → abc` 三步实验：
+
+1. **R18-A（变体 `a`：`65..4096` 位宽二态标量持久槽 `grh_load_*` 缓存与 `grh_runtime::limb64<Limb, Width>` 单／双字切片降级，`P-14`、`E-11`、`E-13`）**：
+   - 将 `NodePlanner::persistentOperand` 扩展至非 `ElementPlanner` 数组化的 `65..4096` 位二态标量边界值与顶层输入，并对可寻址宽标量左值的 `1..64` 位 `sliceStatic` 与 `LocalExpression::project` 发射 `limb64<Limb, Width>`；
+   - **双面效应精确分离**：
+     - **正收益部分**：在不跨越分段边界且位宽处于双通用寄存器范围（`65..128` 位）的模块上效果显著——`DataPath_1`（`0` 分段、`Limb calls = 0`）静态指令由 `97,270` 降至 **`95,536`（`−1.78%`／`−1,734` 条，`.text` `−2.74%`）**；`SimTop` 编译子进程峰值内存由 `0.821 GiB` 降至 `0.479 GiB`（`−41.7%`）、最慢单 TU 由 `15.80 s` 降至 `10.66 s`；
+     - **负效应根因（`>128` 位及跨段 `GRHFrame` 宽缓存拷贝＋`limb64(&grh_load)` 取址栈化）**：在含分段大箱与 `345..352` 位独热总线的 `ROB` 上，`persistentOperand` 将宽边界值提入跨段 `frame.grh_load_*` 与栈对象 `unsigned _BitInt(345) grh_load_*`（整机 `frame.` 引用反增 **`+9,618`**：`335,002 → 344,620`），且 `limb64(const T&)` 对 `grh_load_*` 取址迫使全宽 `48..512` 字节对象先整体拷贝落栈再按字读取（而原 `r17` 直接对 `this->grh_storage_* >> low` 求值时 LLVM `ReduceLoadWidth` 已自动窄化为单字节／单字偏移加载且 `tu142` 编译仅需 `1.83 s`）——导致 **`ROB` `r17 → a` 静态指令反增 `+7,949`（`1,177,331 → 1,185,280`）、动态退休指令反增 `+25.14 M`（`5.010 G → 5.035 G`）、最慢单 `.cpp` 冷编译由 `3.17 s` 升至 `12.57 s`**，整机静态 `mov_load` `+867`、`mov_store` `+911`、动态退休指令反增 `+220.3 M`（`+0.34%`）。
+2. **R18-B（变体 `ab`：`S-14` 私有单叶数组到标量 `op::assign` 视图穿透与独占双臂纯标量 `MuxSlice` 折叠）**：
+   - 在 `rewriteAssemblies` 中将私有非输出单叶二态数组到同宽无形状标量的 `op::assign` 纳入 `ArrayElement` 穿透与独占双臂纯标量 `MuxSlice` 坍缩（保留多消费者共享／输出单叶包装使 `RAT` 再省 `153` 条静态指令至 **`64,317`，仅 `1.012×` GSIM**）；
+   - **纯正收益且五模块 `a → ab` 零超节点扰动、零指令回退**：**SimTop `std::array<T, 1>` 物理行由 `11,154` 再斩半至 `5,860`（`−47.46%`／`−5,294` 行，其中字节单叶数组 `9,046 → 3,806` `−57.93%`），化简运算减少 `−5,162`（`3,915,474 → 3,910,312`），超节点减少 `−76`（`130,904 → 130,828`），`compute_segment` 静态指令减少 `−22,502`（`1,355,364 → 1,332,862`）**。
+3. **R18-C（变体 `abc`：`ROB` 分段预算筛选）**：
+   - 在 `ROB` 上实测 `ab (4096, 256 KiB)`、`c320 (5120, 320 KiB)`、`c384 (6144, 384 KiB)`：`c320`/`c384` 最慢 TU 虽较 R16 的 `43.24 s`/`78.41 s` 降至 `26.96 s`/`28.56 s`，但因单函数合并 `~5,000` 个存储块仍超 `15.0 s` 门限且静态指令略增，故 `abc` 保持 `(4096, 256 KiB)`。
+
+### 微观回归与 SimTop 整机结果
+
+- **全量验证通过**：CTest `126/126`（新增宽 `_BitInt` `65/72/128/129/345/4096` 位切片及单叶 `assign` 测试）、`test_grhsim_emit_reference` `47/47`、确定性 `5/5`、`check_grhsim_rules` `85/85`、前后各 20 份检查点零差异、`RAT` 512 拍四模式逐字节＋反向闭包证明、F54 `ROB` 20,049 拍＋795 未观测字（中位循环 `0.8841 s → 0.8836 s`）与 `LogPerfEndpoint` 20,049 条记录（`1.1734 s → 1.1580 s`）零差异、SimTop NEMU Difftest 72,349 条提交与 35 B UART 零差异、两个 16 GiB scope `memory.events: max = 0`、5 项 PMU 覆盖率 `100.00%`。
+- **整机静态与同批配对 PMU（整机 `3/3` 次运行）**：
+  - 静态：`.text` 由 `53,490,427 B` 降至 **`53,302,555 B`（`−0.35%`，`1.0985×` GSIM）**，静态总指令由 `10,827,833` 降至 **`10,789,044`（`−0.36%`／`−38,789` 条，`1.1019×` GSIM——距 `≤ 1.1000×` GSIM 门槛 `10,770,499` 仅余 `18,545` 条！）**，静态分支 `618,821 → 617,628`（`−0.19%`），28 路冷编译 **`48.89 s`**（最慢 TU `10.66 s`）；
+  - 动态（同批配对 `F60-R17` → `F60-R18`）：同批宿主周期 **`195.162 G → 186.373 G`（`−4.50%`）**、墙钟 **`34.48 s → 32.64 s`（`−5.34%`）**、动态分支 `5,320.0 M → 5,318.2 M`（`−0.03%`），但因① 采样时刻另一 CCD（`CPU 8..15, 24..31`，与 CPU 2 共享 IOD DDR5 内存控制器）存在跨用户负载导致同一冻结 `F60-R17` 二进制周期由闲置整机的 `146.522 G`（`25.71 s`）抬升至 `195.162 G`（`34.48 s`），且② `R18-A` 的 `>128` 位／跨段 `grh_load_*` 拷贝使整机动态退休指令较 `R17` 微增 `+0.34%`（`65.497 G → 65.717 G`）并拖累 `ROB` 静态指令 `+7,949`。
+- **裁决与 R19 提纯方向**：归档完整 R18 证据与补丁（[R18 审阅摘要](../../ptmp/firrtl-ingest/F60/rounds/R18/review-digest.md) · [R18 实测报告](../../ptmp/firrtl-ingest/F60/rounds/R18/codex-summary.md) · [R18 Make 入口](../../ptmp/firrtl-ingest/F60/rounds/R18/work.mk) · [同批 PMU](../../ptmp/firrtl-ingest/F60/rounds/R18/perf/summary.json) · [子仓补丁](../../ptmp/firrtl-ingest/F60/rounds/R18/wolvrix.patch)），将 `wolvrix` 工作树恢复至干净 **`F60-R17`（`4fee96a4…`，`25.71 s`、`65.497 G` 动态指令、`10,827,833` 静态指令）**，在 R19 中保留纯正收益的 `R18-B`＋非跨段寄存器级宽加载优化、彻底剔除 `>128` 位与跨段 `GRHFrame` 宽拷贝膨胀，同时治理剩余单叶包装／小数组开销并在**全机 32 核双 CCD 均闲置**门禁下将整机静态指令一举压破 `1.10×` GSIM（`< 10.77 M`）！
