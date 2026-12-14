@@ -840,3 +840,28 @@ SimTop 16 线程生成 `461.32 s`（八项校验全 0），28 路冷编译 **`48
 | **CoreMark 50k 同批墙钟（秒）** | **29.38** | 123.24 | **30.08** | **27.15** | **−9.74%（−2.93 s！）** | **−77.97%（4.54×）** | **0.924×（快 2.23 s / 7.59%！）** |
 
 复现与审计记录见 [R19 审阅摘要](../../ptmp/firrtl-ingest/F60/rounds/R19/review-digest.md) · [R19 实测报告](../../ptmp/firrtl-ingest/F60/rounds/R19/codex-summary.md) · [R19 Make 入口](../../ptmp/firrtl-ingest/F60/rounds/R19/work.mk) · [整机静态归属](../../ptmp/firrtl-ingest/F60/rounds/R19/whole.json) · [同批 PMU](../../ptmp/firrtl-ingest/F60/rounds/R19/perf/summary.json) · [哈希清单](../../ptmp/firrtl-ingest/F60/rounds/R19/binaries.sha256)。**性能前沿更新**：`F60-R19`（ELF `ptmp/firrtl-ingest/F60/rounds/R19/simtop/gsim-byte-k15/emit/emu/grhsim-compile/emu`，SHA-256 `c94ef05ed9aa01466395dfda995797fc2f224afe4862d0831716b1bc268c214f`）正式接替 `F60-R17` 成为新的冻结静态与动态性能基线，下一轮（R20）收掉最后 `15,607` 条静态指令缺口（压破 `≤ 1.1000×` GSIM = `10,770,499`）并直接与冻结 `GSIM`（`415468cb…`）开展同批双 CCD 闲置头对头 CoreMark 50k 配对终验！
+
+---
+
+## R20 · `grh_runtime` 四大模板去单态化压破 `< 1.10×` GSIM 静态指令（`10,746,831`、`1.0976×`）及与冻结 GSIM 同批双 CCD 闲置头对头配对基准
+
+针对 `F60-R19` 整机 ELF 的 `nm -S` 符号体积审计锁定的 `runtime_text.hpp` 四大模板重复单态化膨胀（[R20 方案](../../ptmp/firrtl-ingest/F60/rounds/R20/plan.md)），在不改动 Stage-1/2/3 分图与热路径控制流、零新增跨脚本 CLI 参数的前提下落地四项运行时模板去单态化（同步更新 `E-11`/`E-13`/`E-15`/`E-16`/`E-17`/`E-18`/`E-21`，`85/85` 规则检查通过）：
+
+1. **小端宽整数单一渲染函数 `detail::renderLittleEndianBits`**：将 `>64` 位小端原生整数的 `arg()` 函数指针与 `detail::renderBits<T>` 统一绑定至 `runtimeSource` 内的唯一非模板多字除基实现（`≤4096` 位栈缓冲、`>4096` 位堆回退、含末字掩码与有符号十进制二补数取反），`render` 族符号由 `36` 个（`75,684 B`）骤降至 `6` 个（`3,569 B`，**`−72,115 B`**）。
+2. **小端扁平数组单一导出函数 `detail::dumpLittleEndianArray`**：将小端原生元素 `dumpArray<T, Size>` 统一转发至按字节步长读取 nibble 的唯一非模板实现，`array dump` 族符号由 `151` 个（`68,527 B`）收敛为 **`1` 个（`512 B`，`−68,015 B`）**。
+3. **`copyBits` 与 `stateDiffers`/`stateWord` 的 `std::span` 长度擦除及定长 8 字节读取优化**：用 `[[gnu::always_inline]]` 薄包装器通过 `detail::unwrapSpan` 将 `std::array<Scalar, Size>` 擦除为 `std::span` 后共享复制与判变循环，并在 `stateWord` 中当 `first + sizeof(uint64_t) <= sizeof(Scalar)` 时直接执行定长 8 字节 `std::memcpy`（单条 64 位加载替代变长分支），使 `copy` 族缩小 `−40,563 B`、`state` 族缩小 `−9,502 B`；**全部 `grh_runtime` 符号由 `588` 个／`293,530 B` 骤降至 `346` 个／`105,751 B`（`−187,779 B`、`−63.97%`）**！
+
+### 微观基准、F54 回放与 SimTop 同批头对头对决 GSIM
+
+- **五模块静态指令进一步降至 `2,799,294`（较 R19 再减 `−4,631` 条，达 **`0.8673×` GSIM**，比 GSIM 少 `13.27%`）**：`RAT` **`63,777`（`1.0039×` GSIM，仅高 `248` 条！）**、`DataPath_1` `95,418`、`StoreQueue` **`684,825`（`0.7986×` GSIM）**、`ROB` **`1,173,944`（`−2,182` 条）**、`LogPerfEndpoint` **`781,330`（`0.6267×` GSIM）**；静态分支合计再降 `−809` 条（`204,927 → 204,118`）。
+- **F54 双模块三轮交错动态回放（零差异，100% PMU 覆盖）**：
+  - `ROB` 20,050 拍：中位循环耗时 `0.90448 s` vs 同批 `GSIM` `0.96063 s`（**快 `−5.85%`、`1.062×`**，宿主周期较 R19 `−0.05%`）；
+  - `LogPerfEndpoint` 20,049 条记录：中位循环耗时 `1.16817 s` vs 同批 `GSIM` `1.46761 s`（**快 `−20.40%`、`1.256×`**）。
+- **全量回归门禁**：CTest `125/125`（新增 6 种位宽×4 种进制×有符号边界／零／`4097` 位堆回退／脏填充位渲染与打包判变校验）、参考仿真 `47/47`、确定性 `5/5`、规则检查 `85/85`、50/50 检查点、`RAT` 四模式 `208,384 B`＋`759` 状态反向闭包（`missing=0`）、SimTop Difftest（72,349 条提交、35 B UART）全部 PASS。
+- **SimTop 整机静态突破 `< 1.10×` GSIM，并在双 CCD 全机闲置下同批直接击败冻结 GSIM（整机 `3/3` 次启动）**：
+  - **整机静态**：`.text` 再降 `−99,296 B` 至 **`53,101,738 B`（`1.0944×` GSIM）**；静态总指令再降 **`−39,275` 条至 `10,746,831`（`1.09758×` GSIM，低于 `1.1000×` 整数上限 `23,668` 条！）**；静态分支再降 **`−5,573` 条至 `607,360`**！
+  - **整机同批双 CCD 闲置头对头配对（实跑全程：CPU 2 L3 邻核均值 `0.71% / 0.62%`，另一 CCD 均值 `0.08% / 0.04%`，两个 16 GiB scope `memory.events: max = 0`，5 项 PMU 覆盖率 `100.00%`）**：
+    - 冻结 **`GSIM`（`415468cb…`）**：`79.318 G` 退休指令、`4.416 G` 分支、`1.858 G` 分支失误、`167.208 G` 宿主周期、CPI `2.108`、墙钟 **`29.69 s`**；
+    - **`F60-R20`（`3afc507e…`）**：**`65.652 G` 退休指令（`0.8277×` GSIM，比同批 GSIM 少 `17.23%` / `−13.666 G`！）**、`5.313 G` 分支、`1.907 G` 分支失误、**`164.615 G` 宿主周期（`−1.55%`）**、CPI `2.507`、墙钟 **`28.93 s`（比同批 GSIM 快 `−2.56%` / `−0.76 s`、`1.026×`！）**。
+
+复现与审计记录见 [R20 审阅摘要](../../ptmp/firrtl-ingest/F60/rounds/R20/review-digest.md) · [R20 实测报告](../../ptmp/firrtl-ingest/F60/rounds/R20/codex-summary.md) · [R20 Make 入口](../../ptmp/firrtl-ingest/F60/rounds/R20/work.mk) · [整机静态归属](../../ptmp/firrtl-ingest/F60/rounds/R20/whole.json) · [符号体积统计](../../ptmp/firrtl-ingest/F60/rounds/R20/symbols.json) · [同批 PMU](../../ptmp/firrtl-ingest/F60/rounds/R20/perf/summary.json) · [哈希清单](../../ptmp/firrtl-ingest/F60/rounds/R20/binaries.sha256)。**性能前沿与下一阶段目标（R21+）**：`F60-R20`（SHA-256 `3afc507e9c8e2c08504182dfe0667624198a8d725d2ba5bc46b11fc90ca9c79f`）成为最新冻结静态与动态基线；按最新目标，后续迭代（R21+）继续以指令数驱动性能优化，攻克剩余 **`+955,468` 条整机静态指令差额（`10,746,831 → < 9,791,363`，`< 1.0000×` GSIM）** 并进一步压降动态指令、分支与宿主周期！
