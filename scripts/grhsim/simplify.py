@@ -27,7 +27,7 @@ STATS_LABELS = {
 }
 OPTIMIZATION_PASSES = ("fold", "share", "cheapen", "state")
 # Bound cross-pass convergence on long pipelines.
-MAX_OPTIMIZATION_ROUNDS = 8
+MAX_OPTIMIZATION_ROUNDS = 16
 CHECKPOINT = "simplify.json"
 MODEL = "model.json"
 TIMING = "timing.json"
