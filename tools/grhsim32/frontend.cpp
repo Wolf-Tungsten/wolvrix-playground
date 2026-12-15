@@ -112,7 +112,7 @@ void lowerFirrtlDesign(core::PassManager &manager, core::Design &design)
     addPass(manager, "hier-flatten");
     addPass(manager, "remove-singleton-state-axis");
     addPass(manager, "comb-loop-elim", {"-fail-on-true-loop"});
-    addPass(manager, "split-static-array");
+    addPass(manager, "split-static-array", {"-split-mixed-state-arrays"});
     addPass(manager, "dead-code-elim");
     addPass(manager, "expr-opt", {"-semantics=2state"});
     addPass(manager, "used-bits", {"-semantics=2state"});
@@ -122,6 +122,7 @@ void lowerFirrtlDesign(core::PassManager &manager, core::Design &design)
     addPass(manager, "dead-code-elim", {"-drop-disabled-firrtl-assertions"});
     addPass(manager, "alias-analysis");
     addPass(manager, "pattern-detect", {"-semantics=2state"});
+    addPass(manager, "register-write-normalize", {"-semantics=2state", "-fold-scalar-writes"});
     addPass(manager, "common-expr");
     addPass(manager, "dead-code-elim");
     runPasses(manager, design);
