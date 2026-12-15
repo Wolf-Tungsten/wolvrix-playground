@@ -227,6 +227,7 @@ int main(int argc, char **argv)
             options.replicateClockGateLatches = true;
         }
         options.cutRegisteredMemoryReads = cutRegisteredMemoryReads;
+        options.scopeGeneratedOps = emitPgoProbeHooks || std::getenv("WOLVRIX_GRHSIM_PGO_PROFILE_PATH") != nullptr;
         manager.addPass(std::make_unique<RepcutPass>(options));
         if (!statsOnly)
         {

@@ -111,12 +111,19 @@ struct ModelData
 
     // Optional PGO-calibrated extensions (POSTCUT2/POSTCUT3; completely omitted in POSTCUT1)
     bool pgoCalibrated = false;
+    bool pgoLayoutTransfer = false; // Bitmask costs for a new layout, calibrated with emitted statements.
     bool pgoBitmaskBoundary = false; // P0.1 uint64_t + tzcnt bitmask boundary fast path active
+    std::vector<uint8_t> atomNonSingleEval; // optional size == atomCount: 1 if atom materializes non-single-eval op
     double pgoGammaDpic = 6.5;
     double pgoBankedRowOps = 4.0;
     double pgoRecvCommScale = 1.0; // calibrated multiplier on receiver-pull comm cost (POSTCUT3)
     double pgoSendCommScale = 1.0; // calibrated multiplier on sender-publish comm cost (POSTCUT3)
     std::vector<uint16_t> valueFlipRateQ; // size == values.size(), quantized in 1/1024 units [1..1024]
+
+    bool isAtomNonSingleEval(uint32_t a) const noexcept
+    {
+        return a < atomNonSingleEval.size() && atomNonSingleEval[a] != 0u;
+    }
 
     // Optional POSTCUT4 steady-state multi-bucket / multi-workload extensions
     uint32_t pgoWorkloadCount = 0;
@@ -294,7 +301,7 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
     std::vector<char> ioBuf(1 << 20);
     os.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
     const bool useV4 = m.pgoCalibrated && (m.pgoBucketCount >= 2);
-    const bool useV3 = useV4 || (m.pgoCalibrated && (m.pgoRecvCommScale != 1.0 || m.pgoSendCommScale != 1.0 || m.pgoBitmaskBoundary));
+    const bool useV3 = useV4 || (m.pgoCalibrated && (m.pgoRecvCommScale != 1.0 || m.pgoSendCommScale != 1.0 || m.pgoBitmaskBoundary || !m.atomNonSingleEval.empty()));
     os.write(useV4 ? kMagicV4R : (useV3 ? kMagicV3R : (m.pgoCalibrated ? kMagicV2R : kMagicR)), sizeof(kMagic));
     detail_io::writePod(os, m.atomCount);
 
@@ -367,10 +374,17 @@ inline void writeBinaryModel(const ModelData &m, const std::filesystem::path &pa
             detail_io::writeVec(os, m.demandBucketExp0);
             detail_io::writeVec(os, m.valueBucketFlipQ);
         }
-        if (m.pgoBitmaskBoundary)
+        if (m.pgoBitmaskBoundary || !m.atomNonSingleEval.empty())
         {
-            const uint8_t bmFlag = 1u;
-            detail_io::writePod(os, bmFlag);
+            const uint8_t extFlags =
+                (m.pgoBitmaskBoundary ? 1u : 0u) |
+                (m.pgoLayoutTransfer ? 4u : 0u) |
+                (!m.atomNonSingleEval.empty() ? 2u : 0u);
+            detail_io::writePod(os, extFlags);
+            if ((extFlags & 2u) != 0u)
+            {
+                detail_io::writeVec(os, m.atomNonSingleEval);
+            }
         }
     }
     if (!os) throw std::runtime_error("failed writing postcut model: " + path.string());
@@ -498,7 +512,15 @@ inline ModelData readBinaryModel(const std::filesystem::path &path)
         }
         if ((isV3 || isV4) && is.peek() != std::char_traits<char>::eof())
         {
-            m.pgoBitmaskBoundary = (detail_io::readPod<uint8_t>(is) != 0u);
+            const uint8_t extFlags = detail_io::readPod<uint8_t>(is);
+            m.pgoBitmaskBoundary = ((extFlags & 1u) != 0u);
+            m.pgoLayoutTransfer = m.pgoBitmaskBoundary && (extFlags & 4u) != 0u;
+            if ((extFlags & 2u) != 0u)
+            {
+                detail_io::readVec(is, m.atomNonSingleEval);
+                if (!m.atomNonSingleEval.empty() && m.atomNonSingleEval.size() != m.atomCount)
+                    throw std::runtime_error("POSTCUT3/4 atomNonSingleEval length mismatch: " + path.string());
+            }
         }
     }
     return m;
@@ -722,6 +744,7 @@ struct PartMetrics
     uint64_t dpicCalls = 0;
     uint64_t dpicOperandBits = 0;
     uint64_t dpicResultBits = 0;
+    uint32_t nonSingleEvalAtoms = 0;
     uint64_t unbundledSentWords = 0;
     uint64_t unbundledRecvWords = 0;
     uint64_t bundledSentWords = 0;
@@ -788,6 +811,7 @@ inline AssignmentSummary evaluateFull(const ModelData &m, std::span<const uint32
         pm.dpicCalls += m.atomDpicCalls[a];
         pm.dpicOperandBits += m.atomDpicOperandBits[a];
         pm.dpicResultBits += m.atomDpicResultBits[a];
+        if (m.isAtomNonSingleEval(a)) ++pm.nonSingleEvalAtoms;
         for (std::size_t ax = 0; ax < 6; ++ax)
         {
             const uint64_t w = m.atomHgrWeights[a][ax];
@@ -1001,7 +1025,9 @@ struct ObjectiveParams
     double commWeight = 1.0;      // tie-breaking & seed-selection weight on communication words
     bool fusedBarrier = false;    // single-barrier fused cycle objective env(load0 + load1) + word-masked recv ops
     bool pgoLedger = false;       // use PGO-calibrated dynamic sender-unique / receiver-pull active word ledger
+    bool pgoLayoutTransfer = false; // Bitmask costs for a new layout, calibrated with emitted statements.
     bool pgoBitmaskBoundary = false; // P0.1 bitmask-gated boundary skips cold bundledRecvWords via 64-word tzcnt
+    int ccxHostLane = -1;         // physical host/DiffTest co-tenant lane (< 0 => disabled)
     double pgoRecvCommScale = 1.0;// calibrated multiplier on receiver-pull comm cost in PGO ledger
     double pgoSendCommScale = 1.0;// calibrated multiplier on sender-publish comm cost in PGO ledger
     uint32_t pgoWorkloadCount = 0;
@@ -1018,6 +1044,7 @@ inline ObjectiveParams defaultObjectiveParamsForModel(const ModelData &m)
     {
         p.pgoLedger = true;
         p.pgoBitmaskBoundary = m.pgoBitmaskBoundary;
+        p.pgoLayoutTransfer = m.pgoLayoutTransfer;
         p.alphaRaw = 0.01;
         p.etaSum = (m.pgoBucketCount >= 2) ? 0.040 : 0.008;
         p.theta = (m.pgoBucketCount >= 2) ? 0.65 : 0.72;
@@ -1045,6 +1072,7 @@ struct PhaseScores
 {
     std::array<double, kMaxParts> load0{};
     std::array<double, kMaxParts> load1{};
+    std::array<double, kMaxParts> effCombined{};
     double max0 = 0.0;
     double max1 = 0.0;
     double maxCombined = 0.0;
@@ -1059,15 +1087,33 @@ struct PhaseScores
     uint32_t maxPart0 = 0;
     uint32_t maxPart1 = 0;
     uint32_t maxPartCombined = 0;
+    uint32_t hostCandPart = kMaxParts;
+    double hostOverheadUnits = 0.0;
 };
 
 inline double pgoStaticRecvBasis(uint64_t bundledRecvWords,
                                  uint64_t unbundledRecvWords,
-                                 bool bitmaskBoundary = false) noexcept
+                                 bool bitmaskBoundary = false,
+                                 bool layoutTransfer = false) noexcept
 {
+    // Active words price the copy. Even with sparse masks, fan-in also
+    // predicts cache footprint and work triggered at the receiving partition.
+    // The transfer model uses a separate empirical slope for that residual.
+    const double recvSlope = layoutTransfer ? 1.25 : 0.04;
     return bitmaskBoundary
-        ? (0.25 * static_cast<double>(bundledRecvWords) + 0.04 * static_cast<double>(unbundledRecvWords))
+        ? (0.25 * static_cast<double>(bundledRecvWords) + recvSlope * static_cast<double>(unbundledRecvWords))
         : (1.80 * static_cast<double>(bundledRecvWords) + 0.20 * static_cast<double>(unbundledRecvWords));
+}
+
+inline constexpr double kPgoTwoEvalDispatchFrac = 0.011; // ~2,300 units (~140 ms) dual-phase dispatch on 200k-op partition
+
+inline double pgoTwoEvalOverheadUnits(const PartMetrics &pm,
+                                      double ordMeanStatic,
+                                      bool pgoLedger) noexcept
+{
+    if (!pgoLedger || pm.nonSingleEvalAtoms == 0u) return 0.0;
+    const double refSf = (ordMeanStatic > 1.0) ? ordMeanStatic : static_cast<double>(pm.staticFull);
+    return std::max(50.0, kPgoTwoEvalDispatchFrac * refSf);
 }
 
 inline double pgoBankedOverflowHinge(uint64_t bankedRows, double ordMeanStatic) noexcept
@@ -1093,22 +1139,184 @@ inline double pgoBundledRecvOverflowHinge(uint64_t bundledRecvWords,
     return 2.5 * static_cast<double>(bundledRecvWords - 2300ULL);
 }
 
+inline double pgoStaticFootprintOverflowHinge(uint64_t staticFull,
+                                              double ordMeanStatic,
+                                              uint64_t partExpScaled = 0ULL,
+                                              double ordMeanExpScaled = 0.0) noexcept
+{
+    if (ordMeanStatic < 50000.0) return 0.0;
+    // Active partitions above ~1.55x chip-mean static footprint (>2 MiB hot compute .text) spill Zen 4's
+    // 1 MiB private L2 cache every cycle, whereas cold-heavy partitions (e.g. decoupled .text.unlikely
+    // assertion sinks with partExp << ordMeanExp) never fetch cold code into L1I/L2.
+    const double thresh = 1.55 * ordMeanStatic;
+    const double sf = static_cast<double>(staticFull);
+    if (sf <= thresh) return 0.0;
+    const double actGate = (ordMeanExpScaled > 64.0)
+        ? std::clamp((static_cast<double>(partExpScaled) / ordMeanExpScaled - 0.55) / 0.30, 0.0, 1.0)
+        : 1.0;
+    return actGate * 0.045 * (sf - thresh);
+}
+
+inline std::array<double, kMaxParts> computeHostCandidateScores(
+    const std::array<PartMetrics, kMaxParts> &parts,
+    const std::array<double, kMaxParts> &load0,
+    const std::array<double, kMaxParts> &load1,
+    uint32_t isolatedCount,
+    const ObjectiveParams &params,
+    std::array<double, kMaxParts> *outBlendedPartLoad = nullptr) noexcept
+{
+    std::array<double, kMaxParts> hostScore{};
+    hostScore.fill(1e30);
+    const uint32_t ordN = (isolatedCount < kMaxParts) ? (kMaxParts - isolatedCount) : 0u;
+    const bool hasBuckets = params.pgoLedger &&
+                            params.pgoBucketCount >= 2u &&
+                            params.pgoBucketCount <= kMaxPgoBuckets;
+    const uint32_t nBuck = hasBuckets ? params.pgoBucketCount : 0u;
+    const uint32_t nWl = hasBuckets
+        ? std::min<uint32_t>(kMaxPgoBuckets, std::max<uint32_t>(1u, params.pgoWorkloadCount))
+        : 0u;
+    std::array<double, kMaxPgoBuckets> wlWeightSum{};
+    for (uint32_t b = 0; b < nBuck; ++b)
+    {
+        const uint32_t wl = std::min<uint32_t>(nWl - 1u, params.pgoBucketWorkload[b]);
+        wlWeightSum[wl] += std::max(0.0, params.pgoBucketWeights[b]);
+    }
+    double sumStaticOrd = 0.0;
+    double sumExpOrd = 0.0;
+    double sumLoadOrd = 0.0;
+    for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+    {
+        sumStaticOrd += static_cast<double>(parts[p].staticFull);
+        sumExpOrd += static_cast<double>(parts[p].exp0 + parts[p].exp1);
+        sumLoadOrd += (load0[p] + load1[p]);
+    }
+    const double meanStaticOrd = (ordN > 0u) ? (sumStaticOrd / static_cast<double>(ordN)) : 0.0;
+    const double meanExpOrd = (ordN > 0u) ? (sumExpOrd / static_cast<double>(ordN)) : 0.0;
+    const double meanLoadOrd = (ordN > 0u) ? (sumLoadOrd / static_cast<double>(ordN)) : 0.0;
+    const double loadPerSf = (meanStaticOrd > 1.0 && meanLoadOrd > 1.0)
+        ? (meanLoadOrd / meanStaticOrd)
+        : 0.25;
+    for (uint32_t p = 0; p < kMaxParts; ++p)
+    {
+        const auto &pm = parts[p];
+        const double sf = static_cast<double>(pm.staticFull);
+        const double baseLoad = load0[p] + load1[p];
+        double worstLoad = baseLoad;
+        double blendedLoad = baseLoad;
+        if (hasBuckets)
+        {
+            const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
+            const double staticFloor = params.alphaRaw * sf
+                                     + pgoStaticFootprintOverflowHinge(pm.staticFull, meanStaticOrd, pm.exp0 + pm.exp1, meanExpOrd)
+                                     + pgoTwoEvalOverheadUnits(pm, meanStaticOrd, params.pgoLedger)
+                                     + pgoBundledRecvOverflowHinge(pm.bundledRecvWords,
+                                                                   meanStaticOrd,
+                                                                   params.pgoBitmaskBoundary)
+                                     + params.bankedRowOps * static_cast<double>(pm.banked)
+                                     + pgoBankedOverflowHinge(pm.banked, meanStaticOrd)
+                                     + params.gammaDpic * dpicBits
+                                     + params.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
+                                     + params.pgoRecvCommScale * pgoStaticRecvBasis(pm.bundledRecvWords,
+                                                                                    pm.unbundledRecvWords,
+                                                                                    params.pgoBitmaskBoundary,
+                                                                                    params.pgoLayoutTransfer);
+            std::array<double, kMaxPgoBuckets> wlAcc{};
+            for (uint32_t b = 0; b < nBuck; ++b)
+            {
+                const double wb = std::max(0.0, params.pgoBucketWeights[b]);
+                if (wb <= 0.0) continue;
+                const uint32_t wl = std::min<uint32_t>(nWl - 1u, params.pgoBucketWorkload[b]);
+                const double eB = static_cast<double>(pm.bucketExp0[b]) / 64.0;
+                const double sentB = static_cast<double>(pm.bucketActSentUnits[b]) / static_cast<double>(kFlipRateScale);
+                const double recvB = static_cast<double>(pm.bucketActRecvUnits[b]) / static_cast<double>(kFlipRateScale);
+                const double lB = staticFloor
+                                + (1.0 - params.alphaRaw) * eB
+                                + params.pgoSendCommScale * (4.0 * sentB)
+                                + params.pgoRecvCommScale * (10.0 * recvB);
+                wlAcc[wl] += wb * lB;
+            }
+            for (uint32_t wl = 0; wl < nWl; ++wl)
+            {
+                if (wlWeightSum[wl] > 1e-9)
+                    worstLoad = std::max(worstLoad, wlAcc[wl] / wlWeightSum[wl]);
+            }
+            blendedLoad = 0.50 * baseLoad + 0.50 * worstLoad;
+        }
+        if (outBlendedPartLoad != nullptr) (*outBlendedPartLoad)[p] = blendedLoad;
+        if (p < isolatedCount) continue;
+        // Host lane shares its physical core (L1I/L2 + execution units) with the driver / NEMU DiffTest thread:
+        // avoid stateful C++ DPI CModels, two-eval partitions, and giant .text monsters.
+        const double pureDynWorstLoad = worstLoad - params.alphaRaw * sf;
+        const double dpicHostPen =
+            2.0 * static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits) +
+            400.0 * static_cast<double>(pm.dpicCalls);
+        const double nseHostPen = (pm.nonSingleEvalAtoms > 0u) ? (0.50 * meanLoadOrd + 20000.0) : 0.0;
+        const double sfHostPen =
+            loadPerSf * (0.04 * sf + 0.25 * std::max(0.0, sf - 1.50 * meanStaticOrd));
+        hostScore[p] = pureDynWorstLoad + (params.pgoLedger ? (sfHostPen + dpicHostPen + nseHostPen) : 0.0);
+    }
+    return hostScore;
+}
+
+using BucketLoads = std::array<std::array<double, kMaxPgoBuckets>, kMaxParts>;
+
+// Each column is an independent ranking. Merge adjacent descending runs by
+// comparing mirrored pairs, then halving the stride inside each run. All
+// comparators put the greater load on the left, so an omitted tail behaves
+// exactly like padding with negative infinity.
+inline void rankBucketLoads(BucketLoads &loads, uint32_t rows, uint32_t buckets)
+{
+    static_assert((kMaxParts & (kMaxParts - 1)) == 0);
+    for (uint32_t width = 2; width <= kMaxParts; width *= 2)
+    {
+        for (uint32_t step = width / 2; step; step /= 2)
+        {
+            const auto partnerMask = (step == width / 2) ? width - 1 : step;
+            for (uint32_t i = 0; i < rows; ++i)
+            {
+                const uint32_t j = i ^ partnerMask;
+                if (j <= i || j >= rows) continue;
+                for (uint32_t b = 0; b < buckets; ++b)
+                {
+                    const double a = loads[i][b], c = loads[j][b];
+                    loads[i][b] = std::max(a, c);
+                    loads[j][b] = std::min(c, a);
+                }
+            }
+        }
+    }
+}
+
+inline double pieceObjectiveWeight(const ObjectiveParams &params)
+{
+    return params.pgoLedger && params.fusedBarrier ? 0.00025 : 0.0;
+}
+
 inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &parts,
                                       uint64_t totalCommWords,
                                       uint32_t isolatedCount,
                                       const ObjectiveParams &params,
                                       uint64_t activeTotalWordUnits = 0,
-                                      uint64_t negCutPairs = 0)
+                                      uint64_t negCutPairs = 0,
+                                      uint64_t pieceKm1 = 0)
 {
     PhaseScores s;
     const uint32_t ordN = kMaxParts - isolatedCount;
+    double ordMeanStatic = 0.0;
     double ordMeanStaticForHinge = 0.0;
-    if (params.pgoLedger && ordN >= 16u)
+    double ordMeanExpScaled = 0.0;
+    if (params.pgoLedger && ordN > 0u)
     {
         double sumSf = 0.0;
+        double sumExp = 0.0;
         for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+        {
             sumSf += static_cast<double>(parts[p].staticFull);
-        ordMeanStaticForHinge = sumSf / static_cast<double>(ordN);
+            sumExp += static_cast<double>(parts[p].exp0 + parts[p].exp1);
+        }
+        ordMeanStatic = sumSf / static_cast<double>(ordN);
+        ordMeanExpScaled = sumExp / static_cast<double>(ordN);
+        if (ordN >= 16u) ordMeanStaticForHinge = ordMeanStatic;
     }
     std::array<double, kMaxParts> sorted0{}, sorted1{}, sortedComb{};
     uint32_t idx = 0;
@@ -1165,23 +1373,50 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
                + params.pgoSendCommScale * (4.0 * actSentWords + 0.20 * static_cast<double>(pm.uniqueSentWords));
             l1 = (1.0 - params.alphaRaw) * (totE * (1.0 - frac0))
                + params.alphaRaw * (sf * (1.0 - frac0))
+               + pgoStaticFootprintOverflowHinge(pm.staticFull, ordMeanStaticForHinge, pm.exp0 + pm.exp1, ordMeanExpScaled)
+               + pgoTwoEvalOverheadUnits(pm, ordMeanStatic, params.pgoLedger)
                + pgoBundledRecvOverflowHinge(pm.bundledRecvWords, ordMeanStaticForHinge, params.pgoBitmaskBoundary)
                + params.pgoRecvCommScale * (10.0 * actRecvWords
                                             + pgoStaticRecvBasis(pm.bundledRecvWords,
                                                                  pm.unbundledRecvWords,
-                                                                 params.pgoBitmaskBoundary));
+                                                                 params.pgoBitmaskBoundary,
+                                                                 params.pgoLayoutTransfer));
         }
 
         s.load0[p] = l0;
         s.load1[p] = l1;
+        s.effCombined[p] = l0 + l1;
         s.sumAll += (l0 + l1);
         if (idx == 0 || l0 > s.max0) { s.max0 = l0; s.maxPart0 = p; }
         if (idx == 0 || l1 > s.max1) { s.max1 = l1; s.maxPart1 = p; }
-        if (idx == 0 || (l0 + l1) > s.maxCombined) { s.maxCombined = l0 + l1; s.maxPartCombined = p; }
         sorted0[idx] = l0;
         sorted1[idx] = l1;
-        sortedComb[idx] = l0 + l1;
         ++idx;
+    }
+    if (params.pgoLedger && params.fusedBarrier &&
+        params.ccxHostLane >= 0 && static_cast<uint32_t>(params.ccxHostLane) < kMaxParts &&
+        ordN >= 16u && s.sumAll > 0.0)
+    {
+        const auto hScores = computeHostCandidateScores(parts, s.load0, s.load1, isolatedCount, params);
+        uint32_t bestHostP = isolatedCount;
+        for (uint32_t p = isolatedCount + 1u; p < kMaxParts; ++p)
+        {
+            if (hScores[p] + 1e-9 < hScores[bestHostP]) bestHostP = p;
+        }
+        s.hostCandPart = bestHostP;
+        s.hostOverheadUnits = 0.36 * (s.sumAll / static_cast<double>(ordN));
+        s.effCombined[bestHostP] += s.hostOverheadUnits;
+    }
+    for (uint32_t r = 0; r < ordN; ++r)
+    {
+        const uint32_t p = isolatedCount + r;
+        const double effC = s.effCombined[p];
+        if (r == 0 || effC > s.maxCombined)
+        {
+            s.maxCombined = effC;
+            s.maxPartCombined = p;
+        }
+        sortedComb[r] = effC;
     }
     std::sort(sorted0.begin(), sorted0.begin() + ordN, std::greater<double>());
     std::sort(sorted1.begin(), sorted1.begin() + ordN, std::greater<double>());
@@ -1222,6 +1457,8 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
             const double sf = static_cast<double>(pm.staticFull);
             const double dpicBits = static_cast<double>(pm.dpicOperandBits + pm.dpicResultBits);
             partStaticFloor[p] = params.alphaRaw * sf
+                               + pgoStaticFootprintOverflowHinge(pm.staticFull, ordMeanStaticForHinge, pm.exp0 + pm.exp1, ordMeanExpScaled)
+                               + pgoTwoEvalOverheadUnits(pm, ordMeanStatic, params.pgoLedger)
                                + pgoBundledRecvOverflowHinge(pm.bundledRecvWords,
                                                              ordMeanStaticForHinge,
                                                              params.pgoBitmaskBoundary)
@@ -1231,7 +1468,8 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
                                + params.pgoSendCommScale * (0.20 * static_cast<double>(pm.uniqueSentWords))
                                + params.pgoRecvCommScale * pgoStaticRecvBasis(pm.bundledRecvWords,
                                                                               pm.unbundledRecvWords,
-                                                                              params.pgoBitmaskBoundary);
+                                                                              params.pgoBitmaskBoundary,
+                                                                              params.pgoLayoutTransfer);
         }
 
         double bEnvMean = 0.0;
@@ -1239,37 +1477,39 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
         std::array<double, kMaxPgoBuckets> wlWeightSum{};
         std::array<double, kMaxPgoBuckets> wlEnvSum{};
         std::array<double, kMaxPgoBuckets> wlMeanSum{};
-        std::array<double, kMaxParts> sortedB{};
-
-        for (uint32_t b = 0; b < nBuck; ++b)
+        BucketLoads loads;
+        std::array<double, kMaxPgoBuckets> sums{}, envelopes{};
+        for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
         {
-            const double wb = params.pgoBucketWeights[b];
-            if (wb <= 0.0) continue;
-            double bSum = 0.0;
-            uint32_t k = 0;
-            for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
+            const auto &pm = parts[p];
+            for (uint32_t b = 0; b < nBuck; ++b)
             {
-                const auto &pm = parts[p];
                 const double eB = static_cast<double>(pm.bucketExp0[b]) / kExpScale;
                 const double sentB = static_cast<double>(pm.bucketActSentUnits[b]) / kFlipScale;
                 const double recvB = static_cast<double>(pm.bucketActRecvUnits[b]) / kFlipScale;
                 const double lB = partStaticFloor[p]
                                 + (1.0 - params.alphaRaw) * eB
                                 + params.pgoSendCommScale * (4.0 * sentB)
-                                + params.pgoRecvCommScale * (10.0 * recvB);
-                sortedB[k++] = lB;
-                bSum += lB;
+                                + params.pgoRecvCommScale * (10.0 * recvB)
+                                + ((p == s.hostCandPart) ? s.hostOverheadUnits : 0.0);
+                loads[p - isolatedCount][b] = lB;
+                sums[b] += lB;
             }
-            std::sort(sortedB.begin(), sortedB.begin() + ordN, std::greater<double>());
-            double envB = 0.0;
-            double tw = 1.0;
-            for (uint32_t r = 0; r < ordN; ++r)
-            {
-                envB += tw * sortedB[r];
-                tw *= params.theta;
-            }
-            envB /= wSum;
-            const double muB = bSum / static_cast<double>(ordN);
+        }
+        rankBucketLoads(loads, ordN, nBuck);
+        double tw = 1.0;
+        for (uint32_t r = 0; r < ordN; ++r)
+        {
+            for (uint32_t b = 0; b < nBuck; ++b)
+                envelopes[b] += tw * loads[r][b];
+            tw *= params.theta;
+        }
+        for (uint32_t b = 0; b < nBuck; ++b)
+        {
+            const double wb = params.pgoBucketWeights[b];
+            if (wb <= 0.0) continue;
+            const double envB = envelopes[b] / wSum;
+            const double muB = sums[b] / static_cast<double>(ordN);
             bEnvMean += wb * envB;
             muAll += wb * muB;
             const uint32_t wl = std::min<uint32_t>(nWl - 1u, params.pgoBucketWorkload[b]);
@@ -1334,6 +1574,7 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
         {
             for (uint32_t p = isolatedCount; p < kMaxParts; ++p)
             {
+                if (p == s.hostCandPart) continue;
                 const double combP = s.load0[p] + s.load1[p];
                 const double deficit = 0.85 * ordMean - combP;
                 if (deficit <= 0.0) continue;
@@ -1345,8 +1586,9 @@ inline PhaseScores computePhaseScores(const std::array<PartMetrics, kMaxParts> &
             }
         }
     }
+    const double km1ObjPenalty = pieceObjectiveWeight(params) * static_cast<double>(pieceKm1);
     s.objective = primaryEnv + params.etaSum * s.sumAll + params.commWeight * commPenalty +
-                  negCutPenalty + starvedPenalty;
+                  negCutPenalty + starvedPenalty + km1ObjPenalty;
     return s;
 }
 

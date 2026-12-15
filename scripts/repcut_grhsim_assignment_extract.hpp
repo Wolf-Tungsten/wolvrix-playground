@@ -3,6 +3,7 @@
 #include "../wolvrix/lib/transform/repcut.cpp"
 #include "transform/repcut_assignment_model.hpp"
 
+#include <bit>
 #include <iostream>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -58,9 +59,11 @@ namespace
         const grh::Graph &g;
         PhaseAData a;
         PhaseBData b;
-        std::vector<uint32_t> pieceWeights, edgeWeights, hyperWeights;
+        std::vector<uint32_t> nodeWeights, pieceWeights, edgeWeights, hyperWeights;
         RepcutAssignmentModel model;
         uint64_t readOnlyValues = 0, memoryValues = 0, effectValues = 0;
+        std::vector<uint64_t> readerWords;
+        std::vector<uint32_t> touchedWords;
 
         explicit Extractor(const grh::Graph &graph, bool cutRegisteredMemoryReads = false) : g(graph)
         {
@@ -73,7 +76,6 @@ namespace
             std::cout << "PHASE_A nodes=" << a.nodeToOp.size() << std::endl;
             b = buildAscs(g, a, inoutInputs, log, cutRegisteredMemoryReads);
             buildPieces(b, a, log);
-            std::vector<uint32_t> nodeWeights;
             std::vector<uint64_t> receiverExposure;
             std::vector<HyperGraph::HyperEdge> valueEdges;
             std::size_t clamps = 0;
@@ -83,6 +85,7 @@ namespace
             std::cout << "HYPERGRAPH BUILT" << std::endl;
             model.adapter = "grhsim-raw-structure-v2";
             model.atomCount = b.ascs.size();
+            readerWords.resize((b.ascs.size() + 63) / 64);
             model.featureNames = {"grhsim_v1_closure_work", "grhsim_v1_recurring_work",
                                   "raw_operation_count", "state_write_count"};
             model.pieces.reserve(b.pieces.size());
@@ -125,13 +128,12 @@ namespace
                       << " memory_values=" << memoryValues << " effect_values=" << effectValues << std::endl;
         }
 
-        std::vector<uint32_t> readers(grh::ValueId value) const
+        std::vector<uint32_t> readers(grh::ValueId value)
         {
             const auto users = g.valueUsers(value);
             if (users.empty()) return {};
             NodeId singleNode = kInvalidNode;
             bool multiNonEmpty = false;
-            std::size_t totalHint = 0;
             for (const auto &user : users)
             {
                 const NodeId node = a.findNode(user.operation);
@@ -140,22 +142,30 @@ namespace
                 if (atoms.empty()) continue;
                 if (singleNode == kInvalidNode) singleNode = node;
                 else if (node != singleNode) multiNonEmpty = true;
-                totalHint += atoms.size();
             }
             if (singleNode == kInvalidNode) return {};
             // phaseB.nodeToAscs[node] is strictly sorted and unique; skip redundant sort on single-node fanout.
             if (!multiNonEmpty) return b.nodeToAscs[singleNode];
-            std::vector<uint32_t> result;
-            result.reserve(totalHint);
+            // Multiple users often share most of their cones. Union the
+            // sorted ASC lists without materializing duplicate reader IDs.
+            touchedWords.clear();
             for (const auto &user : users)
             {
-                const NodeId node = a.findNode(user.operation);
-                const auto &atoms = b.nodeToAscs[node];
-                result.insert(result.end(), atoms.begin(), atoms.end());
+                for (const uint32_t atom : b.nodeToAscs[a.requireNode(user.operation)])
+                {
+                    const uint32_t word = atom / 64;
+                    if (readerWords[word] == 0) touchedWords.push_back(word);
+                    readerWords[word] |= uint64_t{1} << (atom % 64);
+                }
             }
-            // A direct top-level output reads from the value's owner; its
-            // otherwise-empty output ASC does not create another unit reader.
-            sortUnique(result);
+            std::sort(touchedWords.begin(), touchedWords.end());
+            std::vector<uint32_t> result;
+            for (const uint32_t word : touchedWords)
+            {
+                for (uint64_t mask = readerWords[word]; mask; mask &= mask - 1)
+                    result.push_back(word * 64 + std::countr_zero(mask));
+                readerWords[word] = 0;
+            }
             return result;
         }
 
@@ -193,7 +203,7 @@ namespace
                 {
                     for (const auto value : g.opResults(rd))
                     {
-                        const auto consumers = readers(value);
+                        auto consumers = readers(value);
                         if (!hasOwner)
                         {
                             if (memory)
@@ -203,7 +213,7 @@ namespace
                             }
                             if (!consumers.empty()) ++readOnlyValues;
                             model.values.push_back({value.index, kRepcutNoAtom,
-                                static_cast<uint64_t>(g.valueWidth(value)), consumers, inferredOwner});
+                                static_cast<uint64_t>(g.valueWidth(value)), std::move(consumers), inferredOwner});
                             continue;
                         }
                         if (memory)
@@ -216,7 +226,7 @@ namespace
                             }
                         }
                         model.values.push_back({value.index, ownerAtom,
-                                                static_cast<uint64_t>(g.valueWidth(value)), consumers});
+                                                static_cast<uint64_t>(g.valueWidth(value)), std::move(consumers)});
                     }
                 }
             }

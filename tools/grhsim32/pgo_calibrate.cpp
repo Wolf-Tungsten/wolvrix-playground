@@ -9,11 +9,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <span>
@@ -21,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -150,6 +154,8 @@ double spearmanCorr(std::span<const double> xs, std::span<const double> ys)
 
 struct CalibrateOptions
 {
+    std::filesystem::path activityModelPath;
+    bool transfer = false;
     double lambda = 0.05;
     double bankedRowOps = 0.5;
     bool autoBankedRowOps = true; // empirically calibrate pgoBankedRowOps via joint bounded ridge regression
@@ -251,56 +257,59 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     ModelData out = inModel;
     out.pgoCalibrated = true;
     out.pgoBitmaskBoundary = opts.bitmaskBoundary;
+    if (!opTable.nonSingleEvalAtoms.empty())
+    {
+        out.atomNonSingleEval.assign(out.atomCount, 0u);
+        for (uint32_t a : opTable.nonSingleEvalAtoms)
+        {
+            if (a < out.atomCount) out.atomNonSingleEval[a] = 1u;
+        }
+    }
     out.pgoBankedRowOps = opts.bankedRowOps;
     out.pgoGammaDpic = opts.autoGammaDpic ? 2.0 : opts.fixedGammaDpic;
 
     const double invSampled = 1.0 / static_cast<double>(std::max<uint64_t>(1ULL, prof.sampledCycles));
     const uint32_t numBuckets = (prof.numBuckets >= 2 && prof.numBuckets <= kMaxPgoBuckets) ? prof.numBuckets : 0u;
-    std::unordered_map<uint64_t, double> computeRateByHash;
-    std::unordered_map<uint64_t, double> commitRateByHash;
-    std::unordered_map<uint64_t, double> computeStmtByHash;
-    std::unordered_map<uint64_t, double> commitStmtByHash;
-    std::unordered_map<uint64_t, uint8_t> computeSnCodeByHash;
-    std::unordered_map<uint64_t, uint32_t> computeProfIdxByHash;
-    std::unordered_map<uint64_t, uint32_t> commitProfIdxByHash;
-    computeRateByHash.reserve(prof.opSamples.size() + 16);
-    computeSnCodeByHash.reserve(prof.opSamples.size() + 16);
-    commitRateByHash.reserve(prof.opSamples.size() / 4 + 16);
-    if (numBuckets >= 2)
+    // Keep all observations of one operation together. Compute and commit
+    // samples can share a symbol but have different rate limits.
+    struct Emission
     {
-        computeProfIdxByHash.reserve(prof.opSamples.size() + 16);
-        commitProfIdxByHash.reserve(prof.opSamples.size() / 4 + 16);
-    }
+        uint16_t stmtQ4 = 3 * 16;
+        uint8_t snCode = 0;
+    };
+    struct Observation
+    {
+        double rate = 0;
+        uint32_t bucket = UINT32_MAX;
+        Emission emission;
+    };
+    std::unordered_map<uint64_t, Observation> compute, commit;
+    compute.reserve(prof.opSamples.size());
+    commit.reserve(prof.opSamples.size() / 4);
+    bool hasEmittedStmts = false;
     for (std::size_t sIdx = 0; sIdx < prof.opSamples.size(); ++sIdx)
     {
         const auto &s = prof.opSamples[sIdx];
+        const bool isCommit = (s.isCommitEn & 1u) != 0u;
+        auto &obs = (isCommit ? commit : compute)[s.opSymHash];
         const double copies = static_cast<double>(std::max<uint8_t>(1u, s.copyCount));
         const double meanFires = (s.sumFires > 0)
             ? (static_cast<double>(s.sumFires) / copies)
             : static_cast<double>(s.minFires);
-        if ((s.isCommitEn & 1u) != 0u)
+        obs.rate = std::clamp(meanFires * invSampled, 0.0, isCommit ? 1.0 : 4.0);
+        if (numBuckets >= 2 && sIdx < prof.opBucketProfileIdx.size())
+            obs.bucket = prof.opBucketProfileIdx[sIdx];
+        if (!isCommit)
         {
-            commitRateByHash[s.opSymHash] = std::clamp(meanFires * invSampled, 0.0, 1.0);
-            if (s.emittedStmtQ4 > 0)
-                commitStmtByHash[s.opSymHash] = static_cast<double>(s.emittedStmtQ4) / 16.0;
-            if (numBuckets >= 2 && sIdx < prof.opBucketProfileIdx.size())
-                commitProfIdxByHash[s.opSymHash] = prof.opBucketProfileIdx[sIdx];
-        }
-        else
-        {
-            // Preserve exact work-conserving meanFires across partition copies so shared multi-atom
-            // combinational cones are never artificially discounted or splintered during global repartitioning.
-            computeRateByHash[s.opSymHash] = std::clamp(meanFires * invSampled, 0.0, 4.0);
             const uint8_t snCode = static_cast<uint8_t>(s.isCommitEn >> 1u);
-            if (snCode > 0u)
-                computeSnCodeByHash[s.opSymHash] = snCode;
+            if (snCode > 0u) obs.emission.snCode = snCode;
             if (s.emittedStmtQ4 > 0)
-                computeStmtByHash[s.opSymHash] = static_cast<double>(s.emittedStmtQ4) / 16.0;
-            if (numBuckets >= 2 && sIdx < prof.opBucketProfileIdx.size())
-                computeProfIdxByHash[s.opSymHash] = prof.opBucketProfileIdx[sIdx];
+            {
+                obs.emission.stmtQ4 = s.emittedStmtQ4;
+                hasEmittedStmts = true;
+            }
         }
     }
-    const bool hasEmittedStmts = !computeStmtByHash.empty();
 
     std::unordered_map<uint64_t, double> valSliceRateByHash;
     std::unordered_map<uint64_t, uint32_t> valSliceProfIdxByHash;
@@ -343,6 +352,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     std::vector<uint8_t> consHop(numOps, 0u);
     std::vector<uint32_t> opRateProfIdx(numBuckets >= 2 ? numOps : 0u, UINT32_MAX);
 
+    std::vector<Emission> emitted(hasEmittedStmts ? numOps : 0u);
     // 1a. Direct empirical observations
     for (std::size_t i = 0; i < numOps; ++i)
     {
@@ -350,38 +360,22 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         if ((rec.flags & 0x10u) != 0u) continue; // decoupled cold-only cone
         const auto cls = static_cast<OpPgoClass>(rec.flags & 0x07u);
         if (cls == OpPgoClass::kDpicCall) continue;
-        if (cls == OpPgoClass::kCompute)
+        const auto &observed = cls == OpPgoClass::kCompute ? compute : commit;
+        if (const auto it = observed.find(rec.opSymHash); it != observed.end())
         {
-            if (const auto it = computeRateByHash.find(rec.opSymHash); it != computeRateByHash.end())
-            {
-                rawRate[i] = it->second;
-                src[i] = RateSrc::kDirect;
-                if (numBuckets >= 2)
-                {
-                    if (const auto pit = computeProfIdxByHash.find(rec.opSymHash); pit != computeProfIdxByHash.end())
-                        opRateProfIdx[i] = pit->second;
-                }
-            }
+            rawRate[i] = it->second.rate;
+            src[i] = RateSrc::kDirect;
+            if (numBuckets >= 2) opRateProfIdx[i] = it->second.bucket;
+            if (hasEmittedStmts) emitted[i] = it->second.emission;
         }
-        else
+        else if (cls == OpPgoClass::kWriteConstEn)
         {
-            if (const auto it = commitRateByHash.find(rec.opSymHash); it != commitRateByHash.end())
-            {
-                rawRate[i] = it->second;
-                src[i] = RateSrc::kDirect;
-                if (numBuckets >= 2)
-                {
-                    if (const auto pit = commitProfIdxByHash.find(rec.opSymHash); pit != commitProfIdxByHash.end())
-                        opRateProfIdx[i] = pit->second;
-                }
-            }
-            else if (cls == OpPgoClass::kWriteConstEn)
-            {
-                rawRate[i] = 1.0;
-                src[i] = RateSrc::kConstEn;
-            }
+            rawRate[i] = 1.0;
+            src[i] = RateSrc::kConstEn;
         }
     }
+    compute.clear();
+    commit.clear();
 
     // 1b. Layered consumer-to-producer propagation for expression-inlined / PLA-folded compute ops
     for (unsigned sweep = 1u; sweep <= 24u; ++sweep)
@@ -522,6 +516,27 @@ ModelData calibratePostcutModel(const ModelData &inModel,
     constexpr double kPgoMinRateFloor = 0.001;
     const bool pureStaticTest = (opts.lambda >= 1.0);
 
+    // A packed activation tag identifies one dispatch shared by the emitted
+    // statements in a supernode. When moving cones, instruction-level work
+    // shrinks through inlining, but the shared dispatch and branch remain.
+    // Use exactly the same decomposition in the scalar and bucket ledgers.
+    const bool transfer = opts.transfer && opts.bitmaskBoundary && hasEmittedStmts && !pureStaticTest;
+    out.pgoLayoutTransfer = transfer;
+    if (!opts.activityModelPath.empty() && (!transfer || numBuckets < 2))
+        throw std::runtime_error("activity model requires bucketed bitmask PGO with emitted statement costs and layout transfer");
+    // Inline expressions share their consumer's dispatch. The number of
+    // emitted statements misses work inside a statement. Charge a fraction
+    // of the normalized body at the consumer rate, with no dispatch fee.
+    const auto inlineUnits = [](const OpTableRecord &op, double rate) {
+        return 0.125 * static_cast<double>(op.bodyWork) * rate;
+    };
+    const auto computeRateUnits = [transfer](double statements, uint8_t groupSize) {
+        if (!groupSize) return 1.15 * statements;
+        const double body = (groupSize >= 12u && statements > 20.0)
+            ? 20.0 + 0.60 * (statements - 20.0) : statements;
+        return transfer ? 0.50 * body + 40.0 / groupSize : 0.85 * body + 20.0 / groupSize;
+    };
+
     // Physically grounded PGO execution cost for commit-batch write ops (zero symbol/module hardcoding):
     // - Non-sparse kMemoryWritePort (`isMem`) emits an ungrouped every-cycle enable load+branch inside
     //   hot_event_posedge_ commit batches (paying static guard/I-cache check + Bernoulli 4*p*(1-p)
@@ -550,7 +565,10 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     (1.0 - effWriteLambda) * empDataTau + effWriteLambda * static_cast<double>(rec.staticDataTau),
                     kPgoMinRateFloor,
                     1.0);
-                return 0.60 * pData;
+                // A permanently enabled write still loads and compares the
+                // old value even if the data is unchanged.
+                return transfer && cls == OpPgoClass::kWriteConstEn
+                    ? 0.25 + 3.0 * pData : 0.60 * pData;
             }
             const double enGroup = static_cast<double>(std::max<uint16_t>(1u, rec.enGroup));
             // Non-sparse kWriteGuarded registers pay a light predicted-not-taken enable guard check
@@ -566,7 +584,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 const double guardMispred = (cls == OpPgoClass::kWriteGuarded)
                     ? ((2.20 / enGroup) * 4.0 * p * (1.0 - p))
                     : 0.0;
-                return guardCheck + guardMispred + 0.60 * p;
+                return guardCheck + guardMispred + (transfer ? 1.50 : 0.60) * p;
             }
             const double p = hasAnyRate
                 ? std::clamp((1.0 - effWriteLambda) * empRate + effWriteLambda * static_cast<double>(rec.staticPrior), 0.0, 1.0)
@@ -574,7 +592,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
             const double guardMispred = (cls == OpPgoClass::kWriteGuarded)
                 ? ((2.20 / enGroup) * 4.0 * p * (1.0 - p))
                 : 0.0;
-            return guardCheck + guardMispred + 0.20 * p;
+            return guardCheck + guardMispred + (transfer ? 0.50 : 0.20) * p;
         }
 
         const double wWords = static_cast<double>(std::max<uint32_t>(1u, rec.bodyWork));
@@ -651,21 +669,7 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                         4.0);
                     if (hasEmittedStmts)
                     {
-                        const auto sit = computeStmtByHash.find(rec.opSymHash);
-                        const double wStmt = (sit != computeStmtByHash.end()) ? sit->second : 3.0;
-                        const auto snIt = computeSnCodeByHash.find(rec.opSymHash);
-                        const uint8_t snCode = (snIt != computeSnCodeByHash.end()) ? snIt->second : 0u;
-                        if (snCode >= 1u)
-                        {
-                            const double effW = (snCode >= 12u && wStmt > 20.0)
-                                ? (20.0 + 0.60 * (wStmt - 20.0))
-                                : wStmt;
-                            units = (0.85 * effW + 20.0 / static_cast<double>(snCode)) * p + 0.02;
-                        }
-                        else
-                        {
-                            units = 1.15 * wStmt * p + 0.02;
-                        }
+                        units = computeRateUnits(emitted[i].stmtQ4 / 16.0, emitted[i].snCode) * p + 0.02;
                     }
                     else
                     {
@@ -675,7 +679,8 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 }
                 else if (src[i] == RateSrc::kConsProp)
                 {
-                    if (!hasEmittedStmts)
+                    if (transfer) units = inlineUnits(rec, rawRate[i]);
+                    else if (!hasEmittedStmts)
                     {
                         const double p = std::clamp(
                             (1.0 - effComputeLambda) * rawRate[i] + effComputeLambda * static_cast<double>(rec.staticPrior),
@@ -813,7 +818,8 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
         const double x1 = 10.0 * actRecv + pgoStaticRecvBasis(pm.bundledRecvWords,
                                                               pm.unbundledRecvWords,
-                                                              opts.bitmaskBoundary);
+                                                              opts.bitmaskBoundary,
+                                                              transfer);
         const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
         const double x3 = static_cast<double>(pm.banked);
         const double yRtl = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]);
@@ -868,7 +874,8 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                 const double actSent = static_cast<double>(pm.activeSentWordUnits) / kFlipScale;
                 const double x1 = 10.0 * actRecv + pgoStaticRecvBasis(pm.bundledRecvWords,
                                                                       pm.unbundledRecvWords,
-                                                                      opts.bitmaskBoundary);
+                                                                      opts.bitmaskBoundary,
+                                                                      transfer);
                 const double x2 = 4.0 * actSent + 0.20 * static_cast<double>(pm.uniqueSentWords);
                 const double x3 = static_cast<double>(pm.banked);
                 const double yRtl = std::max(0.0, prof.partEvalMs[p] - partDpiMs[p]);
@@ -1262,6 +1269,19 @@ ModelData calibratePostcutModel(const ModelData &inModel,
         }
     }
 
+    // Keep the Stage-1 regression for calibration above. When transferring to
+    // a new bitmask layout, retain one unit per banked update and the nominal
+    // sender cost. Sparse receiver pulls skip most of the old word scan.
+    if (transfer)
+    {
+        if (opts.autoBankedRowOps) out.pgoBankedRowOps = std::max(1.0, out.pgoBankedRowOps);
+        if (opts.autoCommScale)
+        {
+            out.pgoSendCommScale = std::max(1.0, out.pgoSendCommScale);
+            out.pgoRecvCommScale = std::min(0.45, out.pgoRecvCommScale);
+        }
+    }
+
     // 4d. Populate POSTCUT4 steady-state multi-bucket / multi-workload vectors and reconcile
     //     scalar demandFixedExp0 & valueFlipRateQ to exact weighted-mean conservation.
     if (!pureStaticTest && numBuckets >= 2)
@@ -1362,20 +1382,8 @@ ModelData calibratePostcutModel(const ModelData &inModel,
             const auto cls = static_cast<OpPgoClass>(rec.flags & 0x07u);
             if (cls == OpPgoClass::kDpicCall) continue;
 
-            double wStmt = 3.0;
-            uint8_t snCode = 0u;
-            if (cls == OpPgoClass::kCompute && src[i] == RateSrc::kDirect && hasEmittedStmts)
-            {
-                const auto sit = computeStmtByHash.find(rec.opSymHash);
-                if (sit != computeStmtByHash.end()) wStmt = sit->second;
-                const auto snIt = computeSnCodeByHash.find(rec.opSymHash);
-                if (snIt != computeSnCodeByHash.end()) snCode = snIt->second;
-            }
-            const double opRateUnit = (snCode >= 1u)
-                ? (0.85 * ((snCode >= 12u && wStmt > 20.0) ? (20.0 + 0.60 * (wStmt - 20.0)) : wStmt)
-                   + 20.0 / static_cast<double>(snCode))
-                : (1.15 * wStmt);
-
+            const Emission cost = hasEmittedStmts ? emitted[i] : Emission{};
+            const double opRateUnit = computeRateUnits(cost.stmtQ4 / 16.0, cost.snCode);
             uint64_t *dstRow = demRtlBucketExp.data() + static_cast<std::size_t>(rec.demandId) * B;
             for (uint32_t b = 0; b < B; ++b)
             {
@@ -1398,7 +1406,8 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     }
                     else if (src[i] == RateSrc::kConsProp)
                     {
-                        if (!hasEmittedStmts)
+                        if (transfer) units = inlineUnits(rec, opRateB(i));
+                        else if (!hasEmittedStmts)
                         {
                             const double p = std::clamp(
                                 (1.0 - effBucketLambda) * opRateB(i) + effBucketLambda * static_cast<double>(rec.staticPrior),
@@ -1444,6 +1453,33 @@ ModelData calibratePostcutModel(const ModelData &inModel,
                     dstRow[b] += std::max<uint64_t>(1ULL, static_cast<uint64_t>(std::llround(64.0 * units)));
                 }
             }
+        }
+
+        // A small timing delta can change a discrete cut and all subsequent
+        // moves. Generate and refine candidates from the same activation
+        // counts, before applying measured CPI ratios and DPI latency. Keep
+        // the timed model below for comparing solutions and assigning CCXs.
+        if (!opts.activityModelPath.empty())
+        {
+            ModelData activity = out;
+            activity.pgoGammaDpic = opts.fixedGammaDpic;
+            activity.pgoBankedRowOps = 1.0;
+            activity.pgoSendCommScale = 1.0;
+            activity.pgoRecvCommScale = 0.25; // nominal sparse receiver slope
+            activity.demandBucketExp0.resize(demRtlBucketExp.size());
+            for (std::size_t d = 0; d < nDem; ++d)
+            {
+                double mean = 0.0;
+                for (uint32_t b = 0; b < B; ++b)
+                {
+                    const auto idx = d * B + b;
+                    const auto units = std::min<uint64_t>(UINT32_MAX, demRtlBucketExp[idx]);
+                    activity.demandBucketExp0[idx] = static_cast<uint32_t>(units);
+                    mean += out.pgoBucketWeights[b] * static_cast<double>(units);
+                }
+                activity.demandFixedExp0[d] = static_cast<uint64_t>(std::llround(mean));
+            }
+            writeBinaryModel(activity, opts.activityModelPath);
         }
 
         // Per-bucket direct DPI work
@@ -1543,6 +1579,8 @@ void writeCalibrationReport(const std::filesystem::path &reportPath,
     os << "{\n";
     os << "  \"warmup_cycles\": " << prof.warmupCycles << ",\n";
     os << "  \"sampled_cycles\": " << prof.sampledCycles << ",\n";
+    os << "  \"layout_transfer_requested\": " << (opts.transfer ? "true" : "false") << ",\n";
+    os << "  \"layout_transfer_active\": " << (pgoModel.pgoLayoutTransfer ? "true" : "false") << ",\n";
     os << "  \"pgo_workload_count\": " << pgoModel.pgoWorkloadCount << ",\n";
     os << "  \"pgo_bucket_count\": " << pgoModel.pgoBucketCount << ",\n";
     os << "  \"lambda\": " << opts.lambda << ",\n";
@@ -1605,23 +1643,40 @@ void writeCalibrationReport(const std::filesystem::path &reportPath,
 class FastHgrWriter
 {
     FILE *fp_ = nullptr;
-    std::vector<char> buf_;
     static constexpr std::size_t kCapacity = 4 * 1024 * 1024;
+    std::vector<char> buf_;
+    std::size_t used_ = 0;
 
 public:
-    explicit FastHgrWriter(const std::filesystem::path &path)
+    struct Pin
+    {
+        // The leading space is part of each one-based pin label.
+        char text[std::numeric_limits<uint32_t>::digits10 + 2]{' '};
+        uint8_t length = 0;
+        explicit Pin(uint32_t id)
+        {
+            length = static_cast<uint8_t>(std::to_chars(text + 1, text + sizeof(text), id).ptr - text);
+        }
+    };
+    void putPin(const Pin &pin)
+    {
+        ensure(sizeof(pin.text));
+        std::memcpy(buf_.data() + used_, pin.text, sizeof(pin.text));
+        used_ += pin.length;
+    }
+
+    explicit FastHgrWriter(const std::filesystem::path &path) : buf_(kCapacity)
     {
         if (!path.parent_path().empty())
             std::filesystem::create_directories(path.parent_path());
         fp_ = std::fopen(path.c_str(), "wb");
         if (!fp_) throw std::runtime_error("failed to open output HGR: " + path.string());
-        buf_.reserve(kCapacity);
     }
     ~FastHgrWriter()
     {
         if (fp_)
         {
-            if (!buf_.empty()) (void)std::fwrite(buf_.data(), 1, buf_.size(), fp_);
+            if (used_ != 0) (void)std::fwrite(buf_.data(), 1, used_, fp_);
             std::fclose(fp_);
         }
     }
@@ -1630,21 +1685,21 @@ public:
 
     void flush()
     {
-        if (!buf_.empty())
+        if (used_ != 0)
         {
-            if (std::fwrite(buf_.data(), 1, buf_.size(), fp_) != buf_.size())
+            if (std::fwrite(buf_.data(), 1, used_, fp_) != used_)
                 throw std::runtime_error("buffered HGR write failed");
-            buf_.clear();
+            used_ = 0;
         }
     }
     void ensure(std::size_t n)
     {
-        if (buf_.size() + n > kCapacity) flush();
+        if (used_ + n > kCapacity) flush();
     }
     void putChar(char c)
     {
         ensure(1);
-        buf_.push_back(c);
+        buf_[used_++] = c;
     }
     void putStr(std::string_view s)
     {
@@ -1656,16 +1711,17 @@ public:
             return;
         }
         ensure(s.size());
-        buf_.insert(buf_.end(), s.begin(), s.end());
+        std::memcpy(buf_.data() + used_, s.data(), s.size());
+        used_ += s.size();
     }
     void putUint(uint64_t v)
     {
-        ensure(24);
-        const std::size_t old = buf_.size();
-        buf_.resize(old + 24);
-        auto [ptr, ec] = std::to_chars(buf_.data() + old, buf_.data() + old + 24, v);
-        (void)ec;
-        buf_.resize(static_cast<std::size_t>(ptr - buf_.data()));
+        // Format directly into unused storage. Resizing a vector for each
+        // integer would zero-fill the same spare bytes for every pin.
+        constexpr std::size_t digits = std::numeric_limits<uint64_t>::digits10 + 1;
+        ensure(digits);
+        char *begin = buf_.data() + used_;
+        used_ += static_cast<std::size_t>(std::to_chars(begin, begin + digits, v).ptr - begin);
     }
     void seekAndWrite(long offset, std::string_view data)
     {
@@ -1784,6 +1840,7 @@ std::vector<uint32_t> readIsolatedFromJson(const std::filesystem::path &path)
 
 struct ReweightHgrOptions
 {
+    bool transfer = false;
     uint32_t partitions = 32;
     uint64_t epsilonNum = 5;
     uint64_t epsilonDen = 100;
@@ -1797,6 +1854,16 @@ struct ReweightHgrOptions
     std::vector<uint32_t> forceIsolated;
     std::filesystem::path outModelPath;
 };
+
+// A discounted PGO axis can hide a large shared cone. For bitmask
+// boundaries, use the existing chunk budget for the first chunk too.
+constexpr uint32_t contractionChunkCount(double capacityRatio, bool bitmaskBoundary)
+{
+    constexpr double chunkTarget = 0.55;
+    const double wholeLimit = bitmaskBoundary ? chunkTarget : 0.80;
+    return capacityRatio <= wholeLimit ? 1u :
+        static_cast<uint32_t>(std::ceil(capacityRatio / chunkTarget));
+}
 
 struct ReweightHgrStats
 {
@@ -1814,10 +1881,43 @@ struct ReweightHgrStats
     std::array<uint64_t, 6> axisMax{};
 };
 
+// Build the same six-axis partitioning view before Stage-1 using only
+// structural priors. Keep the original POSTCUT1 file for real calibration.
+void applyStaticPrior(ModelData &model, const OpTableData &ops, bool bitmaskBoundary)
+{
+    if (model.pgoCalibrated) throw std::runtime_error("static prior requires a pre-profile model");
+    verifyOpTableConservation(model, ops);
+    model.pgoCalibrated = true; // use the activity-weighted ledger, without any workload buckets
+    model.pgoBitmaskBoundary = bitmaskBoundary;
+    model.pgoGammaDpic = CalibrateOptions{}.fixedGammaDpic;
+    model.pgoBankedRowOps = CalibrateOptions{}.bankedRowOps;
+    model.valueFlipRateQ.reserve(ops.values.size());
+    for (const auto &value : ops.values)
+    {
+        if (!std::isfinite(value.staticTau))
+            throw std::runtime_error("non-finite static state activity");
+        const auto tau = std::clamp(static_cast<double>(value.staticTau), 0.0, 1.0);
+        model.valueFlipRateQ.push_back(static_cast<uint16_t>(
+            std::max<long>(1, std::lround(tau * kFlipRateScale))));
+    }
+    if (!ops.nonSingleEvalAtoms.empty())
+    {
+        model.atomNonSingleEval.assign(model.atomCount, 0u);
+        for (const auto a : ops.nonSingleEvalAtoms)
+            model.atomNonSingleEval.at(a) = 1u;
+    }
+}
+
 ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
                                          const std::filesystem::path &outDir,
-                                         const ReweightHgrOptions &opts)
+                                         const ReweightHgrOptions &opts,
+                                         ModelData *timedModel = nullptr)
 {
+    if (timedModel && (!m.pgoLayoutTransfer || !timedModel->pgoLayoutTransfer ||
+        m.atomCount != timedModel->atomCount || m.demandOffsets != timedModel->demandOffsets ||
+        m.demandAtoms != timedModel->demandAtoms || m.pgoBucketCount != timedModel->pgoBucketCount ||
+        m.pgoBucketWeights != timedModel->pgoBucketWeights || m.valueBucketFlipQ != timedModel->valueBucketFlipQ))
+        throw std::runtime_error("activity and timed models do not describe the same profiled graph");
     if (!m.pgoCalibrated)
         throw std::runtime_error("reweight-hgr requires a PGO-calibrated POSTCUT2 model");
     if (m.atomCount < opts.partitions || opts.partitions <= 1)
@@ -2246,6 +2346,19 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         }
     }
 
+    // Keep the full mean-work constraint. The remaining axes are correlated
+    // estimates. Requiring each of them to fit epsilon independently forces
+    // the solver to split cheap-to-share cones. Only shrink the solver inputs,
+    // never the per-workload samples used by the exact post-cut evaluation.
+    if (opts.transfer && m.pgoBitmaskBoundary && m.pgoBucketCount >= 2)
+    {
+        constexpr double auxiliaryFraction = 0.35;
+        for (auto &row : weights)
+            for (std::size_t axis = 1; axis < row.size(); ++axis)
+                row[axis] = static_cast<uint64_t>(std::llround(
+                    (1.0 - auxiliaryFraction) * row[0] + auxiliaryFraction * row[axis]));
+    }
+
     // Ensure auxiliary balance axes (1..5: static footprint, workload/comm, burst PC) never cause
     // an Axis-0-feasible atom (whose true PGO dynamic runtime fits comfortably in one lane) to be
     // spuriously isolated onto its own dedicated core. Two passes guarantee post-clamp totals remain
@@ -2455,8 +2568,14 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
 
     const std::size_t totalEdges = dedupEdges.size();
     std::filesystem::create_directories(outDir);
+    // Each vertex can occur in many hyperedges in both graphs.
+    std::vector<FastHgrWriter::Pin> labels;
+    labels.reserve(nAtoms);
+    for (uint32_t atom = 0; atom < nAtoms; ++atom) labels.emplace_back(atom + 1u);
     const auto hgrPath = outDir / "initial_pgo.hgr";
-    {
+    // The full graph is read-only from here. Write it while constructing
+    // the reduced graph, joining before publishing the model.
+    auto fullGraph = std::async([&]() {
         FastHgrWriter output(hgrPath);
         output.putUint(totalEdges);
         output.putChar(' ');
@@ -2464,11 +2583,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         output.putStr(" 11 6\n");
         auto emitEdge = [&](std::span<const uint32_t> pins, uint32_t weight) {
             output.putUint(weight);
-            for (const uint32_t atom : pins)
-            {
-                output.putChar(' ');
-                output.putUint(static_cast<uint64_t>(atom) + 1u);
-            }
+            for (const uint32_t atom : pins) output.putPin(labels.at(atom));
             output.putChar('\n');
         };
         for (const auto &e : dedupEdges)
@@ -2489,7 +2604,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             output.putChar('\n');
         }
         output.close();
-    }
+    });
 
     // 4. Isolate oversized nodes, contract heavy high-degree twin-atom clusters into feasible
     //    super-vertices (preventing Mt-KaHyPar maxnet-ignore blindness & km1 local-minimum scattering),
@@ -2537,7 +2652,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
             for (uint32_t a : atoms)
                 for (std::size_t ax = 0; ax < 6; ++ax) sw[ax] += weights[a][ax];
             const double mr = maxRatio(sw);
-            const uint32_t chunks = (mr <= 0.80) ? 1u : static_cast<uint32_t>(std::ceil(mr / 0.55));
+            const uint32_t chunks = contractionChunkCount(mr, m.pgoBitmaskBoundary);
             if (chunks == 1u)
             {
                 contractedAtomTotal += static_cast<uint32_t>(atoms.size());
@@ -2665,11 +2780,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
                 if (remappedPins.size() >= 2)
                 {
                     reducedOut.putUint(cw);
-                    for (uint32_t mp : remappedPins)
-                    {
-                        reducedOut.putChar(' ');
-                        reducedOut.putUint(mp);
-                    }
+                    for (uint32_t mp : remappedPins) reducedOut.putPin(labels[mp - 1]);
                     reducedOut.putChar('\n');
                     ++keptEdges;
                 }
@@ -2677,16 +2788,10 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         }
         else
         {
-            struct VecHash {
-                std::size_t operator()(const std::vector<uint32_t> &v) const noexcept {
-                    uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(v.size()) * 0x9e3779b97f4a7c15ULL);
-                    for (uint32_t x : v)
-                        h ^= static_cast<uint64_t>(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                    return static_cast<std::size_t>(h);
-                }
-            };
-            std::vector<std::pair<std::vector<uint32_t>, uint64_t>> redEdges;
-            std::unordered_map<std::vector<uint32_t>, std::size_t, VecHash> redIdx;
+            // unordered_map owns the pin vectors. References remain valid
+            // across rehash, so the ordered output list only needs a span.
+            std::vector<DedupEdge> redEdges;
+            std::unordered_map<std::vector<uint32_t>, std::size_t, DedupSpanHash> redIdx;
             redEdges.reserve(dedupEdges.size());
             redIdx.reserve(dedupEdges.size());
             for (const auto &e : dedupEdges)
@@ -2698,23 +2803,20 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
                     if (mapped > 0) remappedPins.push_back(static_cast<uint32_t>(mapped));
                 }
                 if (remappedPins.size() < 2) continue;
-                std::sort(remappedPins.begin(), remappedPins.end());
+                if (!std::is_sorted(remappedPins.begin(), remappedPins.end()))
+                    std::sort(remappedPins.begin(), remappedPins.end());
                 remappedPins.erase(std::unique(remappedPins.begin(), remappedPins.end()), remappedPins.end());
                 if (remappedPins.size() < 2) continue;
-                auto [it, ins] = redIdx.emplace(remappedPins, redEdges.size());
-                if (ins) redEdges.emplace_back(remappedPins, e.weight);
-                else redEdges[it->second].second += e.weight;
+                auto [it, ins] = redIdx.try_emplace(remappedPins, redEdges.size());
+                if (ins) redEdges.push_back({it->first, e.weight});
+                else redEdges[it->second].weight += e.weight;
             }
             for (const auto &[pins, w] : redEdges)
             {
                 const uint32_t cw = static_cast<uint32_t>(
                     std::min<uint64_t>(std::max<uint64_t>(1ULL, w), static_cast<uint64_t>(INT_MAX)));
                 reducedOut.putUint(cw);
-                for (uint32_t mp : pins)
-                {
-                    reducedOut.putChar(' ');
-                    reducedOut.putUint(mp);
-                }
+                for (uint32_t mp : pins) reducedOut.putPin(labels[mp - 1]);
                 reducedOut.putChar('\n');
                 ++keptEdges;
             }
@@ -2737,6 +2839,7 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
         reducedOut.close();
     }
 
+    fullGraph.get();
     const auto isoJsonPath = outDir / "isolation_pgo.json";
     {
         std::ofstream isoOut(isoJsonPath, std::ios::out | std::ios::trunc);
@@ -2777,7 +2880,14 @@ ReweightHgrStats reweightHgrFromPgoModel(const ModelData &m,
     {
         ModelData updated = m;
         updated.atomHgrWeights = weights;
-        writeBinaryModel(updated, opts.outModelPath);
+        if (timedModel)
+        {
+            // Both models must use the same capacity constraints.
+            writeBinaryModel(updated, outDir / "postcut_model_activity_p2.bin");
+            timedModel->atomHgrWeights = std::move(updated.atomHgrWeights);
+            writeBinaryModel(*timedModel, opts.outModelPath);
+        }
+        else writeBinaryModel(updated, opts.outModelPath);
     }
 
     ReweightHgrStats st{};
@@ -3396,6 +3506,36 @@ int runSelfTest()
             rwOpts4.outModelPath = tmpDir / "model_postcut4_p2.bin";
             reweightHgrFromPgoModel(mPost4Read, tmpDir / "p2_v4_hgr", rwOpts4);
             const auto mV4P2 = readBinaryModel(rwOpts4.outModelPath);
+            // Changing wall-clock measurements must not move the candidate
+            // generation weights. The calibrated costs stay available to rank cuts.
+            auto stableOpts = v3Opts;
+            stableOpts.transfer = stableOpts.bitmaskBoundary = true;
+            stableOpts.gammaEmp = 0.35;
+            stableOpts.activityModelPath = tmpDir / "activity.bin";
+            auto timed = calibratePostcutModel(mR, tabR, profV3Read, assignR, 1, 256, stableOpts);
+            const auto active = readBinaryModel(stableOpts.activityModelPath);
+            auto varied = profV3Read;
+            for (std::size_t p = 0; p < varied.partEvalMs.size(); ++p)
+                varied.partEvalMs[p] *= p % 2 ? 0.5 : 1.5;
+            calibratePostcutModel(mR, tabR, varied, assignR, 1, 256, stableOpts);
+            const auto repeat = readBinaryModel(stableOpts.activityModelPath);
+            if (active.demandBucketExp0 != repeat.demandBucketExp0 ||
+                active.demandFixedExp0 != repeat.demandFixedExp0 ||
+                active.valueBucketFlipQ != repeat.valueBucketFlipQ)
+                throw std::runtime_error("activity model depends on elapsed time");
+            auto stableGraph = rwOpts4;
+            stableGraph.transfer = true;
+            stableGraph.outModelPath = tmpDir / "timed_p2.bin";
+            const auto stableDir = tmpDir / "stable";
+            const auto measured = timed.demandBucketExp0;
+            reweightHgrFromPgoModel(active, stableDir, stableGraph, &timed);
+            const auto activityP2 = readBinaryModel(stableDir / "postcut_model_activity_p2.bin");
+            const auto timedP2 = readBinaryModel(stableGraph.outModelPath);
+            if (activityP2.atomHgrWeights != timedP2.atomHgrWeights ||
+                activityP2.demandBucketExp0 != active.demandBucketExp0 ||
+                timedP2.demandBucketExp0 != measured)
+                throw std::runtime_error("inconsistent proposal and selection models");
+
             // Atom 1 (demand 0 -> profile 0) is Workload-0 heavy (0.6 vs 0.1),
             // Atom 2 (demand 1 -> profile 1) is Workload-1 heavy (0.1 vs 0.6),
             // Atom 3 (demand 2 -> profile 2) bursts in opposite intra-workload phase (B1/B2 vs B0/B3),
@@ -3708,6 +3848,11 @@ int runSelfTest()
         }
         // Test 12: Heavy high-degree twin-atom cluster contraction + adaptive staticBlend
         {
+            if (contractionChunkCount(0.55, true) != 1u ||
+                contractionChunkCount(0.70, true) != 2u ||
+                contractionChunkCount(0.70, false) != 1u ||
+                contractionChunkCount(1.20, true) != 3u)
+                throw std::runtime_error("self-test failed: contraction chunk capacity budget");
             constexpr uint32_t kCluster = 1024;
             constexpr uint32_t kHot = 176;
             constexpr uint32_t kN = kCluster + kHot;
@@ -4064,6 +4209,29 @@ int runSelfTest()
             snOpts.autoGammaDpic = false;
             snOpts.fixedGammaDpic = 0.0;
             const auto mSnCal = calibratePostcutModel(mSn, tabSn, profSn, assignSn, 1, 256, snOpts);
+            auto transferOptions = snOpts;
+            transferOptions.bitmaskBoundary = true;
+            transferOptions.transfer = true;
+            const auto moved = calibratePostcutModel(mSn, tabSn, profSn, assignSn, 1, 256, transferOptions);
+            if (moved.demandFixedExp0[0] != static_cast<uint64_t>(std::llround(
+                    64.0 * ((0.50 * 39.2 + 40.0 / 16) * 0.50 + 0.02))))
+                throw std::runtime_error("packed dispatch transfer cost mismatch");
+            auto withInline = tabSn;
+            auto inlined = tabSn.ops.front();
+            inlined.opSymHash = fnv1a64("_sn_test_inline");
+            inlined.auxLinkRec = 0;
+            inlined.bodyWork = 8;
+            inlined.staticExpWork = 0;
+            withInline.ops.push_back(inlined);
+            const auto priced = calibratePostcutModel(mSn, withInline, profSn, assignSn, 1, 256, transferOptions);
+            if (priced.demandFixedExp0[0] != moved.demandFixedExp0[0] + 32)
+                throw std::runtime_error("inlined body must use its consumer rate");
+            writeBinaryModel(priced, tmpDir / "transfer.bin");
+            const auto restored = readBinaryModel(tmpDir / "transfer.bin");
+            if (!defaultObjectiveParamsForModel(restored).pgoLayoutTransfer ||
+                mSnCal.pgoLayoutTransfer || pgoStaticRecvBasis(4, 100, true) != 5.0 ||
+                pgoStaticRecvBasis(4, 100, true, true) != 126.0)
+                throw std::runtime_error("layout transfer receiver basis mismatch");
             // snCode=16, wStmt=52 -> effW = 20 + 0.60*32 = 39.2; (0.85*39.2 + 20/16)*0.50 + 0.02 = 17.305 units
             if (!(mSnCal.demandFixedExp0[0] > 64ULL * 16ULL && mSnCal.demandFixedExp0[0] < 64ULL * 20ULL))
             {
@@ -4074,6 +4242,64 @@ int runSelfTest()
             {
                 std::filesystem::remove_all(tmpDir);
                 throw std::runtime_error("self-test failed: kWriteGuarded 50% Bernoulli misprediction concavity missing");
+            }
+
+            // Test 17: nonSingleEvalAtoms OpTable/ModelData round-trip, additive two-eval overhead,
+            //          bitmask-boundary recv hinge relaxation, and banked overflow hinge preservation.
+            if (pgoBankedOverflowHinge(3500ULL, 100000.0) <= 0.0 ||
+                pgoBundledRecvOverflowHinge(3000ULL, 100000.0, true) != 0.0 ||
+                pgoBundledRecvOverflowHinge(3000ULL, 100000.0, false) <= 0.0)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: banked/bundled-recv hinge bitmaskBoundary guard mismatch");
+            }
+            tabSn.nonSingleEvalAtoms = {1u, 3u};
+            const auto opTabPath = tmpDir / "nse_optab.bin";
+            writeOpTable(tabSn, opTabPath);
+            const auto tabSnRead = readOpTable(opTabPath);
+            if (tabSnRead.nonSingleEvalAtoms != tabSn.nonSingleEvalAtoms)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: OpTableData nonSingleEvalAtoms round-trip mismatch");
+            }
+            snOpts.bitmaskBoundary = true;
+            const auto mNseCal = calibratePostcutModel(mSn, tabSnRead, profSn, assignSn, 1, 256, snOpts);
+            const auto nseModelPath = tmpDir / "nse_model.bin";
+            writeBinaryModel(mNseCal, nseModelPath);
+            const auto mNseRead = readBinaryModel(nseModelPath);
+            if (!mNseRead.pgoBitmaskBoundary ||
+                !mNseRead.isAtomNonSingleEval(1u) ||
+                mNseRead.isAtomNonSingleEval(2u) ||
+                !mNseRead.isAtomNonSingleEval(3u))
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: ModelData atomNonSingleEval binary round-trip mismatch");
+            }
+            const auto sumSplit = evaluateFull(mNseRead, std::vector<uint32_t>{0, 1, 2, 3, 4}, 1);
+            const auto sumColoc = evaluateFull(mNseRead, std::vector<uint32_t>{0, 1, 2, 1, 4}, 1);
+            const auto psSplit = computePhaseScores(
+                sumSplit.parts, 0ULL, 1, defaultObjectiveParamsForModel(mNseRead), 0ULL, 0ULL);
+            const auto psColoc = computePhaseScores(
+                sumColoc.parts, 0ULL, 1, defaultObjectiveParamsForModel(mNseRead), 0ULL, 0ULL);
+            const auto psBase = computePhaseScores(
+                evaluateFull(mSnCal, std::vector<uint32_t>{0, 1, 2, 3, 4}, 1).parts,
+                0ULL, 1, defaultObjectiveParamsForModel(mSnCal), 0ULL, 0ULL);
+            const double expectedTwoEvalAdd =
+                pgoTwoEvalOverheadUnits(sumSplit.parts[1], /*ordMeanStatic=*/0.0, /*pgoLedger=*/true);
+            if (expectedTwoEvalAdd < 50.0 ||
+                std::abs((psSplit.load0[1] + psSplit.load1[1]) -
+                         ((psBase.load0[1] + psBase.load1[1]) + expectedTwoEvalAdd)) > 1e-3 ||
+                std::abs((psSplit.load0[2] + psSplit.load1[2]) -
+                         (psBase.load0[2] + psBase.load1[2])) > 1e-6)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: pgoTwoEvalOverheadUnits did not apply additive dual-phase dispatch cost");
+            }
+            if (sumColoc.parts[1].nonSingleEvalAtoms != 2u || sumColoc.parts[3].nonSingleEvalAtoms != 0u ||
+                psColoc.sumAll + 49.0 >= psSplit.sumAll)
+            {
+                std::filesystem::remove_all(tmpDir);
+                throw std::runtime_error("self-test failed: co-locating nonSingleEvalAtoms counts mismatch");
             }
         }
     }
@@ -4097,6 +4323,8 @@ int main(int argc, char **argv)
             const std::filesystem::path inModelPath = argv[2];
             const std::filesystem::path outDir = argv[3];
             ReweightHgrOptions rwOpts{};
+            std::filesystem::path staticTable, activityPath;
+            bool bitmaskPrior = false;
             for (int i = 4; i < argc; ++i)
             {
                 const std::string arg = argv[i];
@@ -4125,6 +4353,10 @@ int main(int argc, char **argv)
                 else if (arg == "--static-blend") rwOpts.staticBlend = std::stod(needVal());
                 else if (arg == "--hot-blend") rwOpts.hotBlend = std::stod(needVal());
                 else if (arg == "--comm-blend") rwOpts.commBlend = std::stod(needVal());
+                else if (arg == "--layout-transfer") rwOpts.transfer = true;
+                else if (arg == "--activity-model") activityPath = needVal();
+                else if (arg == "--static-op-table") staticTable = needVal();
+                else if (arg == "--bitmask-boundary") bitmaskPrior = true;
                 else if (arg == "--piece-static-floor") rwOpts.pieceStaticFloor = std::stod(needVal());
                 else if (arg == "--state-edge-scale") rwOpts.stateEdgeScale = std::stod(needVal());
                 else if (arg == "--state-static-floor") rwOpts.stateStaticFloor = std::stod(needVal());
@@ -4135,8 +4367,14 @@ int main(int argc, char **argv)
             if (rwOpts.outModelPath.empty())
                 rwOpts.outModelPath = outDir / "postcut_model_pgo_p2.bin";
 
-            const auto m = readBinaryModel(inModelPath);
-            const auto st = reweightHgrFromPgoModel(m, outDir, rwOpts);
+            auto m = readBinaryModel(inModelPath);
+            if (!staticTable.empty())
+                applyStaticPrior(m, readOpTable(staticTable), bitmaskPrior);
+            else if (bitmaskPrior)
+                throw std::runtime_error("reweight-hgr --bitmask-boundary requires --static-op-table");
+            const auto st = activityPath.empty()
+                ? reweightHgrFromPgoModel(m, outDir, rwOpts)
+                : reweightHgrFromPgoModel(readBinaryModel(activityPath), outDir, rwOpts, &m);
             std::cout << "PGO_REWEIGHT_HGR nodes=" << st.nodes
                       << " edges=" << st.edges
                       << " (pieces=" << st.pieceEdges << " state=" << st.stateEdges << ")"
@@ -4163,10 +4401,11 @@ int main(int argc, char **argv)
                       << " calibrate <in_postcut_model.bin> <op_table.bin> <pgo_profile.bin>"
                       << " <stage1_assign.txt> <isolated_count> <max_bundle_bits>"
                       << " <out_postcut_model_pgo.bin> <report.json>"
-                      << " [--lambda 0.05] [--banked-ops auto|<val>] [--gamma-dpic auto|<val>]\n"
+                      << " [--layout-transfer] [--activity-model <output>] [--lambda 0.05] [--banked-ops auto|<val>] [--gamma-dpic auto|<val>]\n"
                       << "  " << argv[0]
                       << " reweight-hgr <in_postcut_model_pgo.bin> <out_dir>"
                       << " [--partitions 32] [--epsilon 5/100] [--static-blend 0.45]"
+                      << " [--layout-transfer] [--activity-model <input>] [--static-op-table <file> [--bitmask-boundary]]"
                       << " [--hot-blend 0.45] [--comm-blend 0.45] [--piece-static-floor 0.25]"
                       << " [--state-edge-scale 16] [--state-static-floor 0.05]"
                       << " [--preserve-isolation <isolation.json>] [--out-model <path>]\n";
@@ -4190,7 +4429,9 @@ int main(int argc, char **argv)
                 if (i + 1 >= argc) throw std::runtime_error("missing value for " + arg);
                 return argv[++i];
             };
-            if (arg == "--lambda") opts.lambda = std::stod(needVal());
+            if (arg == "--layout-transfer") opts.transfer = true;
+            else if (arg == "--activity-model") opts.activityModelPath = needVal();
+            else if (arg == "--lambda") opts.lambda = std::stod(needVal());
             else if (arg == "--banked-ops")
             {
                 const std::string v = needVal();

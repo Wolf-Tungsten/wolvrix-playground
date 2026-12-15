@@ -535,6 +535,18 @@ class CleanFlowTests(unittest.TestCase):
             self.assertTrue(flow.read(fused_dir / 'selection.json')['postcut_fused_barrier'])
             self.assertEqual(len(gf_selected.read_text().split()), 128)
 
+    def test_objcache_quoted_includes_preserve_directives_and_order(self):
+        source = (b'#include "first.hpp" // #include "comment.h"\r\n'
+                  b'#include <vector>\n// #include "ignored.hpp"\n'
+                  b'const char* text = "#include";\n  #pragma once\n'
+                  b'\t # include "sub/a#b.inc"\n\n'
+                  b'  #include"first.hpp"\n#\n include "line.h"\n'
+                  b'#include "trailing.h"')
+        self.assertEqual(flow._quoted_includes(source),
+                         ['first.hpp', 'sub/a#b.inc', 'first.hpp', 'line.h', 'trailing.h'])
+        for data in (b'', b'#', b'  #include', b'// #include "x"', b'plain code\n' * 1000):
+            self.assertEqual(flow._quoted_includes(data), [])
+
     def test_objcache_reuses_unchanged_units_and_invalidates_on_header_change(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -545,7 +557,8 @@ class CleanFlowTests(unittest.TestCase):
                 pkg = stage / 'package'
                 pkg.mkdir(parents=True)
                 (pkg / 'common.hpp').write_text(f'#pragma once\nconstexpr int K = {hdr_val};\n')
-                (pkg / 'a.cpp').write_text('#include "common.hpp"\nint fa() { return K + 1; }\n')
+                (pkg / 'nested.hpp').write_text('#pragma once\n\t# include "common.hpp"\n')
+                (pkg / 'a.cpp').write_text('  #include "nested.hpp"\nint fa() { return K + 1; }\n')
                 (pkg / 'b.cpp').write_text('int fb() { return 42; }\n')
                 (pkg / 'Makefile').write_text('SRCS := a.cpp b.cpp\n')
                 args = arguments(out)
@@ -574,6 +587,45 @@ class CleanFlowTests(unittest.TestCase):
                     self.assertFalse((stage / 'objects/a.o').exists())
                     self.assertFalse((stage / 'objects/b.o').exists())
                     self.assertTrue((pkg / 'libgrhsim_SimTop.a').is_file())
+
+    def test_target_retry_does_not_poison_object_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.objcache = root / 'cache'
+            pipe = flow.Pipeline(args)
+            run = pipe._run_compile_command
+
+            def fail_original(command, log):
+                if '-c' in command and retry_flag not in command:
+                    log.parent.mkdir(parents=True, exist_ok=True)
+                    log.write_text('Stack dump:\nRunning pass "slp-vectorizer" on function'
+                                   if retry_flag == '-fno-slp-vectorize'
+                                   else 'Cannot emit physreg copy instruction')
+                    raise RuntimeError('simulated backend error')
+                self.assertNotIn('-include-pch', command)
+                # Exercise the archive path even on non-x86 test hosts.
+                return run([arg for arg in command if arg != retry_flag], log)
+
+            for idx in range(5):
+                retry_flag = '-fno-slp-vectorize' if idx == 2 else '-mno-avx512f'
+                if idx == 1:
+                    # A dispatcher that wraps run_command must use the same target fallback.
+                    pipe.run_command = pipe.run_command
+                stage = root / str(idx)
+                pkg = stage / 'package'
+                pkg.mkdir(parents=True)
+                (pkg / 'a.cpp').write_text('int fa() { return 1; }\n')
+                (pkg / 'Makefile').write_text('SRCS := a.cpp\n')
+                with patch.object(pipe, 'harness', return_value=stage / 'emu'), \
+                     patch.object(flow, 'model_flags', return_value=['-std=c++20']), \
+                     patch.object(pipe, '_run_compile_command', fail_original if idx < 3 else run):
+                    pipe.compile(stage)
+                self.assertTrue((pkg / 'libgrhsim_SimTop.a').is_file())
+                self.assertEqual(flow.read(stage / 'compile-retries.json')[retry_flag],
+                                 ['a.cpp'] if idx < 3 else [])
+                self.assertEqual(flow.read(stage / 'objcache-stats.json')['cache_hits'],
+                                 1 if idx == 4 else 0)
 
     def test_parallel_pch_and_lpt_compile_preserve_archive_order(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1056,6 +1108,457 @@ class CleanFlowTests(unittest.TestCase):
         self.assertIn('run_xs_wolf_grhsim_repcut_emu', run_dry)
         self.assertIn('--pgo-calibrate --pgo-global-repartition', run_dry)
 
+    def test_stable_solver_spreads_physical_cores_over_packages_and_l3(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sysfs = Path(temp)
+            for cpu in range(16):
+                base = sysfs / f'cpu{cpu}'
+                (base / 'topology').mkdir(parents=True)
+                (base / 'cache/index3').mkdir(parents=True)
+                core = cpu % 8
+                pkg = core // 4 * 4
+                cache = core // 2 * 2
+                (base / 'topology/thread_siblings_list').write_text(f'{core},{core+8}')
+                (base / 'topology/package_cpus_list').write_text(f'{pkg}-{pkg+3},{pkg+8}-{pkg+11}')
+                (base / 'cache/index3/shared_cpu_list').write_text(f'{cache}-{cache+1},{cache+8}-{cache+9}')
+            physical = [0, 4, 2, 6, 1, 5, 3, 7]
+            self.assertEqual(flow.stable_solver_groups(range(16), 17, sysfs),
+                             [[c] for c in physical + [c + 8 for c in physical] + [0]])
+            self.assertEqual(flow.stable_solver_groups([1, 7, 8, 9], 4, sysfs),
+                             [[1], [7], [8], [9]])
+            self.assertEqual(flow.stable_solver_groups([4, 1], 3, sysfs / 'missing'),
+                             [[1], [4], [1]])
+            self.assertEqual(flow.parallel_solver_groups(range(16), 4, sysfs),
+                             [[0, 1], [4, 5], [2, 3], [6, 7]])
+            self.assertEqual(flow.parallel_solver_groups(range(16), 1, sysfs),
+                             [list(range(8))])
+            self.assertEqual(flow.parallel_solver_groups([1, 7, 8, 9], 4, sysfs),
+                             [[1], [7], [8], [9]])
+            self.assertEqual(flow.parallel_solver_groups([4, 1], 3, sysfs / 'missing'),
+                             [[1], [4], [1]])
+            # Keep the allowed sibling of a missing physical CPU, divide
+            # uneven packages without splitting a group across sockets.
+            groups = flow.parallel_solver_groups([1, 2, 3, 4, 7, 8, 9, 12], 3, sysfs)
+            self.assertEqual(groups, [[1, 8], [4, 7], [2, 3]])
+
+    def test_stable_solver_uses_one_cpu_per_seed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = arguments(Path(temp))
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.pgo_global_repartition = args.pgo_calibrate = True
+            args.pgo_stable_solve = True
+            args.repcut_receiver_pull = True
+            args.repcut_bitmask_boundary = True
+            pipe = flow.Pipeline(args)
+            pipe.cpus = list(range(32))
+            self.assertTrue(pipe.pgo_static_prior)
+            self.assertFalse(pipe.pgo_feedback_refine)
+            self.assertEqual(list(map(len, pipe._solver_groups(16))), [1] * 16)
+            args.pgo_buckets = 0
+            with self.assertRaisesRegex(ValueError, 'bucketed'):
+                flow.Pipeline(args)
+
+    def test_parallel_solver_preserves_pgo_models_and_runtime_cpus(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = arguments(Path(temp))
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.pgo_global_repartition = args.pgo_calibrate = True
+            args.repcut_receiver_pull = args.repcut_bitmask_boundary = True
+            args.pgo_parallel_solve = args.performance = True
+            args.runtime_cpus = '32-63'
+            pipe = flow.Pipeline(args)
+            self.assertTrue(pipe.pgo_static_prior and pipe.pgo_activity_solve)
+            self.assertFalse(pipe.pgo_stable_solve or pipe.pgo_feedback_refine)
+            self.assertEqual(pipe.pgo_p2_seeds, pipe.config['solver_runs'])
+            self.assertEqual(pipe.pgo_sample_cycles, 84000)
+            pipe.cpus = list(range(64))
+            with patch.object(flow, 'parallel_solver_groups', return_value=[[0, 1], [2, 3]]) as group:
+                self.assertEqual(pipe._solver_groups(2), [[0, 1], [2, 3]])
+                group.assert_called_once_with(pipe.cpus, 2)
+            self.assertEqual(pipe.runtime, list(range(32, 64)))
+            with patch.object(flow.subprocess, 'run') as run:
+                run.return_value.returncode = 0
+                def command(cmd, **env):
+                    pipe.run_command(cmd, pipe.out / 'experiment.log', env=dict(LC_ALL='C', **env))
+                    return run.call_args.kwargs['env'].get('MIMALLOC_ALLOW_LARGE_OS_PAGES')
+                partition = pipe.bin / 'grhsim32_partition'
+                self.assertEqual(command([pipe.bin / 'grhsim32_initial_graph']), '0')
+                self.assertEqual(command([pipe.bin / 'grhsim32_pgo_calibrate', 'reweight-hgr']), '0')
+                self.assertEqual(command(['numactl', '--membind=1', pipe.bin / 'grhsim32_postcut_refine',
+                                          'refine-batch']), '0')
+                self.assertEqual(command([partition, 'replay']), '0')
+                self.assertEqual(command([partition, 'replay'], MIMALLOC_ALLOW_LARGE_OS_PAGES='2'), '2')
+                self.assertIsNone(command([partition, 'replay'], MIMALLOC_LARGE_OS_PAGES='1'))
+                self.assertIsNone(command([partition, 'dce']))
+                self.assertIsNone(command(['taskset', '-c', '32-63', 'emu']))
+            args.pgo_stable_solve = True
+            with self.assertRaisesRegex(ValueError, 'choose either'):
+                flow.Pipeline(args)
+            args.pgo_stable_solve = False
+            args.pgo_buckets = 0
+            with self.assertRaisesRegex(ValueError, 'bucketed'):
+                flow.Pipeline(args)
+
+    def test_solver_cache_checks_inputs_and_validates_each_reduced_partition(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            self.assertIsNone(flow.Pipeline(args).pgo_solver_cache)
+            args.pgo_solver_cache = root / 'cache'
+            with self.assertRaisesRegex(ValueError, 'requires --pgo-stable-solve'):
+                flow.Pipeline(args)
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.pgo_global_repartition = args.pgo_calibrate = args.pgo_stable_solve = True
+            args.repcut_receiver_pull = args.repcut_bitmask_boundary = True
+            pipe = flow.Pipeline(args)
+            pipe.solver, pipe.solver_config = root / 'solver', root / 'preset'
+            reduced = root / 'sample.hgr'
+            for path in (pipe.solver, pipe.solver_config, reduced):
+                path.write_text(path.name)
+            isolation = dict(nodes=34, isolated=[0], contracted_groups=[[1, 2]])
+            calls = []
+
+            def command(cmd, log):
+                seed = int(cmd[cmd.index('--seed') + 1])
+                parts = int(cmd[cmd.index('-k') + 1])
+                calls.append(seed)
+                dest = Path(cmd[cmd.index('--partition-output-folder') + 1])
+                data = ''.join(f'{(i + seed) % parts}\n' for i in range(32))
+                (dest / 'result.KaHyPar').write_text(data)
+
+            def solve(folder, runs=2):
+                calls.clear()
+                rows = pipe._solve_candidates(reduced, isolation, [[i] for i in range(runs)],
+                                              root / folder, reuse_folder=True)
+                self.assertEqual([r['status'] for r in rows], ['pass'] * runs)
+                self.assertEqual([r['seed'] for r in rows if not r['solver_cache_hit']], sorted(calls))
+                record = flow.read(root / folder / 'solver-cache.json')
+                self.assertEqual(record['hits'], sorted(set(range(runs)) - set(calls)))
+                return [Path(r['assignment']).read_bytes() for r in rows]
+
+            with patch.object(pipe, 'run_command', side_effect=command):
+                expected = solve('cold')
+                self.assertEqual(sorted(calls), [0, 1])
+                self.assertEqual(solve('warm', 3)[:2], expected)
+                self.assertEqual(calls, [2])
+                cache = Path(flow.read(root / 'warm/solver-cache.json')['directory'])
+                # Misplaced and truncated entries must independently fall back.
+                (cache / '1').write_bytes((cache / '0').read_bytes())
+                self.assertEqual(solve('warm'), expected)
+                self.assertEqual(calls, [1])
+                (cache / '0').write_bytes(b'short')
+                self.assertEqual(solve('warm'), expected)
+                self.assertEqual(calls, [0])
+                self.assertEqual(solve('warm'), expected)
+                self.assertFalse(calls)
+                # Valid checksum, invalid coverage. If a solver then fails to
+                # produce a file, the old output directory is not a fallback.
+                store = flow.StableSolverCache(pipe.pgo_solver_cache, pipe.solver, pipe.solver_config,
+                                                reduced, isolation,
+                                                ['-k', 31, '-e', pipe.config['epsilon'], '-o', 'km1', '-t', 1])
+                self.assertEqual(store.directory, cache)
+                store.store(0, 'result.KaHyPar', b'0\n')
+                with patch.object(pipe, 'run_command', return_value=None):
+                    failed = pipe._solve_candidates(reduced, isolation, [[0]], root / 'warm', reuse_folder=True)
+                self.assertEqual(failed[0]['status'], 'failed')
+                self.assertEqual(solve('warm'), expected)
+                self.assertEqual(calls, [0])
+                for path in (reduced, pipe.solver, pipe.solver_config):
+                    path.write_bytes(path.read_bytes() + b'!')
+                    solve('warm')
+                    self.assertEqual(sorted(calls), [0, 1])
+                pipe.config['epsilon'] *= 2
+                solve('warm')
+                self.assertEqual(sorted(calls), [0, 1])
+                isolation['contracted_groups'] = [[2, 3]]
+                solve('warm')
+                self.assertEqual(sorted(calls), [0, 1])
+                with self.assertRaisesRegex(ValueError, 'single-threaded'):
+                    pipe._solve_candidates(reduced, isolation, [[0, 1]], root / 'parallel')
+
+    def test_parallel_candidates_use_disjoint_masks_and_separate_cache_keys(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.repcut_receiver_pull = args.repcut_bitmask_boundary = True
+            args.pgo_global_repartition = args.pgo_calibrate = args.performance = True
+            args.pgo_solver_cache = root / 'cache'
+            args.runtime_cpus = '0-31'
+            reduced = root / 'sample.hgr'
+            reduced.write_text('dummy')
+            preset = root / 'deterministic_preset.ini'
+            preset.write_text('parallel')
+            isolation = dict(nodes=32, isolated=[])
+            calls = {}
+
+            def command(cmd, log):
+                seed = cmd[cmd.index('--seed') + 1]
+                self.assertEqual(cmd[:2], ['taskset', '-c'])
+                self.assertEqual(cmd[cmd.index('-p') + 1] == preset, '--serial-multidim-refinement' in cmd)
+                self.assertNotIn('--fixed', cmd)
+                calls[seed] = (cmd[2], cmd[cmd.index('-t') + 1])
+                target = cmd[cmd.index('--partition-output-folder') + 1]
+                (target / 'result.KaHyPar').write_text(''.join(f'{i}\n' for i in range(32)))
+
+            def run(name, groups, parallel=True):
+                args.pgo_stable_solve = not parallel
+                args.pgo_parallel_solve = parallel
+                pipe = flow.Pipeline(args)
+                pipe.solver = pipe.solver_config = reduced
+                calls.clear()
+                with patch.object(pipe, 'run_command', side_effect=command):
+                    rows = pipe._solve_candidates(reduced, isolation, groups, root / name)
+                self.assertTrue(all(r['status'] == 'pass' for r in rows))
+                timing = root / name / 'solver-timing.json'
+                self.assertEqual(timing.exists(), parallel)
+                if parallel:
+                    report = flow.read(timing)
+                    self.assertEqual(report['pinned_cpus'], groups)
+                    self.assertEqual(report['threads'], list(map(len, groups)))
+                    windows = report['intervals_s']
+                    self.assertEqual([k for k, x in enumerate(windows) if x is not None], sorted(calls))
+                    span = (max(windows[k][1] for k in calls) - min(windows[k][0] for k in calls)
+                            if calls else 0.0)
+                    self.assertEqual(report['solver_span_s'], span)
+                    self.assertLessEqual(span, report['batch_s'])
+                return [r['solver_cache_hit'] for r in rows]
+
+            self.assertEqual(run('serial', [[3], [4]], False), [False, False])
+            self.assertEqual(run('narrow', [[3], [4]]), [False, False])
+            self.assertEqual(run('wide', [[2, 3], [4, 5, 6]]), [False, False])
+            self.assertEqual(calls, {0: ('2,3', 2), 1: ('4,5,6', 3)})
+            self.assertEqual(run('repeat', [[2, 3], [4, 5, 6]]), [True, True])
+            self.assertFalse(calls)
+            preset.write_text('changed')
+            self.assertEqual(run('preset', [[2, 3], [4, 5, 6]]), [False, False])
+            self.assertEqual(run('again', [[3], [4]], False), [True, True])
+
+    def test_solver_anchors_are_pairwise_incompatible(self):
+        # Zero axes, ties, several dimensions, and equality at the capacity.
+        weights = [(8, 0, 0), (0, 7, 0), (6, 6, 0), (2, 3, 0),
+                   (4, 4, 0), (4, 4, 0), (3, 3, 0), (3, 3, 0)]
+        fixed = flow.solver_anchors(weights, 3, 0)
+        self.assertEqual(len(fixed), 2)
+        self.assertEqual(len(set(fixed.values())), len(fixed))
+        self.assertTrue(all(0 <= block < 3 for block in fixed.values()))
+        self.assertTrue(all(any(a + b > c for a, b, c in zip(weights[i], weights[j], (10, 10, 0)))
+                            for i in fixed for j in fixed if i != j))
+        self.assertEqual(flow.solver_anchors([(0,)] * 4, 2, 0), {})
+        self.assertEqual(flow.solver_anchors([(3,), (3,), (2,), (2,)], 2, flow.Fraction(1, 5)), {})
+        self.assertEqual(flow.solver_anchors([(3,), (3,), (2,), (2,)], 2, 0), {0: 0, 1: 1})
+
+    def test_parallel_solver_verifies_fixed_vertices_and_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.repcut_receiver_pull = args.repcut_bitmask_boundary = True
+            args.pgo_global_repartition = args.pgo_calibrate = args.pgo_parallel_solve = True
+            args.pgo_solver_cache = root / 'cache'
+            pipe = flow.Pipeline(args)
+            pipe.solver = pipe.solver_config = root / 'solver'
+            pipe.solver.write_text('test')
+            (root / 'deterministic_preset.ini').write_text('deterministic')
+            reduced = root / 'sample.hgr'
+            reduced.write_text('0 4 11 2\n3 0\n3 0\n2 0\n2 0\n')
+            isolation = dict(nodes=32, isolated=list(range(28)))
+            runs = []
+
+            def command(cmd, log):
+                fixed = cmd[cmd.index('--fixed') + 1]
+                self.assertEqual(list(map(int, fixed.read_text().split())), [0, 1, 2, 3])
+                target = cmd[cmd.index('--partition-output-folder') + 1]
+                payload = '1\n0\n2\n3\n' if not runs else '0\n1\n2\n3\n'
+                (target / 'labels.KaHyPar').write_text(payload)
+                runs.append(cmd)
+
+            def solve(name):
+                return pipe._solve_candidates(reduced, isolation, [[2, 3]], root / name, initial=True)[0]
+
+            with patch.object(pipe, 'run_command', side_effect=command):
+                self.assertIn('fixed vertex', solve('violated')['error'])
+                self.assertFalse(solve('pass')['solver_cache_hit'])
+                self.assertTrue(solve('repeat')['solver_cache_hit'])
+                self.assertEqual(len(runs), 2)
+                self.assertIn('fixed', flow.read(root / 'pass/solver-cache.json')['inputs'])
+
+    def test_parallel_initial_capacity_filter_and_retry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.repcut_receiver_pull = args.repcut_bitmask_boundary = True
+            args.pgo_global_repartition = args.pgo_calibrate = args.pgo_parallel_solve = True
+            pipe = flow.Pipeline(args)
+            pipe.cpus = list(range(4))
+            inputs = (root / 'full.hgr', root / 'reduced.hgr', {'isolated': []}, [[0, 1], [2, 3]])
+            def candidates():
+                return [dict(status='pass', seed=i, assignment=str(root / f'a{i}')) for i in range(2)]
+            with (patch.object(pipe, '_solve_candidates') as retry,
+                  patch.object(flow.subprocess, 'check_output') as score):
+                score.return_value = '0 4 0\n1 9 1\n'
+                attempts, eligible, _ = pipe._initial_candidates(*inputs, candidates())
+                self.assertEqual(eligible, [attempts[1]])
+                retry.assert_not_called()
+                retry.return_value = candidates()
+                score.side_effect = ['0 4 0\n1 2 0\n', '0 6 1\n1 4 0\n']
+                attempts, eligible, _ = pipe._initial_candidates(*inputs, candidates())
+                self.assertEqual(eligible, [attempts[0]])
+                self.assertEqual([len(g) for g in retry.call_args.args[2]], [1, 1])
+                self.assertEqual(retry.call_args.args[3], root / 'solves/serial-retry')
+                prior = flow.read(root / 'solves/parallel-attempts.json')
+                self.assertFalse(any(row['capacity_feasible'] for row in prior))
+                retry.reset_mock()
+                pipe.seed_portfolio = root
+                score.side_effect = ['0 4 0\n1 2 0\n']
+                with self.assertRaisesRegex(RuntimeError, 'six-dimensional'):
+                    pipe._initial_candidates(*inputs, candidates())
+                retry.assert_not_called()
+
+    def test_solver_cache_rejects_unsafe_filenames_and_tolerates_write_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'input'
+            source.write_text('dummy')
+            cache = flow.StableSolverCache(root / 'cache', source, source, source, {}, ['-t', 1])
+            cache.store(0, '../outside.KaHyPar', b'labels')
+            self.assertIsNone(cache.lookup(0))
+            cache.store(0, 'a.KaHyPar', b'labels')
+            self.assertEqual(cache.lookup(0), ('a.KaHyPar', b'labels'))
+            self.assertIsNone(cache.lookup(1))
+            # A cache path occupied by a file must not abort a fresh solve.
+            broken = flow.StableSolverCache(source, source, source, source, {}, ['-t', 1])
+            with patch('sys.stderr'):
+                broken.store(0, 'a.KaHyPar', b'labels')
+            self.assertIsNone(broken.lookup(0))
+
+    def test_pgo_partition_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            args = arguments(out)
+            self.assertFalse(flow.Pipeline(args).pgo_feedback_refine)
+            args.pgo_feedback_refine = True
+            with self.assertRaisesRegex(ValueError, 'pgo-feedback-refine'):
+                flow.Pipeline(args)
+            args.performance = args.pgo_calibrate = args.pgo_global_repartition = True
+            args.postcut_refine = args.postcut_local_refine = args.postcut_fused_barrier = True
+            args.pgo_extra_image = [out / 'second']
+            p = flow.Pipeline(args)
+            self.assertTrue(p.pgo_feedback_refine)
+            flow.save(out / 'selection.json', dict(pgo_p2_model='model.bin', isolated=[]))
+            src = out / 'original.txt'
+            src.write_text('0\n')
+            folder = out / 'pgo-feedback'
+
+            def emit(dest, labels):
+                self.assertEqual(dest, folder)
+                dest.mkdir()
+                (dest / 'assignment.txt').write_bytes(labels.read_bytes())
+
+            def refine(cmd, log):
+                self.assertEqual(cmd[1], 'refine')
+                self.assertEqual(cmd[5], folder / 'assignment.txt')
+                self.assertIn('--fused-barrier', cmd)
+                weights = list(map(float, cmd[cmd.index('--part-work') + 1].read_text().split()))
+                self.assertEqual(len(weights), 32)
+                self.assertAlmostEqual(sum(weights), 32.0)
+                self.assertAlmostEqual(weights[0], weights[-1])
+                self.assertGreater(weights[0], weights[1])
+                cmd[6].write_text('1\n')
+                flow.save(cmd[7], dict(after=dict(neg_cut_pairs=0)))
+
+            parts = [2.] + [1.] * 31
+            zero = [0.] * 32
+            with patch.object(p, 'emit', emit), patch.object(p, 'run_command', refine), \
+                 patch.object(p, 'measure_pgo_work', side_effect=[
+                     (parts, zero, zero), ([10 * t for t in reversed(parts)], zero, zero)]):
+                result = p.refine_pgo_candidate(src)
+            self.assertEqual(result.read_text(), '1\n')
+            meta = flow.read(out / 'selection.json')
+            self.assertEqual(meta['retained_assignment'], str(result))
+            self.assertEqual(meta['pre_feedback_assignment'], str(src))
+            with patch.object(p, 'emit'), patch.object(p, 'measure_pgo_work', return_value=None):
+                with self.assertRaisesRegex(RuntimeError, 'missing PGO feedback'):
+                    p.refine_pgo_candidate(src)
+
+    def test_pgo_shared_counter_costs_and_saturation(self):
+        import struct
+        import grhsim32_pgo_probe as probe
+
+        # Two operations share the same counters but have different emitted
+        # statement costs. The third has both compute and commit observations.
+        parts = [
+            dict(part=0, num_compute_bits=1, num_commit_guards=1, bit_to_ops={0: [1, 2, 3]},
+                 bit_to_op_stmts={0: [16, 80, 64]}, bit_to_val_slices={}, guard_to_ops=[[3]]),
+            dict(part=1, num_compute_bits=1, num_commit_guards=0, bit_to_ops={0: [2, 1]},
+                 bit_to_op_stmts={0: [160, 48]}, bit_to_val_slices={}, guard_to_ops=[]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, profile = Path(tmp) / 'raw.bin', Path(tmp) / 'profile.bin'
+            raw.write_bytes(probe.PGO_RAW_MAGIC + struct.pack('<QQ6d', 0, 100, *([0.] * 6))
+                            + struct.pack('<7I', 1, 600, 1, 175, 1, 20, 0))
+            probe.convert_raw_counts_to_pgo_profile(raw, dict(num_parts=2, parts=parts), profile)
+            data = profile.read_bytes()
+            offset = len(probe.PGO_PROFILE_MAGIC) + struct.calcsize('<QQ96d')
+            self.assertEqual(struct.unpack_from('<Q', data, offset), (3,))
+            record = probe.MAPPED_OP_STRUCT
+            rows = [record.unpack_from(data, offset + 8 + i * record.size) for i in range(3)]
+            self.assertEqual(rows, [(1, 20, 400, 4, 2, 32, 420),
+                                    (2, 20, 400, 4, 2, 120, 420),
+                                    (3, 100, 100, 1, 1, 0, 100)])
+
+    def test_pgo_probe_overlay_shares_jobs_and_waits_for_clean_archive(self):
+        import threading
+        import grhsim32_pgo_probe as probe
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for jobs in (1, 2, 7, 128):
+                started = threading.Event()
+                clean_done = threading.Event()
+                overlay_done = threading.Event()
+                counts = {}
+
+                def clean(workers):
+                    counts['clean'] = workers
+                    if jobs > 1:
+                        self.assertTrue(started.wait(5))
+                    clean_done.set()
+
+                def overlay(source, stage, **kwargs):
+                    counts['overlay'] = kwargs['jobs']
+                    if jobs == 1:
+                        self.assertTrue(clean_done.is_set())
+                    started.set()
+                    self.assertTrue(clean_done.wait(5))
+                    stage.mkdir()
+                    overlay_done.set()
+                    return dict(num_parts=0, parts=[], top_module='example'), [stage / 'overlay.o']
+
+                def link(command, **kwargs):
+                    self.assertTrue(clean_done.is_set() and overlay_done.is_set())
+                    return subprocess.CompletedProcess(command, 0, stdout='')
+
+                with patch.object(probe, '_compile_probe_objects', side_effect=overlay), \
+                        patch.object(probe.subprocess, 'run', side_effect=link):
+                    built = probe.build_pgo_probe_stage(
+                        root, root / str(jobs), cxx='cxx', ar='ar', objcopy='objcopy',
+                        align_object_fn=None, harness_fn=lambda stage: stage / 'emu',
+                        env={}, jobs=jobs, compile_clean=clean)
+                self.assertEqual(built['manifest']['instrumented_tu_count'], 1)
+                self.assertEqual(sum(counts.values()), jobs if jobs > 1 else 2)
+                self.assertGreater(min(counts.values()), 0)
+
+            with patch.object(probe, '_compile_probe_objects', side_effect=RuntimeError('probe failed')), \
+                    patch.object(probe.subprocess, 'run') as link:
+                with self.assertRaisesRegex(RuntimeError, 'probe failed'):
+                    probe.build_pgo_probe_stage(
+                        root, root / 'failed', cxx='cxx', ar='ar', objcopy='objcopy',
+                        align_object_fn=None, harness_fn=None, env={}, jobs=4,
+                        compile_clean=lambda workers: None)
+                link.assert_not_called()
+
     def test_pgo_probe_instrumenter_and_pipeline_validation(self):
         import struct
         import grhsim32_pgo_probe as probe
@@ -1513,6 +2016,30 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(sel_meta2['pgo_p2_seeds'], 4)
             self.assertEqual(len(sel_meta2['p2_attempts']), 4)
 
+            # The static prior and layout transfer must preserve the
+            # raw model used by the existing two-stage calibration.
+            early = root / 'prior'
+            early.mkdir()
+            (early / 'memory.grhb').symlink_to(root / 'memory.grhb')
+            prior_args = argparse.Namespace(**vars(args2))
+            prior_args.output = early
+            prior_args.pgo_static_prior = True
+            prior_args.postcut_fused_barrier = True
+            prior_args.mux1h_table_read = True
+            prior_args.repcut_receiver_pull = True
+            prior_args.repcut_bitmask_boundary = True
+            prior = flow.Pipeline(prior_args)
+            prior.cpus, prior.solver, prior.solver_config = pipe2.cpus, pipe2.solver, pipe2.solver_config
+            self.assertFalse(prior.pgo_feedback_refine)
+            self.assertTrue(prior.solve().is_file())
+            self.assertTrue(flow.read(early / 'pgo/calibration-report.json')['layout_transfer_requested'])
+            self.assertFalse((early / 'pgo-feedback').exists())
+            self.assertTrue((early / 'initial_graph/prior/model.bin').is_file())
+            prior_selection = flow.read(early / 'postcut-seed-selection.json')
+            self.assertAlmostEqual(prior_selection['piece_selection_weight'], 0.008 * 0.01)
+            self.assertTrue((early / 'initial_graph/postcut_model.bin').read_bytes().startswith(b'GRHSIM_POSTCUT1'))
+            self.assertEqual(len(flow.read(early / 'selection.json')['p2_attempts']), 4)
+
             # End-to-end GRHSIM_PGOP_V3 (multi-workload / multi-bucket) -> POSTCUT4 -> P2 reweight + fused refine
             prof_v3_e2e = root / 'synth_profile_v3.bin'
             with prof_v3_e2e.open('wb') as fp:
@@ -1540,6 +2067,8 @@ class CleanFlowTests(unittest.TestCase):
             args4 = arguments(p4_out)
             args4.postcut_refine = True
             args4.postcut_fused_barrier = True
+            args4.repcut_bitmask_boundary = True
+            args4.repcut_receiver_pull = True
             args4.pgo_calibrate = True
             args4.pgo_global_repartition = True
             args4.pgo_p2_seeds = 4
@@ -1556,6 +2085,15 @@ class CleanFlowTests(unittest.TestCase):
             calib_rep4 = flow.read(p4_out / 'pgo/calibration-report.json')
             self.assertEqual(calib_rep4['pgo_workload_count'], 2)
             self.assertEqual(calib_rep4['pgo_bucket_count'], 4)
+            self.assertTrue(calib_rep4['pgo_bitmask_boundary'])
+            selection = flow.read(p4_out / 'pgo/p2-seed-selection.json')
+            self.assertGreater(selection['piece_selection_weight'], 0)
+            self.assertAlmostEqual(selection['piece_objective_weight'] + selection['piece_selection_weight'],
+                                   0.040 * 0.01)
+            self.assertGreater(selection['ccx_cross_weight'], 0)
+            legal = [e for e in selection['seeds'] if e['summary']['neg_cut_pairs'] == 0]
+            self.assertEqual(selection['selected_materialized_index'],
+                             min(legal, key=lambda e: e['selection_objective'])['index'])
             ref_rep4 = flow.read(p4_out / 'pgo-p2-postcut-refined/report.json')
             self.assertIn('predicted_jensen_slack', ref_rep4['after'])
             self.assertTrue(selected_p4.is_file())
@@ -1575,7 +2113,10 @@ class CleanFlowTests(unittest.TestCase):
             ports = ['input bit clock, reset', 'input bit [7:0] data']
             ports += [f'output bit [7:0] out{i}' for i in range(4)]
             decls = [f'bit [7:0] r{i};' for i in range(16)]
-            logic = []
+            # The shifted wide concat emits more than 240 statement units.
+            # Check the on-disk PGOL amount before the native probe consumes it.
+            ports += ['input bit [8191:0] wide', 'output bit [8195:0] stitched']
+            logic = ['assign stitched = {r0[1], data[2], wide, data[0], r0[0]};']
             for i in range(16):
                 prev = f'r{(i - 1) % 16}'
                 logic.append(
@@ -1623,6 +2164,7 @@ class CleanFlowTests(unittest.TestCase):
             subprocess.run([flow.ROOT / 'build/grhsim32-tools/bin/grhsim32_partition',
                             'replay', mem_grhb, stage1, '4', assign_path,
                             '--emit-package', pkg1, '--emit-pgo-probe-hooks', '--no-store-json'],
+                           env=dict(os.environ, WOLVRIX_GRHSIM_WORDWISE_WIDE_CONCAT='1'),
                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.assertTrue((pkg1 / 'pgo_layout_manifest.json').is_file())
             self.assertEqual(len(list(pkg1.glob('*_pgo_layout.bin'))), 4)
@@ -1637,6 +2179,10 @@ class CleanFlowTests(unittest.TestCase):
             total_comm_ops = sum(sum(len(v) for v in pm['guard_to_ops']) for pm in layout['parts'])
             self.assertGreater(total_comp_ops, 0)
             self.assertGreater(total_comm_ops, 0)
+            largest_q4 = max(weight for pm in layout['parts']
+                             for group in pm['bit_to_op_stmts'].values() for weight in group)
+            self.assertGreater(largest_q4, 240 * 16)
+            self.assertLessEqual(largest_q4, 0xffff)
 
             # 3. Compile Stage-1 cleanly WITHOUT -DWOLVRIX_PGO_PROBE into libgrhsim_MiniTop.a
             cxx = flow.compiler()
@@ -2704,6 +3250,167 @@ class CleanFlowTests(unittest.TestCase):
             self.assertNotIn('unit_part_', can_defer,
                              'co-located derived clock must emit zero cross-partition slice guards')
 
+    def test_precut_table_read_weights(self):
+        tools = flow.ROOT / 'build/grhsim32-tools/bin'
+        frontend = tools / 'grhsim32_frontend'
+        initial = tools / 'grhsim32_initial_graph'
+        if not (frontend.is_file() and initial.is_file()):
+            self.skipTest('grhsim32 native tools not built')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def weights(count):
+                rtl = root / 'source.sv'
+                graph = root / 'graph.grhb'
+                arms = ' | '.join(f"(s[{i}] ? 32'd{3*i+1} : 32'd0)" for i in range(count))
+                rtl.write_text(f'module Example(input logic clock, input logic [{count-1}:0] s, '
+                               'input logic [7:0] d, output logic [31:0] y, output logic [7:0] q); '
+                               f'always_ff @(posedge clock) begin y <= {arms}; q <= d; end endmodule\n')
+                subprocess.run([frontend, graph, 'Example', '--', rtl], check=True, capture_output=True)
+                result = {}
+                for name in ('enabled', 'disabled', 'static'):
+                    folder = root / f'{count}-{name}'
+                    env = dict(os.environ, WOLVRIX_GRHSIM_MUX1H_TABLE_READ='0' if name == 'disabled' else '1')
+                    cmd = [initial, graph, folder, 'clock', '--partitions', '2',
+                           '--export-postcut-model', folder / 'model.bin']
+                    if name != 'static':
+                        cmd += ['--export-postcut-op-table', folder / 'ops.bin']
+                    log = subprocess.check_output(cmd, text=True, env=env, stderr=subprocess.STDOUT)
+                    if name == 'enabled' and count >= 16:
+                        self.assertIn(f'MUX1H_NORMALIZE roots=1 internals={2*count-2} families=1', log)
+                    else:
+                        self.assertNotIn('MUX1H_NORMALIZE', log)
+                    lines = (folder / 'initial.hgr').read_text().splitlines()
+                    edges, nodes = map(int, lines[0].split()[:2])
+                    result[name] = sum(int(row.split()[-1]) for row in lines[1+edges:1+edges+nodes])
+                return result
+
+            small, word, full = (weights(n) for n in (15, 16, 64))
+            self.assertEqual(small['enabled'], small['disabled'])
+            self.assertGreater(word['enabled'], 0)
+            self.assertEqual(word['enabled'], full['enabled'])
+            self.assertLess(full['enabled'], full['disabled'])
+            self.assertGreater(full['disabled'], word['disabled'])
+
+    def test_negedge_reg_in_wide_mux1h_colocated_zero_neg_u2u_edges(self):
+        tools_bin = flow.ROOT / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        refiner = tools_bin / 'grhsim32_postcut_refine'
+        partition = tools_bin / 'grhsim32_partition'
+        if not (frontend.exists() and init_graph.exists() and refiner.exists() and partition.exists()):
+            self.skipTest('grhsim32 native tools not built')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rtl = tdir / 'NegWideMuxTop.sv'
+            n_pos = 28  # strictly > kMaxExactOwners (24)
+            pos_decls = '\n'.join(f'  logic [31:0] pos_r{i};' for i in range(n_pos))
+            pos_ffs = '\n'.join(
+                f'  always_ff @(posedge clock) if (en[{i}]) pos_r{i} <= din + 32\'d{i + 1};'
+                for i in range(n_pos)
+            )
+            mux_arms = ' |\n      '.join(
+                [f'(oh[{i}] ? pos_r{i} : 32\'d0)' for i in range(n_pos)]
+                + [f'(oh[{n_pos}] ? neg_sd : 32\'d0)']
+            )
+            rtl.write_text(
+                f'module NegWideMuxTop(\n'
+                f'  input logic clock,\n'
+                f'  input logic [{n_pos - 1}:0] en,\n'
+                f'  input logic neg_en,\n'
+                f'  input logic bus_en,\n'
+                f'  input logic [{n_pos}:0] oh,\n'
+                f'  input logic [31:0] din,\n'
+                f'  output logic [31:0] q_bus,\n'
+                f'  output logic [31:0] q_xor\n'
+                f');\n'
+                f'{pos_decls}\n'
+                f'  logic [31:0] neg_sd, bus_q;\n'
+                f'{pos_ffs}\n'
+                f'  always @(negedge clock) begin\n'
+                f'    if (neg_en) neg_sd <= din ^ 32\'hdeadbeef;\n'
+                f'  end\n'
+                f'  wire [31:0] mux_out =\n      {mux_arms};\n'
+                f'  always_ff @(posedge clock) begin\n'
+                f'    if (bus_en) bus_q <= mux_out;\n'
+                f'  end\n'
+                f'  assign q_bus = bus_q;\n'
+                f'  logic [31:0] cross_q;\n'
+                f'  always_ff @(posedge clock) cross_q <= pos_r0 ^ pos_r1 ^ bus_q;\n'
+                f'  assign q_xor = cross_q;\n'
+                f'endmodule\n'
+            )
+            grhb = tdir / 'neg_wide_mux.grhb'
+            ig = tdir / 'ig'
+            ig_env = os.environ.copy()
+            ig_env['WOLVRIX_GRHSIM_MUX1H_TABLE_READ'] = '1'
+            subprocess.run([str(frontend), str(grhb), 'NegWideMuxTop', '--', str(rtl)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.run([str(init_graph), str(grhb), str(ig), 'clock', '--partitions', '2',
+                            '--export-postcut-model', str(ig / 'postcut_model.bin')],
+                           check=True, env=ig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            n_atoms = int((ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            self.assertGreaterEqual(n_atoms, n_pos + 2)
+
+            replay_env = os.environ.copy()
+            replay_env.update({
+                'WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING': '1',
+                'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH': '1',
+                'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE': '1',
+                'WOLVRIX_REPCUT_INPUT_SUMMARY': '1',
+                'WOLVRIX_REPCUT_DEFER_NEGEDGE': '1',
+                'WOLVRIX_REPCUT_RECEIVER_PULL': '1',
+                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
+                'WOLVRIX_GRHSIM_MUX1H_TABLE_READ': '1',
+            })
+
+            # Find a balanced 2-way split that cuts neg_sd from bus_q (neg_cut_pairs > 0)
+            split_assign = tdir / 'split_assign.txt'
+            sel_json = tdir / 'sel.json'
+            fixed_assign = tdir / 'fixed_assign.txt'
+            rep_json = tdir / 'refine_rep.json'
+            found_cut = False
+            for pivot in range(1, n_atoms):
+                labels = [0 if (i == pivot) else (1 if (i % 2 == 0) else 0) for i in range(n_atoms)]
+                if labels.count(0) < 2 or labels.count(1) < 2:
+                    continue
+                split_assign.write_text(''.join(f'{p}\n' for p in labels))
+                subprocess.run([str(refiner), 'select-seed', str(ig / 'postcut_model.bin'), '0', '256',
+                                str(sel_json), '--fused-barrier', str(split_assign)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                neg_cuts = json.loads(sel_json.read_text())['seeds'][0]['summary']['neg_cut_pairs']
+                if neg_cuts > 0:
+                    found_cut = True
+                    break
+            self.assertTrue(found_cut, 'expected postcut_model to preserve neg_cut_pairs across >24-owner Mux1H')
+
+            split_res = subprocess.run(
+                [str(partition), 'replay', str(grhb), str(tdir / 'split_stage'), '2',
+                 str(split_assign), '--emit-package', str(tdir / 'split_stage/package'), '--no-store-json'],
+                check=True, env=replay_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertIn('neg_u2u_edges=1', split_res.stdout)
+            self.assertIn('single_eval_units=0', split_res.stdout)
+
+            subprocess.run([str(refiner), 'refine', str(ig / 'postcut_model.bin'), '0', '256',
+                            str(split_assign), str(fixed_assign), str(rep_json),
+                            '--fused-barrier', '--max-passes', '2'],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            rep = json.loads(rep_json.read_text())
+            self.assertGreater(rep['before']['neg_cut_pairs'], 0)
+            self.assertEqual(rep['after']['neg_cut_pairs'], 0)
+
+            fixed_res = subprocess.run(
+                [str(partition), 'replay', str(grhb), str(tdir / 'fixed_stage'), '2',
+                 str(fixed_assign), '--emit-package', str(tdir / 'fixed_stage/package'), '--no-store-json'],
+                check=True, env=replay_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertIn('neg_u2u_edges=0', fixed_res.stdout)
+            self.assertIn('single_eval_units=1', fixed_res.stdout)
+
     def test_select_seed_ccx_groups_metadata(self):
         tools_bin = Path(__file__).resolve().parents[1] / 'build/grhsim32-tools/bin'
         frontend = tools_bin / 'grhsim32_frontend'
@@ -2745,6 +3452,8 @@ class CleanFlowTests(unittest.TestCase):
             sel = json.loads(sel_json.read_text())
             self.assertEqual(sel['ccx_groups'], 4)
             self.assertGreater(sel['ccx_cross_weight'], 0.0)
+            self.assertEqual(sel['piece_selection_weight'], 0)
+            self.assertEqual(sel['piece_objective_weight'], 0)
             self.assertEqual(len(sel['seeds']), 2)
             for entry in sel['seeds']:
                 self.assertIn('selection_objective', entry)
@@ -2920,17 +3629,15 @@ class CleanFlowTests(unittest.TestCase):
             assign_txt = tdir / 'assign.txt'
             assign_txt.write_text(''.join(f'{i % 4}\n' for i in range(n_atoms)))
 
+            dry_raw = subprocess.check_output(
+                ['python3', str(flow.ROOT / 'scripts/grhsim32.py'), '--dry-run', '--performance',
+                 '--repcut-fuse-load-epoch', '--repcut-skip-empty-update', '--repcut-input-summary',
+                 '--repcut-defer-negedge', '--repcut-receiver-pull', '--repcut-bitmask-boundary',
+                 '--compact-input-changes', '--repcut-single-eval-fused'],
+                cwd=flow.ROOT, text=True,
+            )
             base_env = os.environ.copy()
-            base_env.update({
-                'WOLVRIX_REPCUT_FUSE_LOAD_EPOCH': '1',
-                'WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE': '1',
-                'WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH': '1',
-                'WOLVRIX_REPCUT_INPUT_SUMMARY': '1',
-                'WOLVRIX_REPCUT_DEFER_NEGEDGE': '1',
-                'WOLVRIX_REPCUT_RECEIVER_PULL': '1',
-                'WOLVRIX_REPCUT_BITMASK_BOUNDARY': '1',
-                'WOLVRIX_REPCUT_SINGLE_EVAL_FUSED': '1',
-            })
+            base_env.update(json.loads(dry_raw)['config']['options'])
             stage1 = tdir / 'stage1'
             pkg1 = stage1 / 'package'
             subprocess.run([str(partition), 'replay', str(grhb), str(stage1), '4', str(assign_txt), '0',
@@ -3028,6 +3735,108 @@ class CleanFlowTests(unittest.TestCase):
             self.assertIn(b'.text.unlikely', (pkg2 / 'libgrhsim_SimTop.a').read_bytes())
             p4_hash = build_and_run_driver(pkg2, 'drv_p4', fire_cold=True)
             self.assertEqual(p4_hash, ref_hash)
+
+    def test_non_single_eval_detection_and_colocation(self):
+        tools_bin = Path(__file__).resolve().parents[1] / 'build/grhsim32-tools/bin'
+        frontend = tools_bin / 'grhsim32_frontend'
+        init_graph = tools_bin / 'grhsim32_initial_graph'
+        pgo_cal = tools_bin / 'grhsim32_pgo_calibrate'
+        refine = tools_bin / 'grhsim32_postcut_refine'
+        partition = tools_bin / 'grhsim32_partition'
+        if not all(x.is_file() for x in (frontend, init_graph, pgo_cal, refine, partition)):
+            self.skipTest('grhsim32 native tools not built')
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sv = tdir / 'nse_top.sv'
+            top = sv.stem
+            lines = [
+                f'module {top}(input logic clock, input logic reset, input logic [31:0] din, output logic [31:0] dout);',
+            ]
+            for i in range(64):
+                lines.append(f'  logic [31:0] pos_r{i};')
+            for i in range(64):
+                prev = f'pos_r{(i - 1) % 64}'
+                lines.append(
+                    f'  always_ff @(posedge clock) if (reset) pos_r{i} <= 32\'d0; '
+                    f'else pos_r{i} <= din + {prev} + 32\'d{i + 1};'
+                )
+            lines += [
+                '  logic [31:0] neg_a, neg_b;',
+                '  always_ff @(negedge clock) if (reset) neg_a <= 32\'d0; else neg_a <= din ^ 32\'h5a5a5a5a;',
+                '  always_ff @(negedge clock) if (reset) neg_b <= 32\'d0; else neg_b <= din ^ 32\'ha5a5a5a5;',
+                '  always_ff @(posedge clock) if (reset) dout <= 32\'d0; else dout <= '
+                + ' ^ '.join([f'pos_r{i}' for i in range(64)] + ['neg_a', 'neg_b']) + ';',
+                'endmodule',
+            ]
+            sv.write_text('\n'.join(lines) + '\n')
+            grhb = tdir / 'mem.grhb'
+            ig = tdir / 'ig'
+            subprocess.run([str(frontend), str(grhb), top, '--', str(sv)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            cap = subprocess.run(
+                [str(init_graph), str(grhb), str(ig), 'clock',
+                 '--export-postcut-model', str(ig / 'postcut_model.bin'),
+                 '--export-postcut-op-table', str(ig / 'postcut_op_table.bin')],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertIn('non_single_eval_atoms=2', cap.stdout)
+
+            n_atoms = int((ig / 'initial.hgr').read_text().splitlines()[0].split()[1])
+            # Deliberately split the 2 negedge atoms across different ordinary partitions across all 32 lanes
+            assign32 = tdir / 'assign32.txt'
+            labels = [i % 32 for i in range(n_atoms)]
+            assign32.write_text(''.join(f'{p}\n' for p in labels))
+
+            # Minimal synthetic PGOP_V2 profile header (0 op/val/dpi samples)
+            import struct
+            prof_bin = tdir / 'prof.bin'
+            magic = b'GRHSIM_PGOP_V2\x00\x00'
+            prof_bin.write_bytes(
+                magic
+                + struct.pack('<QQ', 100, 1000)
+                + struct.pack('<32d', *([10.0] * 32))
+                + struct.pack('<32d', *([0.1] * 32))
+                + struct.pack('<32d', *([0.1] * 32))
+                + struct.pack('<QQ', 0, 0)
+                + struct.pack('<B', 1)
+                + struct.pack('<Q', 0)
+            )
+            out_m = tdir / 'postcut_pgo.bin'
+            out_rep = tdir / 'cal_rep.json'
+            subprocess.run(
+                [str(pgo_cal), 'calibrate', str(ig / 'postcut_model.bin'), str(ig / 'postcut_op_table.bin'),
+                 str(prof_bin), str(assign32), '0', '256', str(out_m), str(out_rep), '--bitmask-boundary'],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            ref_assign = tdir / 'refined32.txt'
+            ref_rep = tdir / 'ref_rep.json'
+            subprocess.run(
+                [str(refine), 'refine', str(out_m), '0', '256', str(assign32), str(ref_assign), str(ref_rep),
+                 '--fused-barrier'],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            report = flow.read(ref_rep)
+            for phase in ('before', 'after'):
+                counts = [part['non_single_eval_atoms'] for part in report[phase]['parts']]
+                self.assertEqual(sum(counts), 2)
+                self.assertEqual(max(counts), 1 if phase == 'before' else 2)
+            self.assertEqual(report['after']['neg_cut_pairs'], 0)
+            dry_raw = subprocess.check_output(
+                ['python3', str(flow.ROOT / 'scripts/grhsim32.py'), '--dry-run', '--performance',
+                 '--repcut-fuse-load-epoch', '--repcut-skip-empty-update', '--repcut-input-summary',
+                 '--repcut-defer-negedge', '--repcut-receiver-pull', '--repcut-bitmask-boundary',
+                 '--compact-input-changes', '--repcut-single-eval-fused'],
+                cwd=flow.ROOT, text=True,
+            )
+            base_env = os.environ.copy()
+            base_env.update(json.loads(dry_raw)['config']['options'])
+            s_out = tdir / 'replay_out'
+            r_res = subprocess.run(
+                [str(partition), 'replay', str(grhb), str(s_out), '32', str(ref_assign), '256',
+                 '--emit-package', str(s_out / 'pkg'), '--no-store-json'],
+                check=True, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertIn('single_eval_units=31', r_res.stdout + r_res.stderr)
 
 
 if __name__ == '__main__':

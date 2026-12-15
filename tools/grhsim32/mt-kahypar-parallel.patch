@@ -1,0 +1,95 @@
+--- a/mt-kahypar/partition/context.h
++++ b/mt-kahypar/partition/context.h
+@@ -72,6 +72,7 @@
+   bool csv_output = false;
+   bool write_partition_file = false;
+   bool deterministic = false;
++  bool serial_multidim_refinement = false;
+
+   std::string graph_filename { };
+   std::string fixed_vertex_filename { };
+--- a/mt-kahypar/io/command_line_options.cpp
++++ b/mt-kahypar/io/command_line_options.cpp
+@@ -73,6 +73,9 @@
+             ("help", "show help message")
+             ("deterministic", po::value<bool>(&context.partition.deterministic)->value_name("<bool>")->default_value(false),
+              "Enables deterministic mode.")
++            ("serial-multidim-refinement",
++             po::value<bool>(&context.partition.serial_multidim_refinement)->value_name("<bool>"),
++             "Use serial LP and FM after deterministic parallel partitioning of multi-constraint input.")
+             ("verbose,v", po::value<bool>(&context.partition.verbose_output)->value_name("<bool>"),
+              "Verbose main partitioning output")
+             ("quiet,q", po::bool_switch()->notifier(
+--- a/mt-kahypar/partition/multilevel.cpp
++++ b/mt-kahypar/partition/multilevel.cpp
+@@ -26,6 +26,9 @@
+  ******************************************************************************/
+
+ #include "mt-kahypar/partition/multilevel.h"
++
++#include <tbb/global_control.h>
++#include "mt-kahypar/utils/randomize.h"
+
+ #include <memory>
+
+@@ -196,6 +199,35 @@
+     // ################## UNCOARSENING ##################
+     io::printLocalSearchBanner(context);
+     timer.start_timer("refinement", "Refinement");
++    // Deterministic parallel coarsening and recursive bisection preserve
++    // the candidate portfolio. Restore serial multi-constraint repair and
++    // local search only at the top level. Each CLI invocation solves one graph.
++    std::unique_ptr<Context> serial;
++    std::unique_ptr<tbb::global_control> limit;
++    if ( context.partition.serial_multidim_refinement && context.partition.deterministic &&
++         context.type == ContextType::main && !nlevel && hypergraph.dimension() > 1 ) {
++      limit = std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, 1);
++      serial = std::make_unique<Context>(context);
++      serial->shared_memory.num_threads = 1;
++      auto& r = serial->refinement;
++      r.jet.algorithm = JetAlgorithm::do_nothing;
++      r.rebalancing.algorithm = RebalancingAlgorithm::advanced_rebalancer;
++      r.label_propagation.algorithm = LabelPropagationAlgorithm::label_propagation;
++      r.label_propagation.unconstrained = true;
++      r.label_propagation.rebalancing = false;
++      r.label_propagation.relative_improvement_threshold = 0.001;
++      // One round with the default FM parameters. No wall-clock cutoff.
++      r.fm.algorithm = FMAlgorithm::unconstrained_fm;
++      r.fm.multitry_rounds = r.fm.unconstrained_rounds = 1;
++      r.fm.time_limit_factor = std::numeric_limits<double>::max();
++      r.fm.num_seed_nodes = 25;
++      r.fm.treshold_border_node_inclusion = 0.7;
++      r.fm.rollback_balance_violation_factor = 1.0;
++      r.fm.unconstrained_min_improvement = 0.002;
++      r.fm.obey_minimal_parallelism = true;
++      r.fm.iter_moves_on_recalc = true;
++      utils::Randomize::instance().setSeed(context.partition.seed);
++    }
+     std::unique_ptr<IUncoarsener<TypeTraits>> uncoarsener(nullptr);
+     if (uncoarseningData.nlevel) {
+       #ifdef KAHYPAR_ENABLE_HIGHEST_QUALITY_FEATURES
+@@ -206,7 +238,7 @@
+       #endif
+     } else {
+       uncoarsener = std::make_unique<MultilevelUncoarsener<TypeTraits>>(
+-        hypergraph, context, uncoarseningData, target_graph);
++        hypergraph, serial ? *serial : context, uncoarseningData, target_graph);
+     }
+     partitioned_hg = uncoarsener->uncoarsen();
+
+--- a/mt-kahypar/partition/coarsening/multilevel/multilevel_uncoarsener.cpp
++++ b/mt-kahypar/partition/coarsening/multilevel/multilevel_uncoarsener.cpp
+@@ -244,7 +244,12 @@
+         _timer.stop_timer("jet");
+       }
+
+-      if ( _fm && _context.refinement.fm.algorithm != FMAlgorithm::do_nothing ) {
++      // The finest graph still gets LP and rebalancing. There is no
++      // coarser FM pass to rely on if contraction produced no levels.
++      const bool skip_final_fm = _context.partition.serial_multidim_refinement &&
++        _context.partition.deterministic && _context.type == ContextType::main &&
++        _current_level == 0 && _num_levels > 0 && _hg.dimension() > 1;
++      if ( _fm && !skip_final_fm && _context.refinement.fm.algorithm != FMAlgorithm::do_nothing ) {
+         _timer.start_timer("initialize_fm_refiner", "Initialize FM Refiner");
+         _fm->initialize(phg);
+         _timer.stop_timer("initialize_fm_refiner");

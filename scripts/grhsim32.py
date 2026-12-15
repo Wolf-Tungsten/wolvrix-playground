@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 from fractions import Fraction
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -31,7 +32,7 @@ import tempfile
 import threading
 import time
 import atexit
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from grhsim_compiler import compiler_is_clang, model_flags
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,28 @@ def read(path):
 
 def compiler():
     return shutil.which(os.environ.get('CXX', '')) or shutil.which('clang++') or shutil.which('g++')
+
+
+_QUOTED_INCLUDE = re.compile(rb'^\s*#\s*include\s*"([^"]+)"', re.M)
+
+
+def _quoted_includes(source: bytes) -> list[str]:
+    """Collect local include names in source order for the object cache."""
+    names = []
+    start = 0
+    # Generated files contain very few directives. Jump to candidate lines
+    # before running the anchored regex over their leading whitespace.
+    while (marker := source.find(b'#', start)) >= 0:
+        line = source.rfind(b'\n', 0, marker) + 1
+        match = _QUOTED_INCLUDE.match(source, line)
+        if match:
+            names.append(match.group(1).decode())
+        # A match can span lines. Only resume at the next line boundary.
+        end = source.find(b'\n', match.end() if match else marker)
+        if end < 0:
+            break
+        start = end + 1
+    return names
 
 
 def cpu_list(value):
@@ -123,6 +146,134 @@ def solver_groups(cpus, runs=8):
     for unit in sorted(units.values()):
         groups[min(range(runs), key=lambda i: (len(groups[i]), i))].extend(unit)
     return [group or [cpus[i % len(cpus)]] for i, group in enumerate(groups)]
+
+
+def _solver_topology(cpus, sysfs):
+    """Identify packages, last-level caches and cores by their first allowed CPU."""
+    allowed = set(cpus)
+
+    def first_cpu(path, fallback):
+        try:
+            return min(allowed.intersection(cpu_list(path.read_text().strip())))
+        except (OSError, ValueError):
+            return fallback
+
+    for cpu in sorted(allowed):
+        base = sysfs / f'cpu{cpu}'
+        core = first_cpu(base / 'topology/thread_siblings_list', cpu)
+        package = first_cpu(base / 'topology/package_cpus_list', -1)
+        cache = first_cpu(base / 'cache/index3/shared_cpu_list', package)
+        yield package, cache, core, cpu
+
+
+def stable_solver_groups(cpus, runs, sysfs=Path('/sys/devices/system/cpu')):
+    """Spread independent single-threaded solves across L3 caches before sharing cores."""
+    caches_by_package = {}
+    cores_by_cache = {}
+    threads_per_core = Counter()
+    order = []
+    for package, cache, core, cpu in _solver_topology(cpus, sysfs):
+        caches = caches_by_package.setdefault(package, {})
+        cores = cores_by_cache.setdefault(cache, {})
+        cache_index = caches.setdefault(cache, len(caches))
+        core_index = cores.setdefault(core, len(cores))
+        order.append((threads_per_core[core], core_index, cache_index, package, cpu))
+        threads_per_core[core] += 1
+    ranked = [row[-1] for row in sorted(order)]
+    return [[ranked[i % len(ranked)]] for i in range(runs)]
+
+
+def parallel_solver_groups(cpus, runs, sysfs=Path('/sys/devices/system/cpu')):
+    """Split the build pool into socket-local groups of adjacent physical cores."""
+    packages = {}
+    for package, cache, core, cpu in sorted(_solver_topology(cpus, sysfs)):
+        if cpu == core:
+            packages.setdefault(package, []).append(cpu)
+    if runs >= sum(map(len, packages.values())):
+        return stable_solver_groups(cpus, runs, sysfs)
+    pools = list(packages.values())
+    if runs < len(pools):
+        # A candidate must span sockets if there are fewer seeds than sockets.
+        pools = [[cpu for pool in pools for cpu in pool]]
+    counts = [1] * len(pools)
+    for _ in range(runs - len(pools)):
+        i = max(range(len(pools)), key=lambda i: len(pools[i]) / counts[i])
+        counts[i] += 1
+    return [pool[j * len(pool) // n:(j + 1) * len(pool) // n]
+            for j in range(max(counts)) for pool, n in zip(pools, counts) if j < n]
+
+
+def solver_anchors(weights, parts, epsilon):
+    """Break block-label symmetry for vertices that cannot share any block."""
+    if parts < 2 or len(weights) < parts:
+        return {}
+    limits = [int(((sum(axis) + parts - 1) // parts) * (1 + epsilon))
+              for axis in zip(*weights)]
+    # Only consider vertices consuming more than half of some resource.
+    # A pair may conflict on a different resource from either one's peak.
+    heavy = [i for i, row in enumerate(weights)
+             if any(2 * w > cap for w, cap in zip(row, limits))]
+    heavy.sort(key=lambda i: max((Fraction(w, cap) for w, cap in zip(weights[i], limits) if cap),
+                                 default=0), reverse=True)
+    clique = []
+    for i in heavy:
+        if all(any(a + b > cap for a, b, cap in zip(weights[i], weights[j], limits)) for j in clique):
+            clique.append(i)
+            if len(clique) == parts:
+                break
+    if len(clique) < 2:
+        return {}
+    # Spread across recursive bisections. All blocks have identical capacities.
+    return {vertex: rank * parts // len(clique) for rank, vertex in enumerate(clique)}
+
+
+class StableSolverCache:
+    """Cache raw reduced-graph labels, never a selection or timing result."""
+
+    def __init__(self, root, solver, preset, graph, isolation, options, *, parallel_threads=None, fixed=None):
+        def digest(path):
+            with Path(path).open('rb') as stream:
+                return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+        self.inputs = dict(version=1, solver=digest(solver), preset=digest(preset),
+                           graph=digest(graph), graph_name=graph.name, options=list(map(str, options)),
+                           isolation=hashlib.sha256(json.dumps(isolation, sort_keys=True).encode()).hexdigest())
+        if parallel_threads is not None:
+            self.inputs['parallel_threads'] = list(parallel_threads)
+        if fixed is not None:
+            self.inputs['fixed'] = digest(fixed)
+        self.key = hashlib.sha256(json.dumps(self.inputs, sort_keys=True).encode()).hexdigest()
+        self.directory = root / self.key
+
+    def _checksum(self, seed, payload):
+        # Bind entries to their inputs so a copied or truncated seed is a miss.
+        return hashlib.sha256(f'{self.key}/{seed}\n'.encode() + payload).digest()
+
+    def lookup(self, seed):
+        try:
+            entry = (self.directory / str(seed)).read_bytes()
+        except OSError:
+            return None
+        payload = entry[32:]
+        if entry[:32] != self._checksum(seed, payload):
+            return None
+        name, sep, raw = payload.partition(b'\n')
+        if not sep or not re.fullmatch(rb'[A-Za-z0-9_.+-]+\.KaHyPar', name):
+            return None
+        return name.decode('ascii'), raw
+
+    def store(self, seed, name, raw):
+        payload = name.encode() + b'\n' + raw
+        # A simultaneous build can see either complete file. A read-only cache
+        # or a failed publication must not discard a newly computed candidate.
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.directory) as scratch:
+                tmp = Path(scratch) / 'partition'
+                tmp.write_bytes(self._checksum(seed, payload) + payload)
+                tmp.replace(self.directory / str(seed))
+        except OSError as error:
+            print(f'[grhsim32] solver cache write skipped for seed {seed}: {error}', file=sys.stderr)
 
 
 _STALE_SCRATCH_RE = re.compile(r'^grhsim32-compile-(\d+)-')
@@ -287,6 +438,22 @@ class Pipeline:
         self._frontend_ran_whole_graph_dce = False
         self.pgo_calibrate = bool(getattr(args, 'pgo_calibrate', None) or False)
         self.pgo_global_repartition = bool(getattr(args, 'pgo_global_repartition', None) or False)
+        self.pgo_stable_solve = bool(getattr(args, 'pgo_stable_solve', False))
+        self.pgo_parallel_solve = bool(getattr(args, 'pgo_parallel_solve', False))
+        if self.pgo_parallel_solve and self.pgo_stable_solve:
+            raise ValueError('choose either --pgo-parallel-solve or --pgo-stable-solve')
+        self.pgo_activity_solve = self.pgo_stable_solve or self.pgo_parallel_solve
+        cache_dir = getattr(args, 'pgo_solver_cache', None)
+        self.pgo_solver_cache = Path(cache_dir).resolve() if cache_dir else None
+        if self.pgo_solver_cache and not self.pgo_activity_solve:
+            raise ValueError('--pgo-solver-cache requires --pgo-stable-solve or --pgo-parallel-solve')
+        self.pgo_static_prior = self.pgo_activity_solve or bool(getattr(args, 'pgo_static_prior', False))
+        if self.pgo_static_prior and not (self.pgo_global_repartition and self.postcut_fused_barrier):
+            raise ValueError('--pgo-static-prior requires fused global PGO')
+        self.pgo_feedback_refine = bool(getattr(args, 'pgo_feedback_refine', False))
+        if self.pgo_feedback_refine and not (self.performance and self.pgo_global_repartition and
+                                             self.postcut_local_refine and self.postcut_fused_barrier):
+            raise ValueError('--pgo-feedback-refine requires performance mode, global PGO and fused local refinement')
         raw_pgo_profile = getattr(args, 'pgo_profile', None)
         self.pgo_profile = Path(raw_pgo_profile).resolve() if raw_pgo_profile else None
         raw_pgo_from_stage = getattr(args, 'pgo_from_stage', None)
@@ -456,6 +623,10 @@ class Pipeline:
                                          'XS_REPCUT_', 'WOLVI_REPCUT_', 'EMU_', 'REPCUT_CODEPAGE_'))
                     and k not in ('LD_PRELOAD', 'LD_LIBRARY_PATH', 'MAKEFLAGS', 'MFLAGS')}
         self.env.update(self.config['options'])
+        if self.pgo_activity_solve and (self.pgo_buckets < 2 or
+                                        self.env.get('WOLVRIX_REPCUT_BITMASK_BOUNDARY') != '1'):
+            mode = '--pgo-parallel-solve' if self.pgo_parallel_solve else '--pgo-stable-solve'
+            raise ValueError(f'{mode} requires bucketed PGO and bitmask boundaries')
         self.env['LC_ALL'] = 'C'
         self.env['NOOP_HOME'] = str(self.xs)
 
@@ -506,8 +677,20 @@ class Pipeline:
 
     def run_command(self, command, log, env=None, cwd=ROOT):
         log.parent.mkdir(parents=True, exist_ok=True)
+        child_env = env or self.env
+        # The linked allocator requests THPs for multi-GiB working sets. On
+        # fragmented hosts that can stall graph extraction and replay in kernel
+        # compaction. Keep code-page policy for probes and emulation separate.
+        if (self.pgo_parallel_solve
+                and (self.bin / 'grhsim32_initial_graph' in command or
+                     self.bin / 'grhsim32_pgo_calibrate' in command or
+                     self.bin / 'grhsim32_postcut_refine' in command or
+                     (self.bin / 'grhsim32_partition' in command and 'replay' in command))
+                and 'MIMALLOC_ALLOW_LARGE_OS_PAGES' not in child_env
+                and 'MIMALLOC_LARGE_OS_PAGES' not in child_env):
+            child_env = dict(child_env, MIMALLOC_ALLOW_LARGE_OS_PAGES='0')
         with log.open('w') as stream:
-            result = subprocess.run(list(map(str, command)), cwd=cwd, env=env or self.env,
+            result = subprocess.run(list(map(str, command)), cwd=cwd, env=child_env,
                                     stdout=stream, stderr=subprocess.STDOUT, check=False)
             if result.returncode:
                 raise RuntimeError(f'command exited {result.returncode}; log: {log}')
@@ -548,11 +731,12 @@ class Pipeline:
                              self.out / 'logs/solver-fetch.log')
             self.run_command(['git', '-C', source, 'checkout', '--detach', 'FETCH_HEAD'],
                              self.out / 'logs/solver-checkout.log')
-        patch_marker = source / '.grhsim32-fallback-applied'
-        if not patch_marker.exists():
-            self.run_command(['git', '-C', source, 'apply', NATIVE / 'mt-kahypar-fallback.patch'],
-                             self.out / 'logs/solver-patch.log')
-            patch_marker.touch()
+        for name in ('fallback', 'serial-rating', 'parallel'):
+            patch_marker = source / f'.grhsim32-{name}-applied'
+            if not patch_marker.exists():
+                self.run_command(['git', '-C', source, 'apply', NATIVE / f'mt-kahypar-{name}.patch'],
+                                 self.out / 'logs' / f'solver-{name}-patch.log')
+                patch_marker.touch()
         solver_build = source.parent / 'solver-build-host'
         self.run_command(['cmake', '-S', source, '-B', solver_build, '--preset=default',
                           '-DKAHYPAR_DOWNLOAD_TBB=ON', '-DKAHYPAR_DOWNLOAD_BOOST=OFF',
@@ -644,8 +828,170 @@ class Pipeline:
         self.run_command([self.bin / 'grhsim32_partition', 'dce', src, dst],
                          self.out / 'logs/whole-graph-dce.log')
 
+    def _solver_groups(self, runs):
+        if self.pgo_parallel_solve:
+            return parallel_solver_groups(self.cpus, runs)
+        # Keep independent seeds parallel, but avoid races within a cut.
+        if self.pgo_stable_solve:
+            return stable_solver_groups(self.cpus, runs)
+        return solver_groups(self.cpus, runs)
+
+    def _solve_candidates(self, reduced, isolation, groups, folder, *, initial=False, reuse_folder=False):
+        from repcut_grhsim_isolated_initial import read_weights, restore_labels
+
+        batch_start = time.monotonic()
+        intervals = [None] * len(groups)
+        isolated = isolation['isolated']
+        parts = 32 - len(isolated)
+        options = ['-k', str(parts), '-e', self.config['epsilon'], '-o', 'km1']
+        preset = self.solver_config
+        anchors, fixed = {}, None
+        if self.pgo_parallel_solve and any(len(group) > 1 for group in groups):
+            preset = preset.with_name('deterministic_preset.ini')
+            options.extend(['--serial-multidim-refinement', '1'])
+            if initial:
+                _, weights = read_weights(reduced)
+                anchors = solver_anchors(weights, parts, Fraction(str(self.config['epsilon'])))
+                if anchors:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    fixed = folder / 'initial.fix'
+                    fixed.write_text(''.join(f'{anchors.get(i, -1)}\n' for i in range(len(weights))))
+                del weights
+        cache = None
+        if self.pgo_solver_cache:
+            if not self.pgo_parallel_solve and any(len(group) != 1 for group in groups):
+                raise ValueError('solver cache requires single-threaded candidates')
+            # Keep the ordered thread counts and fixed labels in the parallel
+            # cache identity without changing the single-thread cache schema.
+            cache = StableSolverCache(self.pgo_solver_cache, self.solver, preset,
+                                      reduced, isolation, options if self.pgo_parallel_solve else [*options, '-t', 1],
+                                      parallel_threads=map(len, groups) if self.pgo_parallel_solve else None,
+                                      fixed=fixed)
+
+        def restore(raw):
+            labels = list(map(int, raw.split()))
+            if any(i >= len(labels) or labels[i] != part for i, part in anchors.items()):
+                raise ValueError('solver violated a fixed vertex assignment')
+            return restore_labels(labels, isolation['nodes'], isolated, 32,
+                                  contracted_groups=isolation.get('contracted_groups'))
+
+        def one(seed):
+            dest = folder / f'seed{seed}'
+            dest.mkdir(parents=True, exist_ok=reuse_folder)
+            log = dest / 'solver.log'
+            labels = None
+            cached = cache.lookup(seed) if cache else None
+            if cached is not None:
+                name, raw = cached
+                try:
+                    labels = restore(raw)
+                except ValueError:
+                    pass  # Recompute a malformed or incompatible candidate.
+                else:
+                    (dest / name).write_bytes(raw)
+                    log.write_text(f'Stable solver cache hit, key={cache.key} seed={seed}\n')
+            hit = labels is not None
+            if not hit:
+                prefix = (['taskset', '-c', ','.join(map(str, groups[seed]))]
+                          if self.performance else [])
+                # Recalibration can reuse an output directory. Never publish
+                # a file from a previous invocation under a new cache key.
+                existing = reuse_folder and any(dest.glob('*.KaHyPar'))
+                try:
+                    with (tempfile.TemporaryDirectory(dir=dest) if existing else nullcontext(dest)) as out:
+                        command = [*prefix, self.solver, '-h', reduced, *options, '-p', preset,
+                                   '-t', len(groups[seed]), '--seed', seed, '--verbose', '1',
+                                   '--write-partition-file', '1', '--partition-output-folder', Path(out)]
+                        if fixed is not None:
+                            command.extend(['--fixed', fixed])
+                        started = time.monotonic()
+                        try:
+                            self.run_command(command, log)
+                        finally:
+                            intervals[seed] = (started - batch_start, time.monotonic() - batch_start)
+                        emitted = next(Path(out).glob('*.KaHyPar'))
+                        raw = emitted.read_bytes()
+                        labels = restore(raw)
+                        if existing:
+                            emitted.replace(dest / emitted.name)
+                except (RuntimeError, StopIteration, ValueError) as error:
+                    return dict(seed=seed, status='failed', error=str(error))
+                if cache:
+                    cache.store(seed, emitted.name, raw)
+            assignment = dest / 'assignment.txt'
+            assignment.write_text(''.join(f'{p}\n' for p in labels))
+            result = dict(seed=seed, assignment=str(assignment), status='pass')
+            if cache:
+                result['solver_cache_hit'] = hit
+            return result
+
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            results = list(pool.map(one, range(len(groups))))
+        if self.pgo_parallel_solve:
+            # Keep timings separate from the reusable labels and selection inputs.
+            runs = [pair for pair in intervals if pair is not None]
+            span = max(b for _, b in runs) - min(a for a, _ in runs) if runs else 0.0
+            elapsed = time.monotonic() - batch_start
+            save(folder / 'solver-timing.json',
+                 dict(batch_s=elapsed, solver_span_s=span, intervals_s=intervals,
+                      threads=list(map(len, groups)), pinned_cpus=groups if self.performance else None))
+            print(f'[grhsim32] {folder.name} solver span {span:.2f}s '
+                  f'({len(runs)}/{len(groups)} launched), batch {elapsed:.2f}s', flush=True)
+        if cache:
+            hits = [row['seed'] for row in results if row.get('solver_cache_hit')]
+            save(folder / 'solver-cache.json', dict(directory=str(cache.directory), key=cache.key,
+                                                    inputs=cache.inputs, hits=hits, runs=len(groups)))
+            print(f'[grhsim32] {folder.name} solver cache hits {len(hits)}/{len(groups)}', flush=True)
+        return results
+
+    def _score_initial(self, graph, isolated, results):
+        viable = [row for row in results if row['status'] == 'pass']
+        if not viable:
+            return [], []
+        command = [str(self.bin / 'grhsim32_score'), str(graph), str(len(isolated))]
+        if self.communication_aware:
+            report_dir = self.out / 'communication-scores'
+            cap = self.config.get('max_boundary_bundle_bits', 2048)
+            if type(cap) is not int or not 0 <= cap <= 2147483647:
+                raise ValueError('invalid physical boundary bundle limit')
+            command.extend(['--communication', str(graph.parent), str(cap), str(report_dir)])
+        score = subprocess.check_output(command + [row['assignment'] for row in viable], text=True)
+        if self.communication_aware:
+            for line in score.splitlines():
+                metrics = json.loads(line)
+                index = metrics.pop('index')
+                viable[index].update(metrics, source_attribution=str(report_dir / f'sources-{index}.tsv'))
+        else:
+            for line in score.splitlines():
+                index, value, feasible = map(int, line.split())
+                viable[index]['km1'] = value
+                viable[index]['capacity_feasible'] = bool(feasible)
+        feasible = [row for row in viable if row['capacity_feasible']]
+        return viable, feasible
+
+    def _initial_candidates(self, graph, reduced, isolation, groups, results):
+        isolated = isolation['isolated']
+        viable, feasible = self._score_initial(graph, isolated, results)
+        # If every parallel cut misses a capacity, retry the same seeds
+        # without races. A frozen portfolio must never trigger a new solve.
+        if (not feasible and self.pgo_parallel_solve and not self.seed_portfolio
+                and any(len(group) > 1 for group in groups)):
+            save(self.out / 'solves/parallel-attempts.json', results)
+            self.stage('retry infeasible initial cuts with one thread per seed')
+            groups = stable_solver_groups(self.cpus, len(groups))
+            results = self._solve_candidates(reduced, isolation, groups, self.out / 'solves/serial-retry')
+            viable, feasible = self._score_initial(graph, isolated, results)
+        if not feasible:
+            save(self.out / 'solves/result.json', results)
+            if not viable:
+                raise RuntimeError('all solver attempts failed; see solves/seed*/solver.log')
+            raise RuntimeError('none of the eight solves met the six-dimensional capacity constraint')
+        # A static prior uses the PGO ledger even before the first probe.
+        # The relaxed P2 legality test is only appropriate after refinement.
+        return results, feasible if self.pgo_parallel_solve else viable, feasible
+
     def solve(self):
-        from repcut_grhsim_isolated_initial import read_weights, reduce_graph, select_oversized, restore_labels
+        from repcut_grhsim_isolated_initial import read_weights, reduce_graph, select_oversized
         self.ensure_whole_graph_dce()
         self.stage('extract fresh six-axis graph from current RTL')
         folder = self.out / 'initial_graph'
@@ -657,7 +1003,8 @@ class Pipeline:
         if self.pre_bank_accumulate:
             graph_command.append('--pre-bank-accumulate')
         if self.postcut_refine:
-            graph_command.extend(['--export-postcut-model', str(folder / 'postcut_model.bin')])
+            graph_command.extend(['--export-postcut-only' if self.pgo_static_prior else '--export-postcut-model',
+                                  str(folder / 'postcut_model.bin')])
             if self.pgo_calibrate:
                 graph_command.extend(['--export-postcut-op-table', str(folder / 'postcut_op_table.bin')])
         cut_reg_mem_reads = str(
@@ -673,6 +1020,22 @@ class Pipeline:
             graph_command.extend(['--epsilon', f'{eps_fraction.numerator}/{eps_fraction.denominator}'])
         self.run_command(graph_command,
                          self.out / 'logs/initial-graph.log')
+        seed_model = folder / 'postcut_model.bin'
+        if self.pgo_static_prior:
+            # The normalized GRH demand graph already has both phase estimates.
+            # Avoid a second, scheduled copy of the graph just for solver weights.
+            prior = folder / 'prior'
+            command = [self.bin / 'grhsim32_pgo_calibrate', 'reweight-hgr', seed_model, prior,
+                       '--static-op-table', folder / 'postcut_op_table.bin', '--partitions', 32,
+                       '--epsilon', f'{eps_fraction.numerator}/{eps_fraction.denominator}',
+                       '--out-model', prior / 'model.bin']
+            if self.env.get('WOLVRIX_REPCUT_BITMASK_BOUNDARY') == '1':
+                command.append('--bitmask-boundary')
+            self.run_command(command, self.out / 'logs/static-prior.log')
+            for src, dst in [('initial_pgo.hgr', 'initial.hgr'), ('reduced_pgo.hgr', 'reduced.hgr'),
+                             ('isolation_pgo.json', 'isolation.json')]:
+                (prior / src).replace(folder / dst)
+            seed_model = prior / 'model.bin'
         graph = folder / 'initial.hgr'
         reduced = folder / 'reduced.hgr'
         isolation_meta = folder / 'isolation.json'
@@ -685,7 +1048,7 @@ class Pipeline:
             isolation = reduce_graph(graph, reduced, isolated)
             del weights
         self.stage('solve eight independent initial assignments')
-        groups = solver_groups(self.cpus, self.config['solver_runs'])
+        groups = self._solver_groups(self.config['solver_runs'])
 
         if self.seed_portfolio:
             frozen = Path(self.seed_portfolio).resolve()
@@ -693,8 +1056,7 @@ class Pipeline:
                 if hashlib.file_digest(current, 'sha256').digest() != hashlib.file_digest(previous, 'sha256').digest():
                     raise ValueError('saved seed portfolio was solved on a different HGR')
 
-        def one(seed):
-            if self.seed_portfolio:
+            def frozen_seed(seed):
                 # Keep the original path in the legacy JSON as well as the original label bytes.
                 assignment = frozen / 'solves' / f'seed{seed}' / 'assignment.txt'
                 with assignment.open() as stream:
@@ -704,56 +1066,12 @@ class Pipeline:
                     any(labels[atom] != lane or counts[lane] != 1 for lane, atom in enumerate(isolated))):
                     raise ValueError(f'invalid frozen partition labels for seed {seed}')
                 return dict(seed=seed, assignment=str(assignment), status='pass')
-            dest = self.out / 'solves' / f'seed{seed}'
-            dest.mkdir(parents=True)
-            prefix = (['taskset', '-c', ','.join(map(str, groups[seed]))]
-                      if self.performance else [])
-            command = prefix + [self.solver,
-                       '-h', reduced, '-k', str(32 - len(isolated)), '-e', self.config['epsilon'],
-                       '-o', 'km1', '-p', self.solver_config, '-t', len(groups[seed]), '--seed', seed,
-                       '--verbose', '1', '--write-partition-file', '1', '--partition-output-folder', dest]
-            try:
-                self.run_command(command, dest / 'solver.log')
-                emitted = next(dest.glob('*.KaHyPar'))
-                labels = restore_labels(
-                    list(map(int, emitted.read_text().split())),
-                    isolation['nodes'], isolated, 32,
-                    contracted_groups=isolation.get('contracted_groups'))
-                assignment = dest / 'assignment.txt'
-                assignment.write_text(''.join(f'{p}\n' for p in labels))
-                return dict(seed=seed, assignment=str(assignment), status='pass')
-            except (RuntimeError, StopIteration, ValueError) as error:
-                return dict(seed=seed, status='failed', error=str(error))
 
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            results = list(pool.map(one, range(len(groups))))
-        viable = [row for row in results if row['status'] == 'pass']
-        if not viable:
-            save(self.out / 'solves/result.json', results)
-            raise RuntimeError('all solver attempts failed; see solves/seed*/solver.log')
-        command = [str(self.bin / 'grhsim32_score'), str(graph), str(len(isolated))]
-        if self.communication_aware:
-            report_dir = self.out / 'communication-scores'
-            cap = self.config.get('max_boundary_bundle_bits', 2048)
-            if type(cap) is not int or not 0 <= cap <= 2147483647:
-                raise ValueError('invalid physical boundary bundle limit')
-            command.extend(['--communication', str(folder), str(cap), str(report_dir)])
-        score = subprocess.check_output(command + [row['assignment'] for row in viable], text=True)
-        if self.communication_aware:
-            from grhsim32_communication import select_static_seed
-            for line in score.splitlines():
-                metrics = json.loads(line)
-                index = metrics.pop('index')
-                viable[index].update(metrics, source_attribution=str(report_dir / f'sources-{index}.tsv'))
+            with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                results = list(pool.map(frozen_seed, range(len(groups))))
         else:
-            for line in score.splitlines():
-                index, value, feasible = map(int, line.split())
-                viable[index]['km1'] = value
-                viable[index]['capacity_feasible'] = bool(feasible)
-        feasible = [row for row in viable if row['capacity_feasible']]
-        if not feasible:
-            save(self.out / 'solves/result.json', results)
-            raise RuntimeError('none of the eight solves met the six-dimensional capacity constraint')
+            results = self._solve_candidates(reduced, isolation, groups, self.out / 'solves', initial=True)
+        results, viable, feasible = self._initial_candidates(graph, reduced, isolation, groups, results)
         self._viable_seeds = viable
         self._isolated_atoms = isolated
         self._solve_attempts = results
@@ -764,7 +1082,7 @@ class Pipeline:
             postcut_sel = self.out / 'postcut-seed-selection.json'
             postcut_extra = ['--fused-barrier'] if self.postcut_fused_barrier else []
             self.run_command([self.bin / 'grhsim32_postcut_refine', 'select-seed',
-                              folder / 'postcut_model.bin', len(isolated), cap, postcut_sel,
+                              seed_model, len(isolated), cap, postcut_sel,
                               *postcut_extra, *[row['assignment'] for row in viable]],
                              self.out / 'logs/postcut-select.log')
             sel_data = read(postcut_sel)
@@ -777,7 +1095,7 @@ class Pipeline:
                 refined_dir = self.out / 'postcut-refined'
                 refined_assign = refined_dir / 'assignment.txt'
                 self.run_command([self.bin / 'grhsim32_postcut_refine', 'refine',
-                                  folder / 'postcut_model.bin', len(isolated), cap,
+                                  seed_model, len(isolated), cap,
                                   chosen_path, refined_assign, refined_dir / 'report.json',
                                   *postcut_extra],
                                  self.out / 'logs/postcut-refine.log')
@@ -790,24 +1108,81 @@ class Pipeline:
                 return self.calibrate_pgo(chosen_path, self.pgo_profile)
             return chosen_path
         if self.communication_aware:
+            from grhsim32_communication import select_static_seed
             selected = select_static_seed(feasible, self.communication_settings['seed_policy'])
         else:
             selected = min(feasible, key=lambda row: (row['km1'], row['seed']))
         save(self.out / 'selection.json', dict(selected=selected, attempts=results, isolated=isolated))
         return Path(selected['assignment'])
 
+    def measure_pgo_work(self, emu, image, folder, suffix):
+        """Use the same clean measurement window for both calibration stages."""
+        from grhsim32_pgo_probe import parse_part_timing_from_jsonl_or_log, subtract_part_timings
+
+        def capture(tag, cycles):
+            timing = folder / f'clean_{tag}{suffix}.timing.jsonl'
+            log = folder / f'clean_{tag}{suffix}.log'
+            cmd, env = self._runtime_command(emu, cycles, timing_path=timing, image=image)
+            self.run_command(cmd, log, env=dict(env, XS_REPCUT_STEP_TIMING='1'))
+            return parse_part_timing_from_jsonl_or_log(timing, log)
+
+        end = capture('end', self.pgo_warmup_cycles + self.pgo_sample_cycles)
+        if end is None or not self.pgo_warmup_cycles:
+            return end
+        start = capture('warmup', self.pgo_warmup_cycles)
+        return subtract_part_timings(end, start) if start is not None else None
+
+    def refine_pgo_candidate(self, labels):
+        """Reprice the selected layout once, preserving its physical partition order."""
+        folder = self.out / 'pgo-feedback'
+        self.emit(folder, labels)
+        emu = folder / 'harness/grhsim-compile/emu'
+        self.stage('measure and refine the selected PGO candidate')
+        samples = []
+        for idx, image in enumerate([self.args.image.resolve(), *self.pgo_extra_images]):
+            timing = self.measure_pgo_work(emu, image, folder, f'_w{idx}')
+            if timing is None:
+                raise RuntimeError(f'missing PGO feedback timing for {image}')
+            work = [sum(row) for row in zip(*timing, strict=True)]
+            if len(work) != 32 or not all(math.isfinite(t) and t > 0.0 for t in work):
+                raise RuntimeError(f'invalid PGO feedback timing for {image}')
+            # Equal workload weights regardless of host frequency and workload intensity.
+            mean = statistics.mean(work)
+            samples.append(dict(image=str(image), total_ms=work, relative=[t / mean for t in work]))
+        weights = [statistics.mean(row) for row in zip(*(s['relative'] for s in samples), strict=True)]
+        save(folder / 'timings.json', dict(samples=samples, relative=weights))
+        work_file = folder / 'part-work.txt'
+        work_file.write_text(' '.join(map(str, weights)) + '\n')
+        selection = read(self.out / 'selection.json')
+        result = folder / 'refined_assignment.txt'
+        report = folder / 'report.json'
+        self.run_command([self.bin / 'grhsim32_postcut_refine', 'refine',
+                          selection['pgo_p2_model'], len(selection['isolated']),
+                          self.config.get('max_boundary_bundle_bits', 2048),
+                          folder / 'assignment.txt', result, report,
+                          '--fused-barrier', '--part-work', work_file], folder / 'refine.log')
+        if read(report)['after']['neg_cut_pairs']:
+            raise RuntimeError('PGO feedback refinement cut a negative-edge dependency')
+        selection.update(pre_feedback_assignment=str(labels), retained_assignment=str(result),
+                         pgo_feedback_report=str(report))
+        save(self.out / 'selection.json', selection)
+        return result
+
     def collect_pgo_profile(self, stage1_labels: Path) -> Path:
         from grhsim32_pgo_probe import (
             build_pgo_probe_stage,
             merge_raw_counts_to_pgo_profile,
-            parse_part_timing_from_jsonl_or_log,
-            subtract_part_timings,
         )
+        compile_clean = None
         if self.pgo_from_stage is not None:
             source_stage = self.pgo_from_stage
         else:
             source_stage = self.out / 'stage1'
-            self.emit(source_stage, stage1_labels, emit_pgo_probe_hooks=True)
+            self.emit(source_stage, stage1_labels, emit_pgo_probe_hooks=True,
+                      defer_compile=self.pgo_parallel_solve)
+            if self.pgo_parallel_solve:
+                def compile_clean(jobs):
+                    self.compile(source_stage, jobs=jobs)
         self.stage('instrument and run short PGO probe')
         probe_images = [self.args.image.resolve(), *self.pgo_extra_images]
         if self.pgo_buckets >= 2:
@@ -832,6 +1207,7 @@ class Pipeline:
             env=self.env,
             jobs=self.jobs,
             num_buckets=per_w_buckets,
+            compile_clean=compile_clean,
         )
         pgo_dir = self.out / 'pgo'
         pgo_dir.mkdir(parents=True, exist_ok=True)
@@ -856,28 +1232,8 @@ class Pipeline:
             )
             self.run_command(cmd, pgo_dir / f'probe{suffix}.log', env=run_env)
 
-            # Also measure exact uninstrumented -O3 steady-state partition timings T(warmup+sample) - T(warmup)
-            # using the already-built clean Stage-1 emu (~1.2 s total per workload, zero extra compilation).
-            clean_part_timings = None
-            if clean_emu.is_file():
-                c_end_t = pgo_dir / f'clean_end{suffix}.timing.jsonl'
-                c_end_log = pgo_dir / f'clean_end{suffix}.log'
-                cmd_end, env_end = self._runtime_command(clean_emu, total_cycles, timing_path=c_end_t, image=img_path)
-                self.run_command(cmd_end, c_end_log, env=dict(env_end, XS_REPCUT_STEP_TIMING='1'))
-                t_end = parse_part_timing_from_jsonl_or_log(c_end_t, c_end_log)
-                if t_end is not None:
-                    if self.pgo_warmup_cycles > 0:
-                        c_beg_t = pgo_dir / f'clean_warmup{suffix}.timing.jsonl'
-                        c_beg_log = pgo_dir / f'clean_warmup{suffix}.log'
-                        cmd_beg, env_beg = self._runtime_command(
-                            clean_emu, self.pgo_warmup_cycles, timing_path=c_beg_t, image=img_path)
-                        self.run_command(cmd_beg, c_beg_log, env=dict(env_beg, XS_REPCUT_STEP_TIMING='1'))
-                        t_beg = parse_part_timing_from_jsonl_or_log(c_beg_t, c_beg_log)
-                        if t_beg is not None:
-                            clean_part_timings = subtract_part_timings(t_end, t_beg)
-                    else:
-                        clean_part_timings = t_end
-
+            clean_part_timings = (self.measure_pgo_work(clean_emu, img_path, pgo_dir, suffix)
+                                  if clean_emu.is_file() else None)
             raw_runs.append({
                 'label': img_path.stem,
                 'raw_path': raw_dump,
@@ -910,11 +1266,15 @@ class Pipeline:
             calib_cmd.extend(['--gamma-emp', '0.35', '--rho-min', '0.86', '--rho-max', '1.25'])
         if self.env.get('WOLVRIX_REPCUT_BITMASK_BOUNDARY') == '1':
             calib_cmd.append('--bitmask-boundary')
+            if self.pgo_static_prior:
+                calib_cmd.append('--layout-transfer')
+        activity_model = folder / 'postcut_model_activity.bin'
+        if self.pgo_activity_solve:
+            calib_cmd.extend(['--activity-model', activity_model])
         self.run_command(calib_cmd, self.out / 'logs/pgo-calibrate.log')
         postcut_extra = ['--fused-barrier'] if self.postcut_fused_barrier else []
         prev_selection = read(self.out / 'selection.json') if (self.out / 'selection.json').is_file() else {}
         if self.pgo_global_repartition:
-            from repcut_grhsim_isolated_initial import restore_labels
             self.stage('reweight six-axis HGR from PGO model and globally repartition')
             p2_graph_dir = pgo_dir / 'p2_graph'
             p2_model = p2_graph_dir / 'postcut_model_pgo_p2.bin'
@@ -926,6 +1286,12 @@ class Pipeline:
                 '--epsilon', f'{eps_fraction.numerator}/{eps_fraction.denominator}',
                 '--out-model', p2_model,
             ]
+            if self.pgo_static_prior:
+                reweight_cmd.append('--layout-transfer')
+            refine_model = p2_model
+            if self.pgo_activity_solve:
+                reweight_cmd.extend(['--activity-model', activity_model])
+                refine_model = p2_graph_dir / 'postcut_model_activity_p2.bin'
             orig_iso_path = folder / 'isolation.json'
             if orig_iso_path.is_file():
                 reweight_cmd.extend(['--preserve-isolation', orig_iso_path])
@@ -934,32 +1300,10 @@ class Pipeline:
             p2_isolated = p2_isolation['isolated']
             refine_isolated = 0 if self.pgo_release_isolation else len(p2_isolated)
             p2_reduced = p2_graph_dir / 'reduced_pgo.hgr'
-            groups = solver_groups(self.cpus, self.pgo_p2_seeds)
+            groups = self._solver_groups(self.pgo_p2_seeds)
 
-            def solve_p2(seed):
-                dest = pgo_dir / 'p2_solves' / f'seed{seed}'
-                dest.mkdir(parents=True, exist_ok=True)
-                prefix = (['taskset', '-c', ','.join(map(str, groups[seed]))]
-                          if self.performance else [])
-                command = prefix + [self.solver,
-                           '-h', p2_reduced, '-k', str(32 - len(p2_isolated)), '-e', self.config['epsilon'],
-                           '-o', 'km1', '-p', self.solver_config, '-t', len(groups[seed]), '--seed', seed,
-                           '--verbose', '1', '--write-partition-file', '1', '--partition-output-folder', dest]
-                try:
-                    self.run_command(command, dest / 'solver.log')
-                    emitted = next(dest.glob('*.KaHyPar'))
-                    labels = restore_labels(
-                        list(map(int, emitted.read_text().split())),
-                        p2_isolation['nodes'], p2_isolated, 32,
-                        contracted_groups=p2_isolation.get('contracted_groups'))
-                    assignment = dest / 'assignment.txt'
-                    assignment.write_text(''.join(f'{p}\n' for p in labels))
-                    return dict(seed=seed, assignment=str(assignment), status='pass')
-                except (RuntimeError, StopIteration, ValueError) as error:
-                    return dict(seed=seed, status='failed', error=str(error))
-
-            with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-                p2_results = list(pool.map(solve_p2, range(len(groups))))
+            p2_results = self._solve_candidates(p2_reduced, p2_isolation, groups,
+                                                pgo_dir / 'p2_solves', reuse_folder=True)
             p2_viable = [row for row in p2_results if row['status'] == 'pass']
             if not p2_viable:
                 save(pgo_dir / 'p2_solves/result.json', p2_results)
@@ -992,7 +1336,7 @@ class Pipeline:
                     tasks_tsv.write_text(''.join(task_lines))
                     self.run_command(
                         [self.bin / 'grhsim32_postcut_refine', 'refine-batch',
-                         p2_model, refine_isolated, cap, tasks_tsv,
+                         refine_model, refine_isolated, cap, tasks_tsv,
                          '--threads', str(refine_threads),
                          *postcut_extra],
                         self.out / 'logs/pgo-p2-refine-batch.log',
@@ -1005,7 +1349,7 @@ class Pipeline:
                     ref_r = s_dir / 'refine-report.json'
                     self.run_command(
                         [self.bin / 'grhsim32_postcut_refine', 'refine',
-                         p2_model, refine_isolated, cap,
+                         refine_model, refine_isolated, cap,
                          row['assignment'], ref_a, ref_r,
                          *postcut_extra],
                         s_dir / 'refine.log',
@@ -1125,7 +1469,7 @@ class Pipeline:
         ))
         return chosen_path
 
-    def emit(self, stage, labels, *, emit_pgo_probe_hooks=False):
+    def emit(self, stage, labels, *, emit_pgo_probe_hooks=False, defer_compile=False):
         self.stage('replay and generate ' + stage.name)
         stage.mkdir()
         shutil.copyfile(labels, stage / 'assignment.txt')
@@ -1153,9 +1497,10 @@ class Pipeline:
             self.run_command(replay, stage / 'replay.log', env=replay_env)
         else:
             self.run_command(replay, stage / 'replay.log')
-        self.compile(stage)
+        if not defer_compile:
+            self.compile(stage)
 
-    def harness(self, stage):
+    def harness(self, stage, *, jobs=None):
         archive = stage / 'package/libgrhsim_SimTop.a'
         archives = []
         if self.bpu_model == 'cpp':
@@ -1171,7 +1516,7 @@ class Pipeline:
         link_flags = '$(SIM_LDFLAGS) -ldl $(PGO_LDFLAGS) -pthread'
         if archives:
             link_flags += ' ' + shlex.join(map(str, archives))
-        command = ['make', f'-j{self.jobs}', '-C', self.xs / 'difftest', 'emu-grhsim',
+        command = ['make', f'-j{jobs or self.jobs}', '-C', self.xs / 'difftest', 'emu-grhsim',
                    f'CC={self.cc}', f'CXX={self.cxx}', f'BUILD_DIR={stage / "harness"}',
                    f'GEN_CSRC_DIR={self.generated}', f'GEN_VSRC_DIR={self.generated}',
                    'NUM_CORES=1', 'WITH_CHISELDB=0', 'WITH_CONSTANTIN=0', 'EMU_THREADS=0', 'EMU_RANDOMIZE=0',
@@ -1194,7 +1539,8 @@ class Pipeline:
         if result.returncode:
             raise RuntimeError(f'command exited {result.returncode}; log: {log}')
 
-    def compile(self, stage):
+    def compile(self, stage, *, jobs=None):
+        jobs = jobs or self.jobs
         self.stage('compile ' + stage.name)
         filelist = self.out/'input.f'
         if filelist.exists():
@@ -1210,12 +1556,11 @@ class Pipeline:
         flags = model_flags(self.cxx)
         use_pch = self.enable_pch and compiler_is_clang(self.cxx)
         pch_unit_re = re.compile(r'^(grhsim_.+_model)_(?:state(?:_[^/]+)?|eval|sched_[^/]+|cold_sinks_[^/]+)\.cpp$')
-        include_re = re.compile(rb'^\s*#\s*include\s*"([^"]+)"', re.M)
         header_hashes = {}
         header_includes = {}
         existing_cached_objs = set()
         compiler_sig = b''
-        io_workers = max(1, min(self.jobs, 64))
+        io_workers = max(1, min(jobs, 64))
 
         pkg_meta = {}
         hdr_files = []
@@ -1262,12 +1607,11 @@ class Pipeline:
             objcopy_st = Path(self.objcopy).resolve().stat()
             compiler_sig = json.dumps([str(Path(self.cxx).resolve()), cxx_st.st_size, cxx_st.st_mtime_ns,
                                        str(Path(self.objcopy).resolve()), objcopy_st.st_size, objcopy_st.st_mtime_ns,
-                                       flags]).encode()
+                                       flags, 'exact-target-v1']).encode()
 
             def hash_header(hp):
                 raw_h = hp.read_bytes()
-                return (hp.name, hashlib.sha256(raw_h).hexdigest(),
-                        [m.group(1).decode() for m in include_re.finditer(raw_h)])
+                return hp.name, hashlib.sha256(raw_h).hexdigest(), _quoted_includes(raw_h)
 
             if hdr_files:
                 with ThreadPoolExecutor(max_workers=min(io_workers, len(hdr_files))) as pool:
@@ -1324,7 +1668,7 @@ class Pipeline:
                     src_bytes = src_path.read_bytes()
                     src_size = len(src_bytes)
                     src_digest = hashlib.sha256(src_bytes).digest()
-                    direct_incs = [m.group(1).decode() for m in include_re.finditer(src_bytes)]
+                    direct_incs = _quoted_includes(src_bytes)
                     rec = [meta[0], meta[1], meta[2], src_digest.hex(), direct_incs]
                     with tu_lock:
                         updated_tu_digests[name] = rec
@@ -1406,6 +1750,7 @@ class Pipeline:
         else:
             scratch_parent = objects
         mocked_run = 'run_command' in self.__dict__
+        target_retries = [None] * len(names)
 
         with _managed_compile_scratch(scratch_parent) as scratch:
             if total_tasks > 0:
@@ -1428,7 +1773,7 @@ class Pipeline:
 
                 # Cap single-process fork/exec worker concurrency to 128 to avoid kernel
                 # mmap_lock / CPython GIL contention on 384-thread hosts.
-                worker_count = min(self.jobs, 128, total_tasks)
+                worker_count = min(jobs, 128, total_tasks)
                 state_lock = threading.Lock()
                 remaining_tasks = total_tasks
                 first_error = None
@@ -1472,39 +1817,43 @@ class Pipeline:
                                 stage_obj = objects / Path(name).with_suffix('.o')
                                 cache_entry = cache_entries[idx]
                                 pch_args = ['-include-pch', pch_path] if pch_path is not None else []
-                                if mocked_run:
+                                target_obj = stage_obj if mocked_run else scratch / Path(name).with_suffix('.o')
+                                target_obj.parent.mkdir(parents=True, exist_ok=True)
+                                log_file = stage_obj.with_suffix('.log')
+                                try:
                                     self._run_compile_command(
                                         [self.cxx, *flags, '-pthread', '-I', package, *pch_args,
-                                         '-c', package / name, '-o', stage_obj],
-                                        stage_obj.with_suffix('.log'))
-                                    align_object(stage_obj, self.objcopy)
-                                    if cache_entry is not None and stage_obj.exists():
-                                        ensure_cache_parent(cache_entry.parent)
-                                        tmp_entry = cache_entry.with_name(
-                                            f'{cache_entry.name}.tmp.{os.getpid()}.{threading.get_ident()}')
-                                        shutil.copyfile(stage_obj, tmp_entry)
-                                        tmp_entry.replace(cache_entry)
-                                        compiled[idx] = cache_entry
+                                         '-c', package / name, '-o', target_obj],
+                                        log_file)
+                                except RuntimeError:
+                                    err_txt = log_file.read_text(errors='replace') if log_file.is_file() else ''
+                                    if 'Cannot emit physreg copy instruction' in err_txt:
+                                        retry_flag = '-mno-avx512f'
+                                    elif ('Stack dump:' in err_txt and
+                                          'Running pass "slp-vectorizer"' in err_txt):
+                                        retry_flag = '-fno-slp-vectorize'
                                     else:
-                                        compiled[idx] = stage_obj
+                                        raise
+                                    # Changed codegen flags invalidate the cache key. Keep this
+                                    # object's retry local to the build and skip the original PCH.
+                                    self._run_compile_command(
+                                        [self.cxx, *flags, retry_flag, '-pthread', '-I', package,
+                                         '-c', package / name, '-o', target_obj],
+                                        stage_obj.with_suffix('.retry.log'))
+                                    target_retries[idx] = retry_flag
+                                    cache_entry = None
+                                align_object(target_obj, self.objcopy)
+                                if cache_entry is not None and (not mocked_run or target_obj.exists()):
+                                    ensure_cache_parent(cache_entry.parent)
+                                    tmp_entry = cache_entry.with_name(
+                                        f'{cache_entry.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+                                    shutil.copyfile(target_obj, tmp_entry)
+                                    tmp_entry.replace(cache_entry)
+                                    if not mocked_run:
+                                        target_obj.unlink(missing_ok=True)
+                                    compiled[idx] = cache_entry
                                 else:
-                                    scratch_obj = scratch / Path(name).with_suffix('.o')
-                                    scratch_obj.parent.mkdir(parents=True, exist_ok=True)
-                                    self._run_compile_command(
-                                        [self.cxx, *flags, '-pthread', '-I', package, *pch_args,
-                                         '-c', package / name, '-o', scratch_obj],
-                                        stage_obj.with_suffix('.log'))
-                                    align_object(scratch_obj, self.objcopy)
-                                    if cache_entry is not None:
-                                        ensure_cache_parent(cache_entry.parent)
-                                        tmp_entry = cache_entry.with_name(
-                                            f'{cache_entry.name}.tmp.{os.getpid()}.{threading.get_ident()}')
-                                        shutil.copyfile(scratch_obj, tmp_entry)
-                                        tmp_entry.replace(cache_entry)
-                                        scratch_obj.unlink(missing_ok=True)
-                                        compiled[idx] = cache_entry
-                                    else:
-                                        compiled[idx] = scratch_obj
+                                    compiled[idx] = target_obj
                         except BaseException as exc:
                             with state_lock:
                                 if first_error is None:
@@ -1537,6 +1886,11 @@ class Pipeline:
                 save(stage / 'objcache-stats.json', dict(total_units=len(names), cache_hits=cache_hits,
                                                          cache_misses=len(names) - cache_hits,
                                                          pch_built=len(active_pch_headers)))
+            retries = {'-mno-avx512f': []}
+            for name, flag in zip(names, target_retries):
+                if flag:
+                    retries.setdefault(flag, []).append(name)
+            save(stage / 'compile-retries.json', retries)
             response = stage / 'objects.rsp'
             response.write_text(''.join('"' + str(obj) + '"\n' for obj in compiled))
             if mocked_run:
@@ -1547,7 +1901,7 @@ class Pipeline:
                 self._run_compile_command([self.ar, 'rcs', scratch_ar, '@' + str(response)],
                                           stage / 'archive.log')
                 shutil.copyfile(scratch_ar, package / 'libgrhsim_SimTop.a')
-        self.harness(stage)
+        self.harness(stage, jobs=jobs)
 
     def simulate(self, stage, folder, name, cycles=100000, trace=None):
         folder.mkdir(parents=True, exist_ok=True)
@@ -1803,6 +2157,10 @@ class Pipeline:
                                                   postcut_fused_barrier=self.postcut_fused_barrier if self.postcut_refine else False,
                                                   pgo_calibrate=self.pgo_calibrate,
                                                   pgo_global_repartition=self.pgo_global_repartition,
+                                                  pgo_static_prior=self.pgo_static_prior,
+                                                  pgo_stable_solve=self.pgo_stable_solve,
+                                                  pgo_parallel_solve=self.pgo_parallel_solve,
+                                                  pgo_feedback_refine=self.pgo_feedback_refine,
                                                   pgo_p2_seeds=self.pgo_p2_seeds if self.pgo_global_repartition else None,
                                                   pgo_warmup_cycles=self.pgo_warmup_cycles if self.pgo_calibrate else None,
                                                   pgo_sample_cycles=self.pgo_sample_cycles if self.pgo_calibrate else None,
@@ -1855,6 +2213,8 @@ class Pipeline:
         if self.pgo_calibrate and self.pgo_profile is None:
             prof_path = self.collect_pgo_profile(labels)
             labels = self.calibrate_pgo(labels, prof_path)
+        if self.pgo_feedback_refine:
+            labels = self.refine_pgo_candidate(labels)
         initial = self.out / 'initial'
         self.emit(initial, labels)
         if self.performance:
@@ -1948,6 +2308,20 @@ def main():
                         help='post-warmup cycles sampled for PGO activity calibration (default: 84000)')
     parser.add_argument('--pgo-lambda', type=float, default=0.05,
                         help='shrinkage weight toward static prior in [0, 1] during PGO calibration (default: 0.05)')
+    parser.add_argument('--pgo-solver-cache', type=Path, metavar='DIR',
+                        help='reuse raw solver candidates for identical reduced graphs, options, solver, '
+                             'preset and solver mode (default: off)')
+    parser.add_argument('--pgo-parallel-solve', action='store_true',
+                        help='use the same activity and timing models as --pgo-stable-solve with parallel '
+                             'Mt-KaHyPar coarsening and initial partitioning on physical build cores, '
+                             'then serial local search per candidate')
+    parser.add_argument('--pgo-stable-solve', action='store_true',
+                        help='enable the static prior and use one thread per seed, bucketed activity for '
+                             'candidate generation and refinement, and measured timings for final selection')
+    parser.add_argument('--pgo-static-prior', action='store_true',
+                        help='use GRH activity priors for Stage-1 and transfer bitmask costs to the global solve')
+    parser.add_argument('--pgo-feedback-refine', action='store_true',
+                        help='build and time the selected fused P2 layout once before a final local refinement')
     parser.add_argument('--pgo-p2-seeds', type=int, default=None,
                         help='number of Phase P2 Mt-KaHyPar solver seeds when --pgo-global-repartition is active (default: config solver_runs)')
     parser.add_argument('--pgo-extra-image', action='append', type=Path, default=None,
@@ -2059,7 +2433,7 @@ def main():
         stages = ['native-tools', 'solver-source', 'verilog', 'mem-to-reg']
         if pipeline.pre_bank_accumulate:
             stages.append('pre-bank-accumulate')
-        stages.append('fresh-six-axis-HGR')
+        stages.append('static-prior-six-axis-HGR' if pipeline.pgo_static_prior else 'fresh-six-axis-HGR')
         stages.append('rescore-saved-portfolio' if pipeline.seed_portfolio else 'eight-solver-seeds')
         if pipeline.postcut_refine:
             stages.append('postcut-fused-seed-selection' if pipeline.postcut_fused_barrier else 'postcut-materialized-seed-selection')
@@ -2076,6 +2450,8 @@ def main():
                         if pipeline.postcut_local_refine:
                             stages.append('pgo-p2-postcut-local-refine')
                         stages.append('pgo-p2-postcut-seed-selection')
+                        if pipeline.pgo_feedback_refine and not pipeline.structure_only:
+                            stages.append('pgo-feedback-refine')
                     else:
                         stages.append('pgo-postcut-seed-selection')
                         if pipeline.postcut_local_refine:
@@ -2102,6 +2478,11 @@ def main():
                               postcut_fused_barrier=pipeline.postcut_fused_barrier if pipeline.postcut_refine else False,
                               pgo_calibrate=pipeline.pgo_calibrate,
                               pgo_global_repartition=pipeline.pgo_global_repartition,
+                              pgo_static_prior=pipeline.pgo_static_prior,
+                              pgo_solver_cache=str(pipeline.pgo_solver_cache) if pipeline.pgo_solver_cache else None,
+                              pgo_stable_solve=pipeline.pgo_stable_solve,
+                              pgo_parallel_solve=pipeline.pgo_parallel_solve,
+                              pgo_feedback_refine=pipeline.pgo_feedback_refine,
                               pgo_p2_seeds=pipeline.pgo_p2_seeds if pipeline.pgo_global_repartition else None,
                               pgo_warmup_cycles=pipeline.pgo_warmup_cycles if pipeline.pgo_calibrate else None,
                               pgo_sample_cycles=pipeline.pgo_sample_cycles if pipeline.pgo_calibrate else None,

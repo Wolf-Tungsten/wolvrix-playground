@@ -740,21 +740,19 @@ def _generate_probe_state_sources(
     return "\n".join(hdr), "\n".join(cpp)
 
 
-def build_pgo_probe_stage(
+def _compile_probe_objects(
     source_stage: Path,
     probe_stage: Path,
     *,
     cxx: str,
-    ar: str,
     objcopy: str,
     align_object_fn,
-    harness_fn,
     env: dict[str, str],
     jobs: int = 32,
     num_parts: int | None = None,
     num_buckets: int = 1,
-) -> dict:
-    """Create a fast overlay probe stage using native wolvrix #ifdef WOLVRIX_PGO_PROBE hooks and GRHSIM_PGOL_1."""
+) -> tuple[dict, list[Path]]:
+    """Compile independent probe sources before the clean archive is available."""
     if probe_stage.exists():
         shutil.rmtree(probe_stage)
     pkg_src = source_stage / "package"
@@ -774,9 +772,16 @@ def build_pgo_probe_stage(
     obj_work.mkdir(parents=True)
 
     archive_name = f"libgrhsim_{top_module}.a"
-    for entry in pkg_src.iterdir():
-        if entry.name != archive_name:
-            (pkg_dst / entry.name).symlink_to(entry.resolve())
+    # The links are independent. Resolve the directory once rather than
+    # walking every parent of every translation unit on network storage.
+    source = pkg_src.resolve()
+
+    def link_entry(entry):
+        path = source / entry.name
+        (pkg_dst / entry.name).symlink_to(path.resolve() if entry.is_symlink() else path)
+
+    with os.scandir(source) as entries, ThreadPoolExecutor(max_workers=max(1, min(jobs, 32))) as pool:
+        list(pool.map(link_entry, (entry for entry in entries if entry.name != archive_name and not entry.name.startswith(".grhsim-"))))
     if (source_stage / "assignment.txt").is_file():
         shutil.copyfile(source_stage / "assignment.txt", probe_stage / "assignment.txt")
 
@@ -831,6 +836,48 @@ def build_pgo_probe_stage(
     with ThreadPoolExecutor(max_workers=min(jobs, 64, len(to_compile))) as pool:
         compiled_objs = list(pool.map(_compile_one, to_compile))
 
+    return layout, compiled_objs
+
+
+def build_pgo_probe_stage(
+    source_stage: Path,
+    probe_stage: Path,
+    *,
+    cxx: str,
+    ar: str,
+    objcopy: str,
+    align_object_fn,
+    harness_fn,
+    env: dict[str, str],
+    jobs: int = 32,
+    num_parts: int | None = None,
+    num_buckets: int = 1,
+    compile_clean=None,
+) -> dict:
+    """Create a fast overlay probe stage using native wolvrix #ifdef WOLVRIX_PGO_PROBE hooks and GRHSIM_PGOL_1."""
+    def objects(workers):
+        return _compile_probe_objects(
+            source_stage, probe_stage, cxx=cxx, objcopy=objcopy,
+            align_object_fn=align_object_fn, env=env, jobs=workers,
+            num_parts=num_parts, num_buckets=num_buckets)
+
+    if compile_clean is not None and jobs >= 2:
+        # Only the archive step consumes the clean build. Divide the existing
+        # job budget, join both compiles, and leave probe execution serial.
+        workers = max(1, min(64, jobs // 4))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            overlay = pool.submit(objects, workers)
+            compile_clean(jobs - workers)
+            layout, compiled_objs = overlay.result()
+    else:
+        if compile_clean is not None:
+            compile_clean(jobs)
+        layout, compiled_objs = objects(jobs)
+
+    num_parts = layout["num_parts"]
+    part_metas = layout["parts"]
+    archive_name = f"libgrhsim_{layout['top_module']}.a"
+    pkg_src, pkg_dst = source_stage / "package", probe_stage / "package"
     # Replace shadowed original archive members (even when content-addressed objcache hash filenames are used)
     # by deleting any member in src_archive that defines a strong global symbol (T/D/B) defined in compiled_objs.
     dst_archive = (pkg_dst / archive_name).resolve()
@@ -896,7 +943,7 @@ def build_pgo_probe_stage(
     manifest = {
         "num_parts": num_parts,
         "num_buckets": num_buckets,
-        "instrumented_tu_count": len(to_compile),
+        "instrumented_tu_count": len(compiled_objs),
         "parts": [
             {
                 "part": pm["part"],
@@ -1027,9 +1074,9 @@ def _parse_raw_counts_dump(
             upd_ms = list(c_upd)
             has_clean_part_timing = True
 
-    # Map: opSymHash -> [minFires, maxFires, copyCount, sumFires, sumStmtQ4, stmtCount]
-    compute_obs: dict[int, list[int]] = {}
-    commit_obs: dict[int, list[int]] = {}
+    # Retain each counter once. The mapping from ops to counter locations
+    # is common to every workload, including scalar V1/V2 profiles.
+    part_fires = {}
     val_slice_obs: dict[int, int] = {}
     # Map: opSymHash -> [sumCalls, copyCount, sumMs]
     dpi_obs: dict[int, list] = {}
@@ -1086,57 +1133,16 @@ def _parse_raw_counts_dump(
                 "dpi_ticks": dpi_ticks_by_b,
             }
 
-        bit_to_op_stmts = pm.get("bit_to_op_stmts", {})
-        for bit_idx, op_hashes in pm["bit_to_ops"].items():
-            f = min(comp_fires[int(bit_idx)], 4 * sampled_cycles)
-            stmts_arr = bit_to_op_stmts.get(bit_idx) or bit_to_op_stmts.get(str(bit_idx)) or ()
-            sn_len = max(1, len(op_hashes))
-            for pos, h in enumerate(op_hashes):
-                sq = int(stmts_arr[pos]) if pos < len(stmts_arr) else 0
-                rec = compute_obs.get(h)
-                if rec is None:
-                    compute_obs[h] = [f, f, 1, f, sq, 1 if sq > 0 else 0, sn_len, 1]
-                else:
-                    if f < rec[0]:
-                        rec[0] = f
-                    if f > rec[1]:
-                        rec[1] = f
-                    rec[2] = min(255, rec[2] + 1)
-                    rec[3] = min(0xFFFFFFFF, rec[3] + f)
-                    if sq > 0:
-                        rec[4] += sq
-                        rec[5] += 1
-                    rec[6] += sn_len
-                    rec[7] += 1
-
+        part_fires[pm["part"]] = (
+            [min(f, 4 * sampled_cycles) for f in comp_fires],
+            [min(f, sampled_cycles) for f in comm_fires],
+        )
         for bit_idx, val_hashes in pm["bit_to_val_slices"].items():
             f = min(comp_fires[int(bit_idx)], sampled_cycles)
             for vh in val_hashes:
                 prev = val_slice_obs.get(vh)
                 if prev is None or f < prev:
                     val_slice_obs[vh] = f
-
-        guard_to_op_stmts = pm.get("guard_to_op_stmts", [])
-        for guard_idx, op_hashes in enumerate(pm["guard_to_ops"]):
-            if not op_hashes:
-                continue
-            f = min(comm_fires[guard_idx], sampled_cycles)
-            stmts_arr = guard_to_op_stmts[guard_idx] if guard_idx < len(guard_to_op_stmts) else ()
-            for pos, h in enumerate(op_hashes):
-                sq = int(stmts_arr[pos]) if pos < len(stmts_arr) else 0
-                rec = commit_obs.get(h)
-                if rec is None:
-                    commit_obs[h] = [f, f, 1, f, sq, 1 if sq > 0 else 0]
-                else:
-                    if f < rec[0]:
-                        rec[0] = f
-                    if f > rec[1]:
-                        rec[1] = f
-                    rec[2] = min(255, rec[2] + 1)
-                    rec[3] = min(0xFFFFFFFF, rec[3] + f)
-                    if sq > 0:
-                        rec[4] += sq
-                        rec[5] += 1
 
         if raw_v2:
             for dpi_idx, h in enumerate(pm.get("dpi_sites", [])):
@@ -1170,8 +1176,7 @@ def _parse_raw_counts_dump(
         "probe_eval_ms": probe_eval_ms,
         "probe_in_ms": probe_in_ms,
         "probe_upd_ms": probe_upd_ms,
-        "compute_obs": compute_obs,
-        "commit_obs": commit_obs,
+        "part_fires": part_fires,
         "val_slice_obs": val_slice_obs,
         "dpi_obs": dpi_obs,
     }
@@ -1232,6 +1237,84 @@ def _build_merged_v3_buckets(parsed: list[dict], max_buckets: int = MAX_PGO_BUCK
         for item in out:
             item["weight"] /= w_sum
     return out
+
+
+class _OpLocations:
+    __slots__ = ("locations", "stmt_total", "stmt_count", "sn_total")
+
+    def __init__(self):
+        self.locations = []
+        self.stmt_total = self.stmt_count = self.sn_total = 0
+
+
+def _operation_locations(manifest):
+    """Collect ordered copies once, keeping independent per-op layout costs."""
+    compute, commit = {}, {}
+    for pm in manifest["parts"]:
+        part = pm["part"]
+        bit_costs = pm.get("bit_to_op_stmts", {})
+        guard_costs = pm.get("guard_to_op_stmts", [])
+        for table, entries in ((compute, pm["bit_to_ops"].items()), (commit, enumerate(pm["guard_to_ops"]))):
+            for index, hashes in entries:
+                if not hashes:
+                    continue
+                loc = (part, int(index))
+                if table is compute:
+                    costs = bit_costs.get(index) or bit_costs.get(str(index)) or ()
+                else:
+                    costs = guard_costs[index] if index < len(guard_costs) else ()
+                for pos, h in enumerate(hashes):
+                    op = table.get(h)
+                    if op is None:
+                        op = table[h] = _OpLocations()
+                    op.locations.append(loc)
+                    op.sn_total += len(hashes)
+                    cost = int(costs[pos]) if pos < len(costs) else 0
+                    if cost > 0:
+                        op.stmt_total += cost
+                        op.stmt_count += 1
+    return compute, commit
+
+
+def _merge_operation_counts(manifest, parsed, scales, blend):
+    # Ops in the same emitted supernode often have exactly the same set of
+    # counters. Blend once per distinct set, keeping sorted hash order for
+    # deterministic profile IDs and the original multiplicity of each copy.
+    compute, commit = _operation_locations(manifest)
+    keys = sorted(compute.keys() | commit.keys())
+    op_buf = bytearray(len(keys) * MAPPED_OP_STRUCT.size)
+    op_ids = []
+    profiles = []
+    counts = []
+    by_signature = {}
+    for idx, h in enumerate(keys):
+        mode = int(h in commit)
+        op = commit[h] if mode else compute[h]
+        sig = (mode, tuple(op.locations))
+        pid = by_signature.get(sig)
+        if pid is None:
+            pid = by_signature[sig] = len(profiles)
+            profiles.append(sig)
+            lows, highs, totals = [], [], []
+            for run, scale in zip(parsed, scales):
+                fires = run["part_fires"]
+                vals = [fires[p][mode][i] for p, i in op.locations]
+                lows.append(min(vals) * scale)
+                highs.append(max(vals) * scale)
+                total = vals[0] if len(vals) == 1 else min(0xFFFFFFFF, sum(vals))
+                totals.append(total * scale)
+            low = min(0xFFFFFFFF, max(0, round(blend(lows))))
+            high = min(0xFFFFFFFF, max(low, round(blend(highs))))
+            total = min(0xFFFFFFFF, max(low, round(blend(totals))))
+            counts.append((low, high, total))
+        op_ids.append(pid)
+        low, high, total = counts[pid]
+        copies = len(op.locations)
+        stmt = min(65535, round(op.stmt_total / op.stmt_count)) if op.stmt_count else 0
+        flag = 1 if mode else min(127, max(1, round(op.sn_total / copies))) << 1
+        MAPPED_OP_STRUCT.pack_into(
+            op_buf, idx * MAPPED_OP_STRUCT.size, h, low, high, flag, min(255, copies), stmt, total)
+    return op_buf, op_ids, profiles, len(compute), len(commit)
 
 
 def merge_raw_counts_to_pgo_profile(
@@ -1297,55 +1380,13 @@ def merge_raw_counts_to_pgo_profile(
         for p in range(num_parts)
     ]
 
-    all_compute_keys = set()
-    all_commit_keys = set()
+    op_buf, op_prof_ids, unique_sigs, n_compute, n_commit = _merge_operation_counts(
+        manifest, parsed, scales, scalar_blend)
     all_val_keys = set()
     all_dpi_keys = set()
     for r in parsed:
-        all_compute_keys.update(r["compute_obs"].keys())
-        all_commit_keys.update(r["commit_obs"].keys())
-        all_val_keys.update(r["val_slice_obs"].keys())
-        all_dpi_keys.update(r["dpi_obs"].keys())
-
-    all_keys = sorted(all_compute_keys | all_commit_keys)
-    op_buf = bytearray(len(all_keys) * MAPPED_OP_STRUCT.size)
-    for idx, h in enumerate(all_keys):
-        is_commit = 1 if h in all_commit_keys else 0
-        obs_key = "commit_obs" if is_commit else "compute_obs"
-        mn_vals: list[float] = []
-        mx_vals: list[float] = []
-        sm_vals: list[float] = []
-        cnt = 1
-        sum_sq = 0
-        sq_cnt = 0
-        sum_sn = 0
-        sn_cnt = 0
-        for r, s in zip(parsed, scales):
-            rec = r[obs_key].get(h)
-            if rec is None:
-                mn_vals.append(0.0)
-                mx_vals.append(0.0)
-                sm_vals.append(0.0)
-            else:
-                mn_vals.append(rec[0] * s)
-                mx_vals.append(rec[1] * s)
-                sm_vals.append(rec[3] * s)
-                cnt = max(cnt, rec[2])
-                if sq_cnt == 0 and rec[5] > 0:
-                    sum_sq = rec[4]
-                    sq_cnt = rec[5]
-                if not is_commit and sn_cnt == 0 and len(rec) >= 8 and rec[7] > 0:
-                    sum_sn = rec[6]
-                    sn_cnt = rec[7]
-        mn = min(0xFFFFFFFF, max(0, int(round(scalar_blend(mn_vals)))))
-        mx = min(0xFFFFFFFF, max(mn, int(round(scalar_blend(mx_vals)))))
-        sm = min(0xFFFFFFFF, max(mn, int(round(scalar_blend(sm_vals)))))
-        mean_sq = min(65535, int(round(sum_sq / sq_cnt))) if sq_cnt > 0 else 0
-        is_commit_flag = is_commit
-        if not is_commit and sn_cnt > 0:
-            sn_code = min(127, max(1, int(round(sum_sn / sn_cnt))))
-            is_commit_flag = (sn_code << 1)
-        MAPPED_OP_STRUCT.pack_into(op_buf, idx * MAPPED_OP_STRUCT.size, h, mn, mx, is_commit_flag, cnt, mean_sq, sm)
+        all_val_keys.update(r["val_slice_obs"])
+        all_dpi_keys.update(r["dpi_obs"])
 
     val_keys = sorted(all_val_keys)
     val_buf = bytearray(len(val_keys) * MAPPED_VAL_STRUCT.size)
@@ -1389,8 +1430,6 @@ def merge_raw_counts_to_pgo_profile(
     dpi_bucket_ms_buf = b""
     if write_v3:
         nb_merged = len(merged_buckets)
-        comp_locs: dict[int, list[tuple[int, int]]] = {}
-        comm_locs: dict[int, list[tuple[int, int]]] = {}
         val_locs: dict[int, list[tuple[int, int]]] = {}
         dpi_locs: dict[int, list[tuple[int, int]]] = {}
         part_comp_merged: dict[int, list[list[int]]] = {}
@@ -1399,22 +1438,11 @@ def merge_raw_counts_to_pgo_profile(
             p = pm["part"]
             nb = pm["num_compute_bits"]
             ng = pm["num_commit_guards"]
-            for bit_key, op_hashes in pm["bit_to_ops"].items():
-                b_int = int(bit_key)
-                loc = (p, b_int)
-                for h in op_hashes:
-                    comp_locs.setdefault(h, []).append(loc)
             for bit_key, val_hashes in pm["bit_to_val_slices"].items():
                 b_int = int(bit_key)
                 loc = (p, b_int)
                 for vh in val_hashes:
                     val_locs.setdefault(vh, []).append(loc)
-            for g_idx, op_hashes in enumerate(pm["guard_to_ops"]):
-                if not op_hashes:
-                    continue
-                loc = (p, g_idx)
-                for h in op_hashes:
-                    comm_locs.setdefault(h, []).append(loc)
             for d_idx, h in enumerate(pm.get("dpi_sites", [])):
                 dpi_locs.setdefault(h, []).append((p, d_idx))
 
@@ -1432,21 +1460,8 @@ def merge_raw_counts_to_pgo_profile(
             part_comp_merged[p] = c_mat
             part_comm_merged[p] = g_mat
 
+        # Value signatures always use mode 2, disjoint from op modes 0/1.
         sig_to_id: dict[tuple, int] = {}
-        unique_sigs: list[tuple] = []
-        op_prof_ids = [0] * len(all_keys)
-        for idx, h in enumerate(all_keys):
-            if h in all_commit_keys:
-                sig = (1, tuple(comm_locs[h]))
-            else:
-                sig = (0, tuple(comp_locs[h]))
-            pid = sig_to_id.get(sig)
-            if pid is None:
-                pid = len(unique_sigs)
-                sig_to_id[sig] = pid
-                unique_sigs.append(sig)
-            op_prof_ids[idx] = pid
-
         val_prof_ids = [0] * len(val_keys)
         for idx, vh in enumerate(val_keys):
             sig = (2, tuple(val_locs[vh]))
@@ -1542,7 +1557,7 @@ def merge_raw_counts_to_pgo_profile(
         out.write(struct.pack("<32d", *eval_ms_32))
         out.write(struct.pack("<32d", *in_ms_32))
         out.write(struct.pack("<32d", *upd_ms_32))
-        out.write(struct.pack("<Q", len(all_keys)))
+        out.write(struct.pack("<Q", len(op_prof_ids)))
         out.write(op_buf)
         out.write(struct.pack("<Q", len(val_keys)))
         out.write(val_buf)
@@ -1561,7 +1576,7 @@ def merge_raw_counts_to_pgo_profile(
             out.write(struct.pack(f"<{nb_merged}d", *[mb["weight"] for mb in merged_buckets]))
             out.write(struct.pack("<Q", num_rate_profiles * nb_merged))
             out.write(rate_table_buf)
-            out.write(struct.pack("<Q", len(all_keys)))
+            out.write(struct.pack("<Q", len(op_prof_ids)))
             out.write(op_prof_idx_buf)
             out.write(struct.pack("<Q", len(val_keys)))
             out.write(val_prof_idx_buf)
@@ -1604,9 +1619,9 @@ def merge_raw_counts_to_pgo_profile(
         "sampled_cycles": ref_cycles,
         "has_clean_part_timing": has_clean_part_timing,
         "tsc_per_ms": round(sum(r["tsc_per_ms"] for r in parsed) / len(parsed), 2),
-        "mapped_compute_ops": len(all_compute_keys),
-        "mapped_commit_write_ops": len(all_commit_keys),
-        "mapped_total_ops": len(all_keys),
+        "mapped_compute_ops": n_compute,
+        "mapped_commit_write_ops": n_commit,
+        "mapped_total_ops": len(op_prof_ids),
         "mapped_cut_val_slices": len(val_keys),
         "mapped_dpi_sites": len(dpi_keys),
         "active_dpi_sites": active_dpi_sites,

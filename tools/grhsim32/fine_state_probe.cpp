@@ -194,10 +194,13 @@ int main(int argc, char **argv) {
             logTiming("accumulate_bank", bankStart);
         }
 
+        postcut::TableReadWeights tableWeights;
         std::optional<postcut::ModelData> postcutSnapshot;
         if (!exportPostcutModelPath.empty() || !exportPostcutOpTablePath.empty()) {
             const auto postcutStart = std::chrono::steady_clock::now();
-            if (exportPostcutOnly && !exportOpTableOnly) {
+            // Joint PGO export needs the pre-fold trigger graph to associate
+            // derived-clock consumers with their original atoms.
+            if (exportPostcutOnly && exportPostcutOpTablePath.empty()) {
                 const auto envTrue = [](const char *k) {
                     const char *v = std::getenv(k);
                     return v != nullptr &&
@@ -220,7 +223,7 @@ int main(int argc, char **argv) {
             postcut_pgo::OpTableData opTable;
             postcut_pgo::OpTableData *opTablePtr = exportPostcutOpTablePath.empty() ? nullptr : &opTable;
             postcutSnapshot = postcut::buildUntruncatedPostcutModel(
-                extract, graph, clock, nodePiece, originAttr, stateOwners, *preFacts, opTablePtr);
+                extract, graph, clock, nodePiece, originAttr, stateOwners, *preFacts, opTablePtr, tableWeights);
             if (!exportPostcutOpTablePath.empty()) {
                 postcut_pgo::writeOpTable(opTable, exportPostcutOpTablePath);
                 std::cout << "POSTCUT_OP_TABLE path=" << exportPostcutOpTablePath
@@ -679,9 +682,15 @@ int main(int argc, char **argv) {
                     const uint32_t d = internDemand(std::move(allPieces));
                     if (d == UINT32_MAX) { ++unowned; continue; }
                     const auto projUnits = activity_context::projectComputeUnprefixed(site.features);
-                    const uint64_t rawWork = fullPrimitiveWork
+                    uint64_t rawWork = fullPrimitiveWork
                         ? (projUnits[0] + projUnits[1] + projUnits[2])
                         : projUnits[0];
+                    if (!tableWeights.node.empty() && site.operations.size() == 1) {
+                        const auto op = site.operations.front();
+                        const auto n = opOrigin[op.index];
+                        if (n != UINT32_MAX && tableWeights.node[n] != UINT32_MAX && !isClonedOrigin(op, n))
+                            rawWork = tableWeights.node[n];
+                    }
                     if (rawWork == 0) continue;
 
                     uint64_t mask = 0, ugP = 0, ugS = 0;

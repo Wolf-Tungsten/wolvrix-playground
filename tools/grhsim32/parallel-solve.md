@@ -1,0 +1,86 @@
+# Parallel partitioning for GrhSIM32
+
+Use `--pgo-parallel-solve` to run independent Mt-KaHyPar candidates concurrently
+and use multiple physical cores within each candidate. The alternative
+`--pgo-stable-solve` runs each candidate on one hardware thread. Both modes
+build the same static prior and use the same activity and timing models.
+Choose one of the two flags. Omitting both keeps the existing solver policy.
+
+## Running a build
+
+From the repository root, inspect a P22d performance build with the command
+below. Set `runtime_cpus` to the 32 logical CPU IDs reserved for the probe and
+simulator. Use a new output directory for each independent build.
+
+```bash
+runtime_cpus=96-127
+flags="--jobs 128 --runtime-cpus $runtime_cpus --codepages auto --whole-graph-dce"
+flags+=" --repcut-bitmask-boundary --repcut-cut-registered-memory-reads"
+flags+=" --no-sparse-commit-dirty --ccx-groups 4 --tzcnt-compute-dispatch"
+flags+=" --pgo-cold-split --pgo-parallel-solve"
+make grhsim32_p22d_perf_plan XS_P22D_OBJCACHE= XS_P22D_EMIT_JOBS=64 \
+    XS_GRHSIM32_P22D_PERF_OUTPUT="$PWD/build/xs/grhsim32-p22d-parallel" \
+    XS_P22D_PERF_ARGS="--build-only $flags"
+```
+
+To build, replace `grhsim32_p22d_perf_plan` with
+`xs_wolf_grhsim_repcut_p22d_perf_emu` and pass `XS_P22D_PERF_ARGS="$flags"`.
+The build target supplies `--build-only` and runs the functional smoke test.
+Set `CXX`, `CC` and `BPU_CLANGXX` to the chosen toolchain before invoking make.
+The native tools and solver use the host compilers. Setup applies the patches
+in this directory to the pinned Mt-KaHyPar revision.
+
+The P22d target supplies fused global PGO, bucketed sampling, 16 P2 seeds,
+16,000 warm-up cycles and 84,000 sample cycles. A direct call to
+`scripts/grhsim32.py` defaults to the configured solver count for P2 unless
+`--pgo-p2-seeds` is explicit. The configuration currently requests eight
+initial solves. The initial assignment can also enter P2 as a fallback, so
+16 successful new solves can yield 17 refinement tasks. No extra calibration
+pass is required.
+
+## CPU and model policy
+
+* In performance mode the solver uses the available build pool. CPU groups
+  follow package, shared L3 and SMT topology from sysfs. A 192-core dual
+  socket pool gives 8 groups of 24 physical cores and then 16 groups of 12.
+  If there are at least as many candidates as physical cores, each gets
+  one logical CPU, spreading across cores before using siblings.
+* `--runtime-cpus` sets the probe and emulator affinity. The two compilers
+  share `--jobs` when building a fresh Stage 1. The probe overlay can compile
+  independently of the clean objects. Both finish before the probe archive
+  is linked and sampling begins.
+* Parallel mode disables mimalloc's large-page requests for graph extraction,
+  replay, calibration and post-cut refinement to limit stalls on fragmented
+  hosts. An explicit `MIMALLOC_ALLOW_LARGE_OS_PAGES` or
+  `MIMALLOC_LARGE_OS_PAGES` setting takes priority. The probe and simulator
+  keep the requested code-page policy.
+* On a multithreaded solve, deterministic coarsening and recursive partitioning
+  precede single-threaded multiconstraint refinement within each solver
+  process. Initial fixed vertices come from pairwise capacity conflicts.
+  If all parallel initial cuts fail the six-axis test, the pipeline retains
+  the attempts and retries the seeds with one thread each. Frozen candidate
+  portfolios never trigger a retry.
+* Measured activity determines the P2 hypergraph and the local moves. Timing
+  data enters the final ranking and CCX placement. Similar scores may lead to
+  different placements on repeated builds. Compare paired simulation times
+  across independent builds.
+
+## Auditing and reuse
+
+Check `configuration.json` for the effective mode, `selection.json` for the
+initial capacity checks and P2 attempts, and `pgo/p2-seed-selection.json`
+for the final ranking. In parallel mode the initial and P2 solve directories
+each contain `solver-timing.json`. The `solver_span_s` field spans the first
+solver launch through the last exit. The `batch_s` field also covers setup,
+cache access and label restoration. The per-seed `intervals_s` use the batch
+start as their origin. A cache hit has a null interval. Each solver log
+reports its internal partitioning time separately. Local refinement follows
+the solve batch and has its own log.
+
+For repeated builds, `--pgo-solver-cache DIR` stores only raw reduced-graph
+labels. Its key includes the solver and preset, graph, isolation, options,
+parallel thread counts and any fixed vertices. Each entry is checked and
+published independently. Hit information is in `solves/solver-cache.json`
+and `pgo/p2_solves/solver-cache.json`. Cache hits still go through label
+restoration, scoring and the usual PGO stages. For first-build timing omit
+this option and leave `XS_P22D_OBJCACHE` empty.

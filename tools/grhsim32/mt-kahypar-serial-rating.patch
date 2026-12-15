@@ -1,0 +1,76 @@
+--- a/mt-kahypar/partition/coarsening/multilevel/multilevel_vertex_pair_rater.h
++++ b/mt-kahypar/partition/coarsening/multilevel/multilevel_vertex_pair_rater.h
+@@ -218,6 +218,43 @@
+     return ret;
+   }
+
++  // In a single-threaded solve cluster_ids is stable throughout the
++  // rating. Collect representatives once, preserving the original Bloom
++  // collisions and insertion order for tie breaking. Parallel solves must
++  // re-read the IDs as another thread can contract pins between scans.
++  template<typename ScorePolicy, bool sample, typename Hypergraph, typename RatingMap>
++  void fillSerialAdaptiveRatings(const Hypergraph& hypergraph,
++                                 const HypernodeID u,
++                                 RatingMap& tmp_ratings,
++                                 const parallel::scalable_vector<HypernodeID>& cluster_ids) {
++    auto& bloom_filter = _local_bloom_filter.local();
++    size_t accesses = 0;
++    for ( const HyperedgeID he : hypergraph.incidentEdges(u) ) {
++      const HypernodeID size = hypergraph.edgeSize(he);
++      if ( size >= _context.partition.ignore_hyperedge_size_threshold ) continue;
++      if ( _representatives.size() < size ) _representatives.resize(size);
++      HypernodeID count = 0;
++      for ( const HypernodeID v : hypergraph.pins(he) ) {
++        const HypernodeID rep = cluster_ids[v];
++        ASSERT(rep < hypergraph.initialNumNodes());
++        const HypernodeID slot = rep & _bloom_filter_mask;
++        _representatives[count] = rep;
++        count += !bloom_filter[slot];
++        bloom_filter.set(slot, true);
++      }
++      bloom_filter.reset();
++      const HypernodeID adaptive_size = std::max(count, ID(2));
++      if constexpr (sample) {
++        if ( accesses + adaptive_size > _vertex_degree_sampling_threshold ) break;
++        accesses += count;
++      }
++      const RatingType score = ScorePolicy::score(hypergraph.edgeWeight(he), adaptive_size);
++      for ( HypernodeID i = 0; i < count; ++i ) {
++        tmp_ratings[_representatives[i]] += score;
++      }
++    }
++  }
++
+   template<typename ScorePolicy, typename Hypergraph, typename RatingMap>
+   void fillRatingMap(const Hypergraph& hypergraph,
+                      const HypernodeID u,
+@@ -231,6 +268,10 @@
+         tmp_ratings[representative] += score;
+       }
+     } else {
++      if ( _context.shared_memory.original_num_threads == 1 &&
++           _context.shared_memory.num_threads == 1 && _context.coarsening.use_adaptive_edge_size ) {
++        return fillSerialAdaptiveRatings<ScorePolicy, false>(hypergraph, u, tmp_ratings, cluster_ids);
++      }
+       kahypar::ds::FastResetFlagArray<>& bloom_filter = _local_bloom_filter.local();
+       for ( const HyperedgeID& he : hypergraph.incidentEdges(u) ) {
+         HypernodeID edge_size = hypergraph.edgeSize(he);
+@@ -275,6 +316,10 @@
+         ++num_tmp_rating_map_accesses;
+       }
+     } else {
++      if ( _context.shared_memory.original_num_threads == 1 &&
++           _context.shared_memory.num_threads == 1 && _context.coarsening.use_adaptive_edge_size ) {
++        return fillSerialAdaptiveRatings<ScorePolicy, true>(hypergraph, u, tmp_ratings, cluster_ids);
++      }
+       kahypar::ds::FastResetFlagArray<>& bloom_filter = _local_bloom_filter.local();
+       for ( const HyperedgeID& he : hypergraph.incidentEdges(u) ) {
+         HypernodeID edge_size = hypergraph.edgeSize(he);
+@@ -403,6 +448,7 @@
+   // ! we use this bloom filter.
+   size_t _bloom_filter_mask;
+   ThreadLocalFastResetFlagArray _local_bloom_filter;
++  std::vector<HypernodeID> _representatives;
+
+   // ! Marks all matched vertices
+   kahypar::ds::FastResetFlagArray<> _already_matched;

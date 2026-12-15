@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arrival_context_cost.hpp"
+#include "core/mux1h.hpp"
 #include "postcut_model.hpp"
 #include "postcut_pgo.hpp"
 #include "state_hold_analysis.hpp"
@@ -279,9 +280,16 @@ class PreScheduleSparsity
         uint32_t dataWidth = 1;
         int enConst = -1; // -1 dynamic, 0 false, 1 true
         bool maskZero = false;
+        size_t stateIndex = 0;
     };
 
     std::vector<WriteInfo> writes;
+    std::vector<uint8_t> zeroValues;
+
+    bool isZero(ValueId value) const noexcept
+    {
+        return value.valid() && value.index < zeroValues.size() && zeroValues[value.index] != 0;
+    }
     std::unordered_map<std::string, uint8_t> bankedStates;
 
     static double clamp01(double x) noexcept { return std::clamp(x, 0.0, 1.0); }
@@ -337,7 +345,7 @@ class PreScheduleSparsity
                 return (*ca == *cb) ? 1.0 : 0.0;
         }
         auto checkZeroConcat = [&](ValueId vec, ValueId zeroCand) -> std::optional<double> {
-            if (!vec.valid() || !zeroCand.valid() || !state_hold::isConstantZero(graph, zeroCand) ||
+            if (!vec.valid() || !zeroCand.valid() || !isZero(zeroCand) ||
                 graph.valueIsInput(vec))
                 return std::nullopt;
             const auto def = graph.valueDef(vec);
@@ -374,11 +382,12 @@ class PreScheduleSparsity
         return 0.5;
     }
 
-    double eval1BitOpProb(OperationId def, ValueId resVal) const
+    double eval1BitOpProb(OperationId def, ValueId resVal, OperationKind kind, std::span<const ValueId> ops) const
     {
-        if (const auto cb = constBit(graph, resVal)) return *cb ? 1.0 : 0.0;
-        const auto kind = graph.opKind(def);
-        const auto ops = graph.opOperands(def);
+        if (kind == OperationKind::kConstant)
+        {
+            if (const auto cb = constBit(graph, resVal)) return *cb ? 1.0 : 0.0;
+        }
         using K = OperationKind;
         switch (kind)
         {
@@ -494,7 +503,7 @@ class PreScheduleSparsity
     std::optional<double> extractMaskNonZeroProb(ValueId m, unsigned depth = 0) const
     {
         if (depth > 8 || !m.valid()) return std::nullopt;
-        if (state_hold::isConstantZero(graph, m)) return 0.0;
+        if (isZero(m)) return 0.0;
         if (graph.valueWidth(m) == 1) return getSigProb(m);
         if (graph.valueIsInput(m)) return std::nullopt;
         const auto def = graph.valueDef(m);
@@ -510,14 +519,14 @@ class PreScheduleSparsity
                 return clamp01(1.0 - *allOnes);
             return std::nullopt;
         }
-        if (kind == K::kSub && ops.size() == 2 && state_hold::isConstantZero(graph, ops[0]))
+        if (kind == K::kSub && ops.size() == 2 && isZero(ops[0]))
             return extractMaskNonZeroProb(ops[1], depth + 1);
         if (kind == K::kConcat && !ops.empty() && ops.size() <= 64)
         {
             std::vector<std::pair<uint32_t, double>> distinctLanes;
             for (auto lane : ops)
             {
-                if (!lane.valid() || state_hold::isConstantZero(graph, lane)) continue;
+                if (!lane.valid() || isZero(lane)) continue;
                 const auto lp = extractMaskNonZeroProb(lane, depth + 1);
                 if (!lp) return std::nullopt;
                 bool seen = false;
@@ -764,10 +773,10 @@ class PreScheduleSparsity
 
     // Evaluates BOTH (wire transition rate valTau, gate-attenuated cone ceiling coneTau).
     // Crucially, PLA OR/Concat/Xor trees recover their union activity up to coneTau instead of collapsing to 1/32!
-    std::pair<double, double> evalOpTauAndCone(OperationId id) const
+    std::pair<double, double> evalOpTauAndCone(OperationId id, OperationKind kind,
+                                               std::span<const ValueId> ops,
+                                               std::span<const ValueId> results) const
     {
-        const auto kind = graph.opKind(id);
-        const auto ops = graph.opOperands(id);
         using K = OperationKind;
         switch (kind)
         {
@@ -809,7 +818,7 @@ class PreScheduleSparsity
         case K::kAnd:
             if (ops.size() == 2 && ops[0].valid() && ops[1].valid())
             {
-                if (state_hold::isConstantZero(graph, ops[0]) || state_hold::isConstantZero(graph, ops[1]))
+                if (isZero(ops[0]) || isZero(ops[1]))
                     return {0.0, 0.0};
                 double rawT = std::max(valTau[ops[0].index], valTau[ops[1].index]);
                 double rawC = std::max(coneTau[ops[0].index], coneTau[ops[1].index]);
@@ -823,10 +832,9 @@ class PreScheduleSparsity
                     rawT = std::min({rawT, 1.0 - (1.0 - *pm1) * (1.0 - *pm1), valTau[ops[1].index] + (*pm1) * valTau[ops[0].index]});
                     rawC = std::min({rawC, 1.0 - (1.0 - *pm1) * (1.0 - *pm1), valTau[ops[1].index] + (*pm1) * coneTau[ops[0].index]});
                 }
-                const auto res = graph.opResults(id);
-                if (res.size() == 1 && res[0].valid() && graph.valueWidth(res[0]) == 1)
+                if (results.size() == 1 && results[0].valid() && graph.valueWidth(results[0]) == 1)
                 {
-                    const double p = getSigProb(res[0]);
+                    const double p = getSigProb(results[0]);
                     rawT = std::min(rawT, 2.0 * std::min(p, 1.0 - p));
                 }
                 return {clamp01(rawT), clamp01(rawC)};
@@ -852,10 +860,9 @@ class PreScheduleSparsity
                         rawC = std::min({rawC, 1.0 - (*po1) * (*po1), valTau[ops[1].index] + (1.0 - *po1) * coneTau[ops[0].index]});
                     }
                 }
-                const auto res = graph.opResults(id);
-                if (res.size() == 1 && res[0].valid() && graph.valueWidth(res[0]) == 1)
+                if (results.size() == 1 && results[0].valid() && graph.valueWidth(results[0]) == 1)
                 {
-                    const double p = getSigProb(res[0]);
+                    const double p = getSigProb(results[0]);
                     rawT = std::min(rawT, 2.0 * std::min(p, 1.0 - p));
                 }
                 return {clamp01(rawT), clamp01(rawC)};
@@ -918,7 +925,6 @@ class PreScheduleSparsity
                 }
             }
             double t = clamp01(std::min(maxC, sumT));
-            const auto results = graph.opResults(id);
             if (results.size() == 1 && results[0].valid() && graph.valueWidth(results[0]) == 1)
             {
                 const double p = getSigProb(results[0]);
@@ -951,7 +957,6 @@ class PreScheduleSparsity
             }
         }
         double tau = clamp01(maxInT);
-        const auto results = graph.opResults(id);
         if (results.size() == 1 && results[0].valid() && graph.valueWidth(results[0]) == 1)
         {
             const double p = getSigProb(results[0]);
@@ -1192,6 +1197,11 @@ public:
 
     void run()
     {
+        // The graph stays immutable during the five propagation passes.
+        zeroValues.resize(maxValIdx);
+        for (auto v : graph.values())
+            if (isConstValue(graph, v))
+                zeroValues[v.index] = state_hold::isConstantZero(graph, v);
         detectFoldableClockGates();
         // 1. Collect state write ports & banked accumulate registers
         for (auto opId : graph.operations())
@@ -1333,16 +1343,44 @@ public:
             }
         }
 
+        // All state keys are now final. Aggregate writes in their original
+        // order and apply the state updates together at the end of each pass.
+        struct StateUpdate
+        {
+            double &tau;
+            double &one;
+            bool unguarded;
+            bool banked;
+            double tauSum = 0.0;
+            double oneWeighted = 0.0;
+            double enSum = 0.0;
+        };
+        std::vector<StateUpdate> updates;
+        updates.reserve(stateTau.size());
+        {
+            std::unordered_map<std::string_view, size_t> indices;
+            indices.reserve(stateTau.size());
+            for (auto &[name, tau] : stateTau)
+            {
+                indices.emplace(name, updates.size());
+                updates.push_back({tau, stateOneProb.at(name), unguardedStates.contains(name),
+                                   bankedStates.contains(name)});
+            }
+            for (auto &w : writes) w.stateIndex = indices.at(w.state);
+        }
         // 4. 5-round joint fixed-point propagation
         for (int iter = 0; iter < 5; ++iter)
         {
             for (auto opId : topoOps)
             {
-                for (auto r : graph.opResults(opId))
+                const auto results = graph.opResults(opId);
+                const auto operands = graph.opOperands(opId);
+                const auto kind = graph.opKind(opId);
+                for (auto r : results)
                     if (r.valid() && r.index < maxValIdx && graph.valueWidth(r) == 1)
-                        sigProbVal[r.index] = eval1BitOpProb(opId, r);
-                const auto [tVal, tCone] = evalOpTauAndCone(opId);
-                for (auto r : graph.opResults(opId))
+                        sigProbVal[r.index] = eval1BitOpProb(opId, r, kind, operands);
+                const auto [tVal, tCone] = evalOpTauAndCone(opId, kind, operands, results);
+                for (auto r : results)
                 {
                     if (r.valid() && r.index < maxValIdx)
                     {
@@ -1351,9 +1389,6 @@ public:
                     }
                 }
             }
-
-            std::unordered_map<std::string, double> nextTauSum, nextOneWeighted, nextEnSum;
-            for (const auto &[sym, _] : stateTau) nextTauSum[sym] = 0.0;
 
             for (const auto &w : writes)
             {
@@ -1385,6 +1420,7 @@ public:
                 enTau = clamp01(enTau);
                 writeEnTau[w.opId.index] = enTau;
 
+                auto &update = updates[w.stateIndex];
                 double expFlipGivenEn = 0.5;
                 if (!w.isMemory && w.data.valid())
                 {
@@ -1392,8 +1428,8 @@ public:
                         w.state, w.readKind, w.dataWidth, w.data, 0u, 0u, w.dataWidth, 0u);
                     if (w.dataWidth == 1 && w.data.index < maxValIdx)
                     {
-                        nextOneWeighted[w.state] += enProb * getSigProb(w.data);
-                        nextEnSum[w.state] += enProb;
+                        update.oneWeighted += enProb * getSigProb(w.data);
+                        update.enSum += enProb;
                     }
                 }
                 else if (w.isMemory && w.data.valid() && w.data.index < maxValIdx)
@@ -1402,27 +1438,24 @@ public:
                 }
 
                 const double flipRate = clamp01(enProb * expFlipGivenEn);
-                nextTauSum[w.state] = clamp01(nextTauSum[w.state] + flipRate);
+                update.tauSum = clamp01(update.tauSum + flipRate);
                 const double eff = (w.enConst == 1) ? flipRate : std::max(flipRate, 0.5 * (enProb + flipRate));
                 writeEffProb[w.opId.index] = std::clamp(eff, static_sparsity::kMinWakeupPrior, 1.0);
                 writeEnProb[w.opId.index] = clamp01(enProb);
                 writeFlipProb[w.opId.index] = flipRate;
             }
 
-            for (const auto &[sym, _] : bankedStates) nextTauSum[sym] = 0.0;
-            for (auto &[sym, st] : stateTau)
+            for (auto &update : updates)
             {
-                const double floorTau = unguardedStates.contains(sym) ? 0.35 : static_sparsity::kMinSignalProb;
-                st = std::clamp(nextTauSum[sym], floorTau, 1.0);
-            }
-            for (auto &[sym, p1] : stateOneProb)
-            {
-                if (nextEnSum.contains(sym) && nextEnSum[sym] > 0.0)
+                const double floorTau = update.unguarded ? 0.35 : static_sparsity::kMinSignalProb;
+                update.tau = std::clamp(update.banked ? 0.0 : update.tauSum, floorTau, 1.0);
+                if (update.enSum > 0.0)
                 {
-                    const double en = std::min(1.0, nextEnSum[sym]);
-                    const double dAvg = clamp01(nextOneWeighted[sym] / nextEnSum[sym]);
-                    p1 = clampProb(0.15 * 0.35 + 0.85 * (en * dAvg + (1.0 - en) * p1));
+                    const double en = std::min(1.0, update.enSum);
+                    const double dAvg = clamp01(update.oneWeighted / update.enSum);
+                    update.one = clampProb(0.15 * 0.35 + 0.85 * (en * dAvg + (1.0 - en) * update.one));
                 }
+                update.tauSum = update.oneWeighted = update.enSum = 0.0;
             }
         }
     }
@@ -1430,18 +1463,27 @@ public:
 
 } // namespace detail_pre
 
+// Index by original RepCut node, before ActivitySchedule clones local operations.
+// Zero means absorbed, UINT32_MAX means unchanged. Do not edit the replay graph.
+struct TableReadWeights
+{
+    std::vector<uint32_t> node;
+    uint64_t roots = 0;
+    uint64_t absorbed = 0;
+};
+
 // Captures the complete untruncated post-cut model directly on the pre-ActivitySchedule graph
 // (right after AccumulateSinkPass(Mode::Bank), before ActivitySchedulePass creates 2.17M clones).
 template <typename ExtractorT>
 inline ModelData buildUntruncatedPostcutModel(
-    const ExtractorT &extract,
+    ExtractorT &extract,
     const wolvrix::lib::grh::Graph &graph,
     wolvrix::lib::grh::ValueId clock,
     const std::vector<uint32_t> &nodePiece,
     std::string_view originAttr,
     const std::map<std::string, uint32_t> &stateOwners,
     const PreScheduleAtomFacts &facts,
-    postcut_pgo::OpTableData *outOpTable = nullptr)
+    postcut_pgo::OpTableData *outOpTable, TableReadWeights &tableWeights)
 {
     const auto t0 = std::chrono::steady_clock::now();
     ModelData m;
@@ -1729,6 +1771,7 @@ inline ModelData buildUntruncatedPostcutModel(
         ValProv first{};
         bool haveFirst = false;
         bool allSame = true;
+        bool anyNegSet = (extra.negSet != 0u);
         uint8_t fMask = extra.fixedMask;
         if (!extra.empty()) { first = extra; haveFirst = true; }
         for (auto u : vals)
@@ -1736,12 +1779,13 @@ inline ModelData buildUntruncatedPostcutModel(
             if (!u.valid() || u.index >= maxValIdx) continue;
             const auto &vp = valProv[u.index];
             if (vp.empty()) continue;
+            if (vp.negSet != 0u) anyNegSet = true;
             fMask |= vp.fixedMask;
             if (!haveFirst) { first = vp; haveFirst = true; }
             else if (!(vp == first)) allSame = false;
         }
         if (!haveFirst) return {};
-        if ((fMask & 3u) == 3u) return {0u, 0u, 3u};
+        if (!anyNegSet && (fMask & 3u) == 3u) return {0u, 0u, 3u};
         if (allSame) return first;
 
         std::vector<uint32_t> posU, negU;
@@ -1756,7 +1800,14 @@ inline ModelData buildUntruncatedPostcutModel(
         }
         sortUnique(posU);
         sortUnique(negU);
-        if (posU.size() > kMaxExactOwners || negU.size() > kMaxExactOwners)
+        if (posU.size() > kMaxExactOwners && negU.empty())
+            return {0u, 0u, 3u};
+        if (posU.size() > kMaxExactOwners)
+        {
+            posU.clear();
+            fMask |= 1u;
+        }
+        if (negU.size() > kMaxExactOwners)
             return {0u, 0u, 3u};
         return {internOwners(std::move(posU)), internOwners(std::move(negU)), fMask};
     };
@@ -2292,77 +2343,34 @@ inline ModelData buildUntruncatedPostcutModel(
             const int32_t width = graph.valueWidth(rRes[0]);
             if (width < 1) continue;
 
-            std::vector<wolvrix::lib::grh::ValueId> wl{rOps[1], rOps[0]};
-            std::vector<wolvrix::lib::grh::OperationId> treeInternals;
-            std::unordered_set<uint32_t> visitedOps;
+            namespace mh = wolvrix::lib::mux1h;
+            auto read = mh::analyze(graph, rootId,
+                [&](auto id, auto) {
+                    return opDemand[id.index] == reqDem && !absorbedOp[id.index] && !overrideOp[id.index].active;
+                },
+                [&](auto v) { return state_hold::isConstantZero(graph, v); },
+                [&](auto, auto lhs, auto rhs) -> std::optional<mh::Arm> {
+                    const bool right = isAllBitsEqual[rhs.index] != 0u;
+                    if (!right && !isAllBitsEqual[lhs.index]) return std::nullopt;
+                    const auto sel = peelBroadcastMask(right ? rhs : lhs, reqDem);
+                    return mh::Arm{{sel.value, sel.selectOnTrue, sel.isMaskWord0}, right ? lhs : rhs};
+                });
+            if (!read) continue;
             struct LeafItem
             {
-                PeeledSel sel;
+                mh::Selector sel;
                 wolvrix::lib::grh::ValueId data;
             };
             std::vector<LeafItem> leaves;
-            bool ok = true;
-            while (!wl.empty())
+            leaves.reserve(read->arms.size());
+            for (auto &arm : read->arms)
             {
-                const auto v = wl.back();
-                wl.pop_back();
-                if (!v.valid() || v.index >= maxValIdx || valNonOutput[v.index] == 0u ||
-                    valUserCount[v.index] != 1u || graph.valueIsInput(v) || graph.valueWidth(v) != width)
-                {
-                    ok = false;
-                    break;
-                }
-                const auto defId = graph.valueDef(v);
-                if (!defId.valid() || opDemand[defId.index] != reqDem || !visitedOps.insert(defId.index).second ||
-                    absorbedOp[defId.index] != 0u || overrideOp[defId.index].active)
-                {
-                    ok = false;
-                    break;
-                }
-                const auto dk = graph.opKind(defId);
-                const auto dOps = graph.opOperands(defId);
-                if (dk == OpKind::kOr && dOps.size() == 2u)
-                {
-                    treeInternals.push_back(defId);
-                    wl.push_back(dOps[1]);
-                    wl.push_back(dOps[0]);
-                }
-                else if (dk == OpKind::kMux && dOps.size() == 3u &&
-                         dOps[0].valid() && graph.valueWidth(dOps[0]) == 1 &&
-                         dOps[1].valid() && graph.valueWidth(dOps[1]) == width &&
-                         dOps[2].valid() && graph.valueWidth(dOps[2]) == width &&
-                         state_hold::isConstantZero(graph, dOps[2]))
-                {
-                    treeInternals.push_back(defId);
-                    leaves.push_back({{dOps[0], true, false}, dOps[1]});
-                }
-                else if (width == 1 && dk == OpKind::kAnd && dOps.size() == 2u &&
-                         dOps[0].valid() && dOps[1].valid() &&
-                         graph.valueWidth(dOps[0]) == 1 && graph.valueWidth(dOps[1]) == 1)
-                {
-                    treeInternals.push_back(defId);
-                    const bool prefer1 = (valUserCount[dOps[0].index] < 2u && valUserCount[dOps[1].index] >= 2u);
-                    leaves.push_back({{prefer1 ? dOps[1] : dOps[0], true, false}, prefer1 ? dOps[0] : dOps[1]});
-                }
-                else if (width > 1 && dk == OpKind::kAnd && dOps.size() == 2u &&
-                         dOps[0].valid() && dOps[1].valid() &&
-                         graph.valueWidth(dOps[0]) == width && graph.valueWidth(dOps[1]) == width)
-                {
-                    std::optional<std::size_t> mIdx;
-                    if (isAllBitsEqual[dOps[1].index] != 0u) mIdx = 1u;
-                    else if (isAllBitsEqual[dOps[0].index] != 0u) mIdx = 0u;
-                    if (!mIdx) { ok = false; break; }
-                    treeInternals.push_back(defId);
-                    leaves.push_back({peelBroadcastMask(dOps[*mIdx], reqDem), dOps[1u - *mIdx]});
-                }
-                else
-                {
-                    ok = false;
-                    break;
-                }
+                const bool canSwap = arm.interchangeable && (outOpTable || !arm.fromMux);
+                if (canSwap && valUserCount[arm.selector.value.index] < 2u && valUserCount[arm.data.index] >= 2u)
+                    std::swap(arm.selector.value, arm.data);
+                leaves.push_back({arm.selector, arm.data});
             }
-            if (!ok || leaves.size() < 16u) continue;
-
+            auto &treeInternals = read->internals;
             std::sort(leaves.begin(), leaves.end(), [](const LeafItem &a, const LeafItem &b) {
                 if (a.sel.value.index != b.sel.value.index) return a.sel.value.index < b.sel.value.index;
                 if (a.sel.selectOnTrue != b.sel.selectOnTrue) return a.sel.selectOnTrue > b.sel.selectOnTrue;
@@ -2407,11 +2415,93 @@ inline ModelData buildUntruncatedPostcutModel(
         }
 
         std::reverse(mux1hCands.begin(), mux1hCands.end());
+        // Before slot assignment only structural facts are available. Group
+        // same-word slices and the remaining packable selectors independently.
+        // A family shares selector setup, but pays each result gather separately.
+        using Value = wolvrix::lib::grh::ValueId;
+        using Word = std::pair<uint32_t, uint32_t>;
+        const auto wordBit = [&](Value v) -> std::optional<std::pair<Word, uint32_t>> {
+            if (graph.valueWidth(v) != 1) return std::nullopt;
+            auto def = graph.valueDef(v);
+            if (!def.valid() || graph.opKind(def) != OpKind::kSliceStatic) return std::nullopt;
+            const auto ops = graph.opOperands(def);
+            if (ops.size() != 1 || graph.valueWidth(ops[0]) < 4) return std::nullopt;
+            const auto lo = detail_pre::getOpAttr<int64_t>(graph, def, "sliceStart").value_or(0);
+            const auto hi = detail_pre::getOpAttr<int64_t>(graph, def, "sliceEnd").value_or(lo);
+            if (hi != lo || lo < 0 || lo >= graph.valueWidth(ops[0])) return std::nullopt;
+            return std::pair{Word{ops[0].index, static_cast<uint32_t>(lo / 64)}, static_cast<uint32_t>(lo % 64)};
+        };
+        std::map<FamKey, std::vector<const CandMux1H *>> families;
+        std::unordered_map<uint32_t, uint64_t> scanByRoot;
+        if (outOpTable && !mux1hCands.empty())
+        {
+            tableWeights.node.assign(nodePiece.size(), UINT32_MAX);
+            for (const auto &cand : mux1hCands)
+                families[{cand.demand, cand.selKey}].push_back(&cand);
+            for (const auto &[key, members] : families)
+            {
+                const auto &first = *members.front();
+                std::map<Word, std::vector<std::size_t>> words;
+                std::map<Word, uint64_t> bits;
+                std::vector<std::size_t> packed;
+                for (std::size_t i = 0; i < first.selVals.size(); ++i)
+                {
+                    const auto bit = wordBit(first.selVals[i]);
+                    if (bit && std::get<1>(key.sels[i]) && !std::get<2>(key.sels[i]) &&
+                        !(bits[bit->first] & (UINT64_C(1) << bit->second)))
+                    {
+                        words[bit->first].push_back(i);
+                        bits[bit->first] |= UINT64_C(1) << bit->second;
+                    }
+                    else packed.push_back(i);
+                }
+                double units = 0.0;
+                const auto charge = [&](const std::vector<std::size_t> &indices, bool sliced) {
+                    if (indices.empty()) return;
+                    wolvrix::lib::mux1h::ScanCost cost;
+                    for (const auto *member : members)
+                    {
+                        bool constant = true;
+                        bool direct = member->width == 1 && indices.size() <= 64;
+                        std::set<Word> sources;
+                        for (std::size_t k = 0; k < indices.size(); ++k)
+                        {
+                            const auto j = indices[k];
+                            const auto data = member->dataVals[j];
+                            const auto def = graph.valueDef(data);
+                            constant &= def.valid() && graph.opKind(def) == OpKind::kConstant;
+                            if (direct)
+                            {
+                                const auto db = wordBit(data);
+                                const auto sb = wordBit(first.selVals[j]);
+                                if (!db || db->second != (sliced ? sb.value().second : k)) direct = false;
+                                else sources.insert(db->first);
+                            }
+                        }
+                        if (direct) cost.directMask(sources.size());
+                        else if (constant) cost.table();
+                        else cost.gather(indices.size());
+                    }
+                    units += cost.units(sliced, indices.size());
+                };
+                for (const auto &[word, group] : words)
+                {
+                    if (group.size() >= 4) charge(group, true);
+                    else packed.insert(packed.end(), group.begin(), group.end());
+                }
+                if (packed.size() >= 4) charge(packed, false);
+                else units += packed.size();
+                const auto scan = static_cast<uint64_t>(std::llround(units));
+                for (std::size_t i = 0; i < members.size(); ++i)
+                    scanByRoot[members[i]->rootOp.index] = scan / members.size() + (i < scan % members.size());
+            }
+        }
         for (const auto &cand : mux1hCands)
         {
             const bool isFirstInFamily = seenMux1HFamilies.insert(FamKey{cand.demand, cand.selKey}).second;
             uint64_t scanOps = 0;
-            if (isFirstInFamily)
+            if (outOpTable) scanOps = scanByRoot.at(cand.rootOp.index);
+            else if (isFirstInFamily)
             {
                 uint64_t packedSels = 0, unpackedSels = 0;
                 for (std::size_t j = 0; j < cand.selVals.size(); ++j)
@@ -2450,6 +2540,40 @@ inline ModelData buildUntruncatedPostcutModel(
                 .prov = pv,
                 .active = true,
             };
+            if (outOpTable)
+            {
+                const auto record = [&](auto id, uint32_t weight) {
+                    const auto node = detail_pre::getOpAttr<int64_t>(graph, id, originAttr);
+                    if (node && *node >= 0 && static_cast<std::size_t>(*node) < nodePiece.size())
+                        tableWeights.node[*node] = weight;
+                };
+                record(cand.rootOp, static_cast<uint32_t>(overrideOp[cand.rootOp.index].fullWork));
+                for (const auto op : cand.internals) record(op, 0);
+                ++tableWeights.roots;
+                tableWeights.absorbed += cand.internals.size();
+            }
+        }
+        if (!tableWeights.node.empty())
+        {
+            // Closure weights combine computation with a communication proxy.
+            // Replace just the computation, leaving the communication term intact.
+            std::map<uint32_t, int64_t> delta;
+            for (std::size_t n = 0; n < tableWeights.node.size(); ++n)
+            {
+                const auto weight = tableWeights.node[n];
+                if (weight == UINT32_MAX || nodePiece[n] == UINT32_MAX) continue;
+                delta[nodePiece[n]] += static_cast<int64_t>(weight) - extract.nodeWeights[n];
+            }
+            for (const auto &[piece, diff] : delta)
+            {
+                if (extract.model.pieces[piece].atoms.size() < 2) continue;
+                const auto work = std::max<int64_t>(1, extract.pieceWeights[piece] + diff);
+                extract.hyperWeights[piece] = static_cast<uint32_t>(
+                    std::min<int64_t>(INT_MAX, work + extract.edgeWeights[piece]));
+            }
+            std::cout << "MUX1H_NORMALIZE roots=" << tableWeights.roots
+                      << " internals=" << tableWeights.absorbed << " families=" << families.size()
+                      << " pieces=" << delta.size() << std::endl;
         }
 
         // Dead local broadcast-mask / intermediate op cleanup (matching absorbDeadLocalChainOps)
@@ -2504,6 +2628,7 @@ inline ModelData buildUntruncatedPostcutModel(
     struct CondAcc
     {
         uint64_t expWork = 0, rawWork = 0, legWork = 0;
+        int32_t index = -1;
     };
     std::map<CondKey, CondAcc> condMap;
 
@@ -2516,7 +2641,9 @@ inline ModelData buildUntruncatedPostcutModel(
         uint32_t enOpIdx = UINT32_MAX;
     };
     std::vector<PendingWriteLinks> pendingWriteLinks;
-    std::vector<std::pair<uint32_t, CondKey>> pendingCondRecs;
+    // Map nodes stay valid as new conditions are inserted. Save the node
+    // directly so finalizing the op table needs no second map or key lookup.
+    std::vector<std::pair<uint32_t, const CondAcc *>> pendingCondRecs;
     std::unordered_map<std::string, uint32_t> firstWriteRecByStateSym;
     if (outOpTable != nullptr)
     {
@@ -2781,13 +2908,12 @@ inline ModelData buildUntruncatedPostcutModel(
         auto &fa = fixedAcc[d];
         fa.staticFull += combRaw;
 
-        bool isFixedBucket = false;
+        const CondAcc *condition = nullptr;
         uint8_t effFixedMask = 0;
         if (prov.posSet == 0 && prov.negSet == 0)
         {
             if (prov.fixedMask & 1u) { fa.exp0 += expWork; fa.raw0 += combRaw; fa.leg0 += legWork; }
             if (prov.fixedMask & 2u) { fa.exp1 += expWork; fa.raw1 += combRaw; fa.leg1 += legWork; }
-            isFixedBucket = true;
             effFixedMask = prov.fixedMask;
         }
         else if (demVecs[d].size() == 1 && prov.negSet == 0 &&
@@ -2795,12 +2921,12 @@ inline ModelData buildUntruncatedPostcutModel(
         {
             fa.exp0 += expWork; fa.raw0 += combRaw; fa.leg0 += legWork;
             if (prov.fixedMask & 2u) { fa.exp1 += expWork; fa.raw1 += combRaw; fa.leg1 += legWork; }
-            isFixedBucket = true;
             effFixedMask = static_cast<uint8_t>(1u | (prov.fixedMask & 2u));
         }
         else
         {
             auto &ca = condMap[{d, prov.posSet, prov.negSet, prov.fixedMask}];
+            condition = &ca;
             ca.expWork += expWork;
             ca.rawWork += combRaw;
             ca.legWork += legWork;
@@ -2815,8 +2941,7 @@ inline ModelData buildUntruncatedPostcutModel(
                 firstWriteRecByStateSym.try_emplace(*writeStateSym, recIdx);
             if (isWrite && (pgoDataOpIdx != UINT32_MAX || pgoEnOpIdx != UINT32_MAX))
                 pendingWriteLinks.push_back({recIdx, pgoDataOpIdx, pgoEnOpIdx});
-            if (!isFixedBucket)
-                pendingCondRecs.emplace_back(recIdx, CondKey{d, prov.posSet, prov.negSet, prov.fixedMask});
+            if (condition) pendingCondRecs.emplace_back(recIdx, condition);
 
             postcut_pgo::OpTableRecord rec{};
             rec.opSymHash = postcut_pgo::fnv1a64(graph.symbolText(graph.operationSymbol(opId)));
@@ -3058,6 +3183,70 @@ inline ModelData buildUntruncatedPostcutModel(
             }
         }
 
+        // Also co-locate localized intrinsic-negedge-mutable cut values (negedge-written states,
+        // non-replicable latches, or negedge-triggered result-producing DPI calls) with their direct
+        // cut-value reader atoms. Matches VerilatorRepcutPackageEmitter::buildDeferNegedgePlan()
+        // (where non-clock top inputs such as async reset and posedge-derived register clocks are
+        // already accepted by collectEventSliceGuards) so cross-partition neg_u2u_edges stay at 0
+        // even when a negedge read feeds a wide (>kMaxExactOwners) mux or absorbed Mux1H cone.
+        auto hasNegedgeEvent = [&](wolvrix::lib::grh::OperationId id) -> bool {
+            const auto edges = detail_pre::getOpAttr<std::vector<std::string>>(graph, id, "eventEdge");
+            if (!edges) return false;
+            for (const auto &e : *edges)
+                if (e.find("negedge") != std::string::npos) return true;
+            return false;
+        };
+
+        std::unordered_set<std::string> stateIntrinsicNeg;
+        for (const auto &[sSym, flag] : stateIsNegedge)
+        {
+            if (flag != 0u && !replicableLatches.contains(sSym) && !stateIsBanked.contains(sSym))
+                stateIntrinsicNeg.insert(sSym);
+        }
+
+        std::vector<wolvrix::lib::grh::ValueId> cutValByIdx(maxValIdx, wolvrix::lib::grh::ValueId::invalid());
+        for (auto v : graph.values())
+        {
+            if (v.valid() && v.index < maxValIdx)
+                cutValByIdx[v.index] = v;
+        }
+        for (const auto &ev : extract.model.values)
+        {
+            if (ev.writerAtom >= m.atomCount || ev.readerAtoms.empty() || ev.key >= maxValIdx)
+                continue;
+            const auto valId = cutValByIdx[ev.key];
+            if (!valId.valid()) continue;
+            bool isIntrinsicNegCut = (valId == clock);
+            if (!isIntrinsicNegCut && !graph.valueIsInput(valId))
+            {
+                const auto defOp = graph.valueDef(valId);
+                if (defOp.valid())
+                {
+                    const auto dk = graph.opKind(defOp);
+                    if (dk == OpKind::kRegisterReadPort || dk == OpKind::kLatchReadPort || dk == OpKind::kMemoryReadPort)
+                    {
+                        const char *sKey = dk == OpKind::kMemoryReadPort ? "memSymbol"
+                                         : (dk == OpKind::kLatchReadPort ? "latchSymbol" : "regSymbol");
+                        if (const auto sSym = detail_pre::getOpAttr<std::string>(graph, defOp, sKey);
+                            sSym && stateIntrinsicNeg.contains(*sSym))
+                        {
+                            isIntrinsicNegCut = true;
+                        }
+                    }
+                    else if (dk == OpKind::kDpicCall && hasNegedgeEvent(defOp))
+                    {
+                        isIntrinsicNegCut = true;
+                    }
+                }
+            }
+            if (isIntrinsicNegCut)
+            {
+                auto &dst = eventTriggerConsumers[ev.writerAtom];
+                for (uint32_t da : ev.readerAtoms)
+                    if (da < m.atomCount && da != ev.writerAtom) dst.push_back(da);
+            }
+        }
+
         constexpr std::size_t kMaxLocalizedEventConsumers = 256u;
         for (auto &[oa, consumers] : eventTriggerConsumers)
         {
@@ -3114,8 +3303,9 @@ inline ModelData buildUntruncatedPostcutModel(
     m.ownerOffsets[ownerVecs.size()] = static_cast<uint32_t>(m.ownerAtoms.size());
 
     m.condItems.reserve(condMap.size());
-    for (const auto &[key, acc] : condMap)
+    for (auto &[key, acc] : condMap)
     {
+        acc.index = static_cast<int32_t>(m.condItems.size());
         const auto [d, posS, negS, fMask] = key;
         m.condItems.push_back({.demandId = d, .posOwnerSet = posS, .negOwnerSet = negS, .fixedMask = fMask,
                                .expWork = acc.expWork, .rawWork = acc.rawWork, .legWork = acc.legWork});
@@ -3334,12 +3524,8 @@ inline ModelData buildUntruncatedPostcutModel(
             rec.auxLinkRec = bestCons;
         }
 
-        std::map<CondKey, int32_t> condKeyToIdx;
-        int32_t cIdx = 0;
-        for (const auto &[key, _] : condMap)
-            condKeyToIdx.emplace(key, cIdx++);
-        for (const auto &[recIdx, key] : pendingCondRecs)
-            outOpTable->ops[recIdx].condItemIdx = condKeyToIdx.at(key);
+        for (const auto &[recIdx, condition] : pendingCondRecs)
+            outOpTable->ops[recIdx].condItemIdx = condition->index;
 
         std::vector<wolvrix::lib::grh::ValueId> valIdxToId(maxValIdx, wolvrix::lib::grh::ValueId::invalid());
         for (auto v : graph.values())
@@ -3418,6 +3604,183 @@ inline ModelData buildUntruncatedPostcutModel(
             }
             outOpTable->values[vi] = vrec;
         }
+
+        // Record atoms whose materialized pieces block single_eval_fused (matching
+        // VerilatorRepcutPackageEmitter::buildDeferNegedgePlan() post-foldClockGates rules).
+        // Pure combinational ops using `clock` as a data operand (e.g. shared `~clock` feeding 55
+        // folded clock-gate latches plus 1 unfolded latch) are deleted by per-partition foldClockGates
+        // in every partition EXCEPT those materializing a surviving non-folded sink; trace them
+        // forward past `sp.foldedCgOps` to their surviving sinks rather than marking pre-fold shared pieces.
+        auto isSideEffectFreeComb = [&](OpKind k) noexcept -> bool {
+            return k != OpKind::kRegister && k != OpKind::kRegisterWritePort &&
+                   k != OpKind::kLatch && k != OpKind::kLatchWritePort &&
+                   k != OpKind::kMemory && k != OpKind::kMemoryWritePort && k != OpKind::kMemoryFillPort &&
+                   k != OpKind::kDpicImport && k != OpKind::kDpicCall &&
+                   k != OpKind::kSystemTask && k != OpKind::kBehaviorStateGroup && k != OpKind::kInstance;
+        };
+
+        auto isFoldedLatchSym = [&](const std::string &lSym) -> bool {
+            return !lSym.empty() &&
+                   (sp.foldedCgLatches.contains(lSym) ||
+                    (foldClockGateActive && replicableLatches.contains(lSym)));
+        };
+        auto isFoldedLatchOp = [&](wolvrix::lib::grh::OperationId id, OpKind k) -> bool {
+            if (sp.foldedCgOps[id.index] != 0u) return true;
+            if (k == OpKind::kLatch || k == OpKind::kLatchReadPort || k == OpKind::kLatchWritePort)
+            {
+                const std::string lSym = (k == OpKind::kLatch)
+                    ? std::string(graph.getOperation(id).symbolText())
+                    : detail_pre::getOpAttr<std::string>(graph, id, "latchSymbol").value_or(std::string{});
+                return isFoldedLatchSym(lSym);
+            }
+            return false;
+        };
+
+        std::vector<uint8_t> nonSingleAtomFlag(m.atomCount, 0u);
+        auto markDemandNonSingle = [&](uint32_t dId) {
+            if (dId == UINT32_MAX || dId >= m.demandCount()) return;
+            for (uint32_t a : m.demandSpan(dId))
+                if (a < m.atomCount) nonSingleAtomFlag[a] = 1u;
+        };
+
+        std::vector<uint8_t> visitedClkDataOp(maxOpIdx, 0u);
+        std::vector<wolvrix::lib::grh::OperationId> clkDataQueue;
+        for (auto opId : graph.operations())
+        {
+            if (!opId.valid() || opId.index >= maxOpIdx)
+                continue;
+            const auto kind = graph.opKind(opId);
+            if (isFoldedLatchOp(opId, kind))
+                continue;
+            const uint32_t d = opDemand[opId.index];
+            if (d == UINT32_MAX || d >= m.demandCount()) continue;
+            if (kind == OpKind::kConstant || kind == OpKind::kRegister ||
+                kind == OpKind::kMemory || kind == OpKind::kDpicImport)
+            {
+                continue;
+            }
+            bool sinkBlocksSingleEval = false;
+            if (kind == OpKind::kBehaviorStateGroup || kind == OpKind::kInstance ||
+                kind == OpKind::kLatch || kind == OpKind::kLatchReadPort || kind == OpKind::kLatchWritePort)
+            {
+                sinkBlocksSingleEval = true;
+            }
+            const auto edges = detail_pre::getOpAttr<std::vector<std::string>>(graph, opId, "eventEdge");
+            const std::size_t evCount = edges ? edges->size() : 0u;
+            const auto ops = graph.opOperands(opId);
+            const std::size_t evStart = (ops.size() >= evCount) ? (ops.size() - evCount) : ops.size();
+            if (!sinkBlocksSingleEval && edges)
+            {
+                for (const auto &e : *edges)
+                {
+                    if (e != "posedge")
+                    {
+                        sinkBlocksSingleEval = true;
+                        break;
+                    }
+                }
+            }
+            if (!sinkBlocksSingleEval &&
+                (kind == OpKind::kRegisterWritePort ||
+                 kind == OpKind::kMemoryWritePort ||
+                 kind == OpKind::kMemoryFillPort) &&
+                evCount == 0u)
+            {
+                sinkBlocksSingleEval = true;
+            }
+            if (!sinkBlocksSingleEval)
+            {
+                const bool isSystemTask = (kind == OpKind::kSystemTask);
+                const bool isVoidSideEffectDpi =
+                    (kind == OpKind::kDpicCall && graph.opResults(opId).empty() &&
+                     detail_pre::getOpAttr<bool>(graph, opId, "hasSideEffects").value_or(true));
+                if (isSystemTask || isVoidSideEffectDpi)
+                {
+                    const std::string procKind =
+                        detail_pre::getOpAttr<std::string>(graph, opId, "procKind").value_or(std::string{});
+                    const bool hasTiming = detail_pre::getOpAttr<bool>(graph, opId, "hasTiming").value_or(false);
+                    if (!(procKind == "final" || (procKind == "initial" && !hasTiming)) && evCount == 0u)
+                        sinkBlocksSingleEval = true;
+                }
+            }
+            if (sinkBlocksSingleEval)
+            {
+                markDemandNonSingle(d);
+            }
+            if (clock.valid())
+            {
+                bool usesClockNonPosedge = false;
+                for (std::size_t oi = 0; oi < ops.size(); ++oi)
+                {
+                    if (ops[oi] == clock &&
+                        (evCount == 0u || oi < evStart || (*edges)[oi - evStart] != "posedge"))
+                    {
+                        usesClockNonPosedge = true;
+                        break;
+                    }
+                }
+                if (usesClockNonPosedge)
+                {
+                    if (!isSideEffectFreeComb(kind))
+                    {
+                        markDemandNonSingle(d);
+                    }
+                    else if (visitedClkDataOp[opId.index] == 0u)
+                    {
+                        visitedClkDataOp[opId.index] = 1u;
+                        clkDataQueue.push_back(opId);
+                    }
+                }
+            }
+        }
+        while (!clkDataQueue.empty())
+        {
+            const auto curOp = clkDataQueue.back();
+            clkDataQueue.pop_back();
+            for (auto rv : graph.opResults(curOp))
+            {
+                if (!rv.valid()) continue;
+                if (graph.valueIsOutput(rv) || graph.valueIsInout(rv))
+                {
+                    markDemandNonSingle(opDemand[curOp.index]);
+                }
+                for (const auto &u : graph.getValue(rv).users())
+                {
+                    if (!u.operation.valid() || u.operation.index >= maxOpIdx)
+                        continue;
+                    const auto uk = graph.opKind(u.operation);
+                    if (isFoldedLatchOp(u.operation, uk))
+                        continue;
+                    if (foldClockGateActive)
+                    {
+                        const auto uEdges = detail_pre::getOpAttr<std::vector<std::string>>(graph, u.operation, "eventEdge");
+                        const std::size_t uEvCnt = uEdges ? uEdges->size() : 0u;
+                        const auto uOps = graph.opOperands(u.operation);
+                        const std::size_t uEvStart = (uOps.size() >= uEvCnt) ? (uOps.size() - uEvCnt) : uOps.size();
+                        if (uEvCnt > 0u && u.operandIndex >= uEvStart &&
+                            (*uEdges)[u.operandIndex - uEvStart] == "posedge")
+                        {
+                            continue;
+                        }
+                    }
+                    if (!isSideEffectFreeComb(uk))
+                    {
+                        markDemandNonSingle(opDemand[u.operation.index]);
+                    }
+                    else if (visitedClkDataOp[u.operation.index] == 0u)
+                    {
+                        visitedClkDataOp[u.operation.index] = 1u;
+                        clkDataQueue.push_back(u.operation);
+                    }
+                }
+            }
+        }
+        outOpTable->nonSingleEvalAtoms.clear();
+        for (uint32_t a = 0; a < m.atomCount; ++a)
+        {
+            if (nonSingleAtomFlag[a] != 0u)
+                outOpTable->nonSingleEvalAtoms.push_back(a);
+        }
     }
 
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -3425,6 +3788,7 @@ inline ModelData buildUntruncatedPostcutModel(
               << " atoms=" << m.atomCount
               << " unguarded_states=" << sp.unguardedStates.size()
               << " folded_cg_latches=" << sp.foldedCgLatches.size()
+              << " non_single_eval_atoms=" << (outOpTable ? outOpTable->nonSingleEvalAtoms.size() : 0u)
               << " demands=" << m.demandCount()
               << " owner_sets=" << m.ownerSetCount()
               << " cond_items=" << m.condItems.size() << std::endl;

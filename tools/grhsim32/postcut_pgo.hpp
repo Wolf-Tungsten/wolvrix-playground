@@ -94,6 +94,7 @@ struct OpTableData
     std::vector<OpTableRecord> ops;
     std::vector<ValueTableRecord> values;
     std::vector<uint32_t> valueReaderOpRecs;
+    std::vector<uint32_t> nonSingleEvalAtoms; // optional sorted unique atom indices blocking single_eval_fused
 };
 
 inline void writeOpTable(const OpTableData &t, const std::filesystem::path &path)
@@ -110,6 +111,10 @@ inline void writeOpTable(const OpTableData &t, const std::filesystem::path &path
     postcut::detail_io::writeVec(os, t.ops);
     postcut::detail_io::writeVec(os, t.values);
     postcut::detail_io::writeVec(os, t.valueReaderOpRecs);
+    if (!t.nonSingleEvalAtoms.empty())
+    {
+        postcut::detail_io::writeVec(os, t.nonSingleEvalAtoms);
+    }
     if (!os) throw std::runtime_error("failed writing postcut op table: " + path.string());
 }
 
@@ -129,6 +134,10 @@ inline OpTableData readOpTable(const std::filesystem::path &path)
     postcut::detail_io::readVec(is, t.ops);
     postcut::detail_io::readVec(is, t.values);
     postcut::detail_io::readVec(is, t.valueReaderOpRecs);
+    if (is.peek() != std::char_traits<char>::eof())
+    {
+        postcut::detail_io::readVec(is, t.nonSingleEvalAtoms);
+    }
     return t;
 }
 
