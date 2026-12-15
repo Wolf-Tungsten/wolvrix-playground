@@ -438,18 +438,6 @@ class Pipeline:
         self._frontend_ran_whole_graph_dce = False
         self.pgo_calibrate = bool(getattr(args, 'pgo_calibrate', None) or False)
         self.pgo_global_repartition = bool(getattr(args, 'pgo_global_repartition', None) or False)
-        self.pgo_stable_solve = bool(getattr(args, 'pgo_stable_solve', False))
-        self.pgo_parallel_solve = bool(getattr(args, 'pgo_parallel_solve', False))
-        if self.pgo_parallel_solve and self.pgo_stable_solve:
-            raise ValueError('choose either --pgo-parallel-solve or --pgo-stable-solve')
-        self.pgo_activity_solve = self.pgo_stable_solve or self.pgo_parallel_solve
-        cache_dir = getattr(args, 'pgo_solver_cache', None)
-        self.pgo_solver_cache = Path(cache_dir).resolve() if cache_dir else None
-        if self.pgo_solver_cache and not self.pgo_activity_solve:
-            raise ValueError('--pgo-solver-cache requires --pgo-stable-solve or --pgo-parallel-solve')
-        self.pgo_static_prior = self.pgo_activity_solve or bool(getattr(args, 'pgo_static_prior', False))
-        if self.pgo_static_prior and not (self.pgo_global_repartition and self.postcut_fused_barrier):
-            raise ValueError('--pgo-static-prior requires fused global PGO')
         self.pgo_feedback_refine = bool(getattr(args, 'pgo_feedback_refine', False))
         if self.pgo_feedback_refine and not (self.performance and self.pgo_global_repartition and
                                              self.postcut_local_refine and self.postcut_fused_barrier):
@@ -579,6 +567,7 @@ class Pipeline:
         pch_override = getattr(args, 'pch', None)
         self.enable_pch = True if pch_override is None else bool(pch_override)
         self.seed_portfolio = getattr(args, 'replay_seed_portfolio', None)
+        self._configure_pgo_solver(args)
         if override is not None:
             self.config['partition_communication'] = dict(settings, enabled=override)
         self.xs_config = getattr(args, 'xs_config', None) or self.config.get('xs_config', 'DefaultConfig')
@@ -623,12 +612,39 @@ class Pipeline:
                                          'XS_REPCUT_', 'WOLVI_REPCUT_', 'EMU_', 'REPCUT_CODEPAGE_'))
                     and k not in ('LD_PRELOAD', 'LD_LIBRARY_PATH', 'MAKEFLAGS', 'MFLAGS')}
         self.env.update(self.config['options'])
-        if self.pgo_activity_solve and (self.pgo_buckets < 2 or
-                                        self.env.get('WOLVRIX_REPCUT_BITMASK_BOUNDARY') != '1'):
-            mode = '--pgo-parallel-solve' if self.pgo_parallel_solve else '--pgo-stable-solve'
-            raise ValueError(f'{mode} requires bucketed PGO and bitmask boundaries')
         self.env['LC_ALL'] = 'C'
         self.env['NOOP_HOME'] = str(self.xs)
+
+    def _configure_pgo_solver(self, args):
+        self.pgo_stable_solve = bool(getattr(args, 'pgo_stable_solve', False))
+        parallel = getattr(args, 'pgo_parallel_solve', None)
+        if parallel and self.pgo_stable_solve:
+            raise ValueError('choose either --pgo-parallel-solve or --pgo-stable-solve')
+
+        # Resolve after config, CLI and --model-option overrides. Existing
+        # profiles and frozen candidates may use a different activity layout.
+        options = self.config['options']
+        bitmask = 'WOLVRIX_REPCUT_BITMASK_BOUNDARY'
+        fused_global = self.pgo_global_repartition and self.postcut_fused_barrier
+        fresh = self.pgo_profile is None and self.pgo_from_stage is None and not self.seed_portfolio
+        eligible = self.performance and fused_global and self.pgo_buckets >= 2 and fresh
+        if (eligible and options.get('WOLVRIX_REPCUT_RECEIVER_PULL') == '1'
+                and (parallel is not False or self.pgo_stable_solve)):
+            options.setdefault(bitmask, '1')
+        if parallel is None:
+            parallel = eligible and options.get(bitmask) == '1' and not self.pgo_stable_solve
+        self.pgo_parallel_solve = parallel
+        self.pgo_activity_solve = self.pgo_stable_solve or self.pgo_parallel_solve
+        cache_dir = getattr(args, 'pgo_solver_cache', None)
+        self.pgo_solver_cache = Path(cache_dir).resolve() if cache_dir else None
+        if self.pgo_solver_cache and not self.pgo_activity_solve:
+            raise ValueError('--pgo-solver-cache requires --pgo-stable-solve or --pgo-parallel-solve')
+        self.pgo_static_prior = self.pgo_activity_solve or bool(getattr(args, 'pgo_static_prior', False))
+        if self.pgo_static_prior and not fused_global:
+            raise ValueError('--pgo-static-prior requires fused global PGO')
+        if self.pgo_activity_solve and (self.pgo_buckets < 2 or options.get(bitmask) != '1'):
+            mode = '--pgo-parallel-solve' if self.pgo_parallel_solve else '--pgo-stable-solve'
+            raise ValueError(f'{mode} requires bucketed PGO and bitmask boundaries')
 
     def _runtime_env(self, timing_path=None, trace=None):
         env = dict(self.env, XS_EMU_THREADS='32',
@@ -2311,10 +2327,10 @@ def main():
     parser.add_argument('--pgo-solver-cache', type=Path, metavar='DIR',
                         help='reuse raw solver candidates for identical reduced graphs, options, solver, '
                              'preset and solver mode (default: off)')
-    parser.add_argument('--pgo-parallel-solve', action='store_true',
-                        help='use the same activity and timing models as --pgo-stable-solve with parallel '
-                             'Mt-KaHyPar coarsening and initial partitioning on physical build cores, '
-                             'then serial local search per candidate')
+    parser.add_argument('--pgo-parallel-solve', action=argparse.BooleanOptionalAction, default=None,
+                        help='parallelize Mt-KaHyPar on physical build cores (default for fresh fused, '
+                             'bucketed global PGO performance builds with bitmask boundaries, enabled '
+                             'automatically for receiver pull). Use --no-pgo-parallel-solve for the original policy')
     parser.add_argument('--pgo-stable-solve', action='store_true',
                         help='enable the static prior and use one thread per seed, bucketed activity for '
                              'candidate generation and refinement, and measured timings for final selection')

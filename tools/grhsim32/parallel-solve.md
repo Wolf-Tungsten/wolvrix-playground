@@ -1,10 +1,22 @@
 # Parallel partitioning for GrhSIM32
 
-Use `--pgo-parallel-solve` to run independent Mt-KaHyPar candidates concurrently
-and use multiple physical cores within each candidate. The alternative
-`--pgo-stable-solve` runs each candidate on one hardware thread. Both modes
-build the same static prior and use the same activity and timing models.
-Choose one of the two flags. Omitting both keeps the existing solver policy.
+Fresh P22d performance builds use parallel Mt-KaHyPar solves by default.
+Independent candidates run concurrently, and each candidate can use multiple
+physical cores. The planner selects this policy for fused global PGO in
+performance mode with at least two activity buckets and bitmask boundaries.
+For these builds receiver pull enables bitmask boundaries unless explicitly
+disabled. The resolved plan records both `pgo_parallel_solve` and
+`WOLVRIX_REPCUT_BITMASK_BOUNDARY`.
+
+* Use `--pgo-stable-solve` for one hardware thread per candidate with the
+  same static prior, activity model and timing model.
+* Use `--no-pgo-parallel-solve` to restore the original solver policy and
+  boundary defaults, including for an older P22d build with `--run-only`.
+  An explicit `--repcut-bitmask-boundary` remains in effect.
+* Functional runs and builds reusing a profile, a Stage-1 directory or a
+  frozen candidate portfolio keep their previous defaults. To select
+  parallel solves explicitly, pass `--pgo-parallel-solve` with compatible
+  bitmask boundaries and bucketed PGO inputs.
 
 ## Running a build
 
@@ -15,9 +27,9 @@ simulator. Use a new output directory for each independent build.
 ```bash
 runtime_cpus=96-127
 flags="--jobs 128 --runtime-cpus $runtime_cpus --codepages auto --whole-graph-dce"
-flags+=" --repcut-bitmask-boundary --repcut-cut-registered-memory-reads"
+flags+=" --repcut-cut-registered-memory-reads"
 flags+=" --no-sparse-commit-dirty --ccx-groups 4 --tzcnt-compute-dispatch"
-flags+=" --pgo-cold-split --pgo-parallel-solve"
+flags+=" --pgo-cold-split"
 make grhsim32_p22d_perf_plan XS_P22D_OBJCACHE= XS_P22D_EMIT_JOBS=64 \
     XS_GRHSIM32_P22D_PERF_OUTPUT="$PWD/build/xs/grhsim32-p22d-parallel" \
     XS_P22D_PERF_ARGS="--build-only $flags"

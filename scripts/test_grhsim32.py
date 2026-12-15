@@ -1060,6 +1060,14 @@ class CleanFlowTests(unittest.TestCase):
              'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
             cwd=flow.ROOT, text=True))
         self.assertTrue(p22d_perf['performance'])
+        self.assertFalse(p22d['pgo_parallel_solve'])
+        self.assertNotIn('WOLVRIX_REPCUT_BITMASK_BOUNDARY', p22d['config']['options'])
+        self.assertTrue(p22d_perf['pgo_parallel_solve'])
+        self.assertTrue(p22d_perf['pgo_static_prior'])
+        self.assertFalse(p22d_perf['pgo_stable_solve'] or p22d_perf['pgo_feedback_refine'])
+        self.assertEqual(p22d_perf['config']['options']['WOLVRIX_REPCUT_BITMASK_BOUNDARY'], '1')
+        self.assertEqual(p22d_perf['pgo_p2_seeds'], 16)
+        self.assertEqual(p22d_perf['pgo_sample_cycles'], 84000)
         self.assertTrue(p22d_perf['output'].endswith('/build/xs/grhsim32-p22d-perf'))
         self.assertIn('final-functional-walltime', p22d_perf['stages'])
         self.assertNotIn('automatic-migration', p22d_perf['stages'])
@@ -1140,6 +1148,59 @@ class CleanFlowTests(unittest.TestCase):
             # uneven packages without splitting a group across sockets.
             groups = flow.parallel_solver_groups([1, 2, 3, 4, 7, 8, 9, 12], 3, sysfs)
             self.assertEqual(groups, [[1, 8], [4, 7], [2, 3]])
+
+    def test_parallel_pgo_defaults_and_cli_overrides(self):
+        def plan(*flags):
+            return json.loads(subprocess.check_output(
+                ['make', '--no-print-directory', 'grhsim32_p22d_perf_plan',
+                 'XS_P22D_PERF_ARGS=' + ' '.join(flags), 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+                cwd=flow.ROOT, text=True))
+
+        default = plan()
+        self.assertEqual(default, plan('--repcut-bitmask-boundary', '--pgo-parallel-solve'))
+        stable = plan('--pgo-stable-solve')
+        self.assertTrue(stable['pgo_stable_solve'] and stable['pgo_static_prior'])
+        self.assertFalse(stable['pgo_parallel_solve'])
+        self.assertEqual(stable['config'], default['config'])
+        legacy = plan('--no-pgo-parallel-solve')
+        self.assertFalse(legacy['pgo_parallel_solve'] or legacy['pgo_static_prior'])
+        self.assertNotIn('WOLVRIX_REPCUT_BITMASK_BOUNDARY', legacy['config']['options'])
+        legacy_mask = plan('--no-pgo-parallel-solve', '--repcut-bitmask-boundary')
+        self.assertFalse(legacy_mask['pgo_parallel_solve'])
+        self.assertEqual(legacy_mask['config'], default['config'])
+        unmasked = plan('--no-repcut-bitmask-boundary')
+        self.assertFalse(unmasked['pgo_parallel_solve'])
+        self.assertEqual(unmasked['config']['options']['WOLVRIX_REPCUT_BITMASK_BOUNDARY'], '0')
+
+    def test_parallel_pgo_default_respects_model_options_and_replay_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.pgo_global_repartition = args.pgo_calibrate = True
+            args.repcut_receiver_pull = args.performance = True
+            mask = 'WOLVRIX_REPCUT_BITMASK_BOUNDARY'
+            self.assertTrue(flow.Pipeline(args).pgo_parallel_solve)
+            for override in (dict(pgo_buckets=1), dict(pgo_global_repartition=False),
+                             dict(postcut_fused_barrier=False), dict(performance=False),
+                             dict(repcut_receiver_pull=False), dict(pgo_profile=root / 'profile'),
+                             dict(pgo_from_stage=root / 'stage1'), dict(replay_seed_portfolio=root / 'seeds')):
+                with self.subTest(override=override), patch.dict(vars(args), override):
+                    pipeline = flow.Pipeline(args)
+                    self.assertFalse(pipeline.pgo_activity_solve)
+                    self.assertNotIn(mask, pipeline.env)
+            args.repcut_bitmask_boundary = True
+            with patch.dict(vars(args), pgo_profile=root / 'profile'):
+                self.assertFalse(flow.Pipeline(args).pgo_activity_solve)
+                args.pgo_parallel_solve = True
+                self.assertTrue(flow.Pipeline(args).pgo_parallel_solve)
+            args.model_option = [mask + '=0']
+            pipe = flow.Pipeline(args)
+            self.assertFalse(pipe.pgo_parallel_solve)
+            self.assertEqual(pipe.env[mask], '0')
+            args.pgo_parallel_solve = True
+            with self.assertRaisesRegex(ValueError, 'bitmask boundaries'):
+                flow.Pipeline(args)
 
     def test_stable_solver_uses_one_cpu_per_seed(self):
         with tempfile.TemporaryDirectory() as temp:
