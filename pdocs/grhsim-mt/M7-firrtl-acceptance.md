@@ -32,6 +32,14 @@ Stage 1 的 `part_0` 原先把 132,068 个有序写口放在一个 137 MB 的翻
 
 P2 的八个重分配均完成，筛选后保留容量可行的 seed 4。最终 Initial 模型完成编译、链接、功能冒烟和完整验收。完整验收再次以 32 路运行 100,000 周期，退休 238,535 条指令，结束 PC `0x80000cde`，主机耗时 70,816 ms，未出现 abort、trap、mismatch 或断言失败。[P2 选择](../../ptmp/grhsim-mt/M7-pgo/out/pgo/p2-seed-selection.json) · [最终 DiffTest](../../ptmp/grhsim-mt/M7-pgo/logs/final-difftest.log) · [最终验收](../../ptmp/grhsim-mt/M7-pgo/logs/verify-final.log) · [检查点校验](../../ptmp/grhsim-mt/M7-pgo/logs/check-checkpoint-final.log)
 
+## 16 分区与 16 线程
+
+在 Ryzen 9 7950X3D 上，GrhSIM 运行香山 `d2018eb9a` 的 FIRRTL 6.0.0 模型，实测吞吐为 **1.336 kcycles/s**。沿用 M6 的 CoreMark 双迭代镜像和 NEMU 参考模型，每轮设置 100,000 个客体周期上限。只计最终仿真可执行文件从启动到退出的墙钟时间，三轮依次为 77.313、74.848 和 74.292 秒，吞吐按上限除以中位数 **74.848 秒**计算。[逐轮计时和签名](../../ptmp/grhsim-mt/legacy-a8-16/firrtl-16/d2018-comparison/summary.json) · [镜像与 NEMU 哈希](../../ptmp/grhsim-mt/legacy-a8-16/mainline-gsim/benchmark-repeat/settings.json)
+
+从上述 FIRRTL 检查点重新求解 16 个分区，PGO 预热 16,000 周期、采样 84,000 周期，最终选用满足容量约束的 seed 1。每个分区绑定一个物理核，使用 CPU 0–15，主线程与 15 个工作线程共同执行。三轮均通过 NEMU DiffTest，结束 PC 均为 `0x80000cde`，退休 238,535 条指令，核内周期数为 99,996。三轮耗时最长的分区均为 P0。墙钟居中的一轮里，P0 每半步本地求值耗时 368.624 µs，其次是 P10 的 145.972 µs。[分区选择](../../ptmp/grhsim-mt/legacy-a8-16/firrtl-16/d2018/selection.json) · [绑核、DiffTest 和逐分区计时](../../ptmp/grhsim-mt/legacy-a8-16/firrtl-16/d2018-comparison/02-firrtl/run.log)
+
+同机另测香山 `a8e7e386d`，在相同的 CoreMark 和 NEMU 下，16 分区、16 线程的 GrhSIM 经 FIRRTL 前端形态优化后达到 **5.536 kcycles/s**，优化前为 1.731 kcycles/s。同版 SV 的历史实测为 15.554 kcycles/s，本次 SV 整机重建得到相同的前端检查点。[M6 同版 FIRRTL 与 SV 对照](M6-a8-16x16-performance.md#在-firrtl-前端整理-repcut-的输入)
+
 ## 恢复的仿真检查
 
 最终 Wolvrix 提交 `901356ec` 的 `make test_wolvrix` 通过 127/127。原生 P22D 工具通过 5/5。冻结 Queue2、SRAM、JTAG 和 ClockGate 的生成模型均通过 scoreboard，JTAG 同时核对非法请求的退出码及诊断。[全量日志](../../ptmp/grhsim-mt/M7-four-state/test-wolvrix-901356ec.log) · [原生工具](../../ptmp/grhsim-mt/M7-integrated/native-tools.log) · [冻结模块](../../ptmp/grhsim-mt/M7-firrtl-completion/frozen-4.log)
