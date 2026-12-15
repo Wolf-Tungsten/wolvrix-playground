@@ -325,6 +325,28 @@
   1. **移除轮次私有 `tu-order.ld`、恢复 GNU `ld` 默认 `.text.unlikely` 物理隔离**：`R09` `work.mk` 为迁就旧 `layout.py`（从 `.text` 首字节起算 `cold_before_hot_end`），通过 `SIM_LDFLAGS="-Wl,-T,tu-order.ld"` 将 `*(.text .stub .text.*)` 合并，反把 `7,599` 个 `[[gnu::cold]]` `.text.unlikely` 永不执行 `$fwrite` 闭包（`+438 KiB`）重新穿插进全部热 `p_compute_batch_*` TU 内部（且该 `SIM_LDFLAGS` 不属于 `wolvrix` 默认产物）！实际上 GNU `ld` 默认链接脚本天然将全部 `.text.unlikely` 聚拢在 `eval` 之前的独立冷区（运行时 0 取指、0 页表占用），使 `[eval .. last_hot_end]` 纯热跨度从 `22.27 MB` 缩至 **`20.62 MB`**（比 `R07` `21.84 MB` 还小 `−1.22 MB`！）；后续轮次严禁使用任何轮次私有 `SIM_LDFLAGS` 链接脚本，并修正 `layout.py` 识别 `.text.unlikely` 冷任务闭包；
   2. **消解 `-842 M` 条件分支仅换来 `-22.4 M` 分支失误与 `+511.6 M` 退休指令的剪刀差**：`R09` 砍掉 `842 M` 条件分支后表观失误率由 `15.56%` 升至 `18.21%`、退休指令微增 `+0.70%`（`73.59 G → 74.10 G`），说明部分极低翻转率写路径被无分支投机执行了私有生产者，且仍有高失误率真热点（如 `>4` 写 `guards.runs`、剩余 `739.7 M` 分支失误与 `74.10 G` 动态指令大户）待 `R10` 1 次启动 4 事件 `perf record` 精确锁定！
 
+---
+
+## 14. R10：基于 `F61-R09` 的默认 GNU `ld` 布局核验、硬件 LBR 零滑移分支栈取证与 `+2.44 G` 共享表碎片化根因定位（2026-12-15，只读取证）
+
+只读取证工作流由 [forensics.mk](../../ptmp/firrtl-ingest/F61/rounds/R10/forensics.mk) 驱动（`source env.sh && make -f ptmp/firrtl-ingest/F61/rounds/R10/forensics.mk verify` 通过，消耗 `2/3` 次整机启动，主仓与子仓 `0` 已跟踪修改），完整取证报告、LBR 归因与热函数切片见 [forensics.md](../../ptmp/firrtl-ingest/F61/rounds/R10/forensics.md)、[forensics.json](../../ptmp/firrtl-ingest/F61/rounds/R10/forensics.json)、[deep_inspect.json](../../ptmp/firrtl-ingest/F61/rounds/R10/deep_inspect.json) 与 [default_ld_stat.json](../../ptmp/firrtl-ingest/F61/rounds/R10/default_ld_stat.json)。
+
+### 14.1 默认 GNU `ld.bfd` `.text.unlikely` 隔离确认与四大核心冲线根因（候选池合计 `8.15 G` 周期）
+
+1. **标准 GNU `ld.bfd` 默认链接天然实现冷热零穿插（`[eval .. last_hot_end]` 缩减 `-1.16 MB` 至 `21.01 MB` / `20.03 MiB`）**：
+   - 不使用任何轮次私有 `tu-order.ld` 链接脚本、仅按标准对象顺序重链 `R09` 产物（ELF `e2ad9cfe2eca94cb10d798732e4e09434a423173fa5233e019fae9fa4f46d3e0`）后，GNU `ld.bfd 2.42` 自动将全部 `7,411` 个 `[[gnu::cold]]` `.text.unlikely` 任务闭包聚拢在 `eval`（`0x5f94e0`）之前的 `89` 段冷区（结束于 `0x5e0315`），使 **`[eval .. last_hot_end]` 热跨度内 `nodes_inside = 0` 且 `lambdas_inside = 0`，跨度由 `22,170,059 B` 缩至 `21,005,867 B`（`−1,164,192 B`）**。后续轮次彻底移除 `tu-order.ld`，并将 `layout.py` 升级为校验 `[eval .. last_hot_end]` 区间内零 `compute_node_*` 与零 `.text.unlikely` 闭包（注：`R10` Launch 1 复用了 `R08` 的 `--no-diff` 诊断参数并在 `CPU 13` 运行，故不作为同模式计时对比，正式冲线轮在同 `CPU 2` 同 NEMU Difftest 模式下直接与冻结 `GSIM` 及 `R09` 配对）。
+2. **头号回退根因：`R09-B` 引入的 `grh_chg_*` 组标记未归一化导致 `18` 张大共享表 8 路碎裂（拖累约 `+2.44 G` 采样周期与 `+277.2 M` L2 I-fill！）**：
+   - `wolvrix/lib/transform/grhsim-emit/skeleton.cpp:1172` 中的 `normalizeByteBits` 此前仅识别字面量 `"change_bit"`，而 `R09-B` 将 `13,606` 处 `commitWrite` 无分支化后，`PublicationPlanner` 将同箱 2+ 写归并为严格取 `{0, 1}` 的 `std::uint8_t grh_chg_<slot>_<group> = 0;`（仅由 `= 0`、`|= 1U` 或 `|= static_cast<std::uint8_t>(a != b)` 更新），在箱尾发射 `static_cast<std::uint8_t>(grh_chg_X_Y << D)` / `|= grh_chg_X_Y`。
+   - 因未将该模式归一化为 `static_cast<std::uint8_t>(-grh_chg_X_Y) & M`，目标位 `0..7` 生成了 8 种不同结构键，导致 **`18` 张原本走 `compute_shared_bytes_*` / `mask` 的大表（覆盖 `5,600` 槽，如 `1,260` 行的 `2400` 表碎裂为 `2434..2441`）8 路碎裂为 `144` 个单槽 `compute_shared_<J>` 函数**（`bytes_slots` `34,608 → 28,976`、`single_shared_calls` `5,068 → 11,045`），`shared_single` 栈保存／恢复／返回指令由 `0.116 G` 暴增至 `1.895 G`，连同 `37` 个调用批合计暴增 **`+2.438 G` 采样周期（仅 `2400 → 2434..2441` 一张表即增 `+0.835 G` 周期与 `+106.8 M` L2 I-fill！）与 `+277.2 M` L2 I-fill**！在 `normalizeByteBits` 中同步归一化 `{0, 1}` `grh_chg_<digits>_<digits>` 即可在 `R11-A` 一次性追回 **`~2.00+ G` 周期**。
+3. **硬件 LBR（`-j any,u`）零滑移精确分支失误账本（消除 IP 滑移误判）**：
+   - LBR 证实单槽 `compute_shared_2438` 虽有 `2.88 M` 失误采样 IP，但函数体内 **`Jcc == 0`**（全为调用批分支滑移）！全芯片真实失误源集中在：
+     - **`p_compute_batch_*` 派发头（`6.725 G` 周期 / `236.16 M` 精确 LBR 失误）**：其中逐字节 `if (activeByte != 0)` 占 `2.149 G` 周期 / **`95.08 M` 失误**（`472` 个单门对齐 8 字节批在非零活动字下仍有约 `3.4 ~ 4.25 / 8` 字节为零），逐位 `if ((pendingByte & mask) != 0)` 占 `3.280 G` 周期 / **`123.77 M` 失误**；在安全无字内前向唤醒（或保留 `pending` 合并）的同门跨度上改用 `uint64_t` / 字节掩码 `tzcnt` 枚举非零活动位可消解大量零字节／零位分支（目标省 **`~1.45 G` 周期**）；
+     - **`75` 个重断言批残余逐条热守卫（`2.087 G` 周期池，其中残余 `Jcc` 耗 `0.922 G` 周期 / `43.07 M` 精确 LBR 失误）**：`R09-A` 虽外提了 `$fwrite` 任务体，但热路径仍逐条执行数百个 `if ((fire != 0) && __builtin_expect(en_k, 0))`；将同作用域连续同 `fire` 无副作用即时 `systemTask` 合并为单条 `if ((fire != 0) && __builtin_expect(static_cast<bool>(en_0 | en_1 | ...), 0))` 再进入单个 `[[gnu::noinline, gnu::cold]]` 冷块逐条判定，可一步砍掉 ~90% 残余断言跳转与冷闭包体积（目标省 **`~0.85 G` 周期**）；
+     - **`compute_node_60140` 族 `guardedFrameInputs` 过宽误杀（`+8.82 M` 新增失误）**：`partition/shape.cpp:1730` 将分段箱内全部 `guards.shared` 的 `block.targets` 一刀切打标为 `guardedFrameInputs`，导致同段已零初始化（`grh_l_...{}`）的 `704` 条 `grh_state_66[19][k]` 连续单元写链退化回 `704` 条有分支 `if`（失误由 `0.000 M` 增至 `8.823 M`）；仅对真正跨段未初始化帧槽设限（或对跨段 `guards.sharedValues` 独立零初始化）即可完整恢复 `704` 条无分支写链！
+     - **`shared_{mask,bytes}` 循环／分支与数组节点热点**：`compute_shared_bytes_*` 外层逐字节扫描耗 `1.043 G` 周期 / `21.40 M` LBR 失误，`compute_shared_mask_1930`/`1761` 等无 `if` 源码被 Clang 将 `(a != 0) & mem` 与选择写逆向生成 `7` 条 `Jcc`，以及 `compute_node_93668..73`（`arrayWriteLoop` 未走小数组无分支写，`1.114 G` 周期 / `13.56 M` 失误）、`111797`（小数组动态读 `< 352 ? arr[idx] : 0` 生成 `520+` 条 `Jcc`）与 `77302`（`3 B` `updateBytes` 比较跳转，`0.689 G` 周期 / `12.57 M` 失误）合计提供 **`~3.0+ G` 周期**额外削减空间。
+   - **冲线胜算评估**：上述正交靶点合计候选池达 **`8.15 G` 周期**，在 `R11` 兑现 60%–80%（**`−4.9 ~ −6.5 G` 周期**）即可将 `R09` 的 `87.627 G / 15.50 s` 推入 **`81.1 ~ 82.7 G` 周期 / `~14.35 ~ 14.60 s`（`CPU 2`）**，一举击穿 `<= 83.0 G` / `<= 14.69 s` 与同批 `>= 2.00×` GSIM 双重终极门槛！
+
+
 
 
 
