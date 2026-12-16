@@ -710,6 +710,41 @@ class CleanFlowTests(unittest.TestCase):
                 self.assertIn('--emit-package', calls[0])
                 self.assertEqual('--no-store-json' in calls[0], not save_json)
 
+    def test_sparse_commit_override_is_local_to_post_calibration_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            args = arguments(out)
+            args.pgo_stage2_sparse_commit = True
+            with self.assertRaisesRegex(ValueError, 'requires --pgo-calibrate'):
+                flow.Pipeline(args)
+            args.pgo_calibrate = args.postcut_refine = True
+            args.sparse_commit_dirty = False
+            args.pgo_cold_split = True
+            args.pgo_profile = out / 'profile.bin'
+            args.pgo_profile.touch()
+            labels = out / 'labels.txt'
+            labels.write_text('0\n1\n')
+            key = 'WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY'
+            for enabled in (False, True):
+                args.pgo_stage2_sparse_commit = enabled
+                pipe = flow.Pipeline(args)
+                pipe.env.pop('WOLVRIX_GRHSIM_PGO_PROFILE_PATH', None)
+                with patch.object(pipe, 'run_command') as run:
+                    pipe.emit(out / f'probe{enabled}', labels, emit_pgo_probe_hooks=True, defer_compile=True)
+                    self.assertEqual(run.call_args.kwargs.get('env', pipe.env)[key], '0')
+                    pipe.emit(out / f'final{enabled}', labels, defer_compile=True)
+                    final = run.call_args.kwargs['env']
+                    self.assertEqual(final[key], '1' if enabled else '0')
+                    self.assertEqual(final['WOLVRIX_GRHSIM_PGO_PROFILE_PATH'], str(args.pgo_profile.resolve()))
+                self.assertEqual(pipe.env[key], '0')
+                self.assertEqual(pipe.config['options'][key], '0')
+                pipe.write_configuration()
+                self.assertEqual(flow.read(out / 'configuration.json')['pgo_stage2_sparse_commit'], enabled)
+                flow.save(out / 'result.json', {'retained': 'initial'})
+                args.pgo_stage2_sparse_commit = not enabled
+                with self.assertRaisesRegex(ValueError, 'pgo-stage2-sparse-commit'):
+                    flow.Pipeline(args).run_existing()
+
     def test_cycle_instrument_supports_sharded_wrapper_files(self):
         from repcut_cycle_instrument import instrument_package_sources
         with tempfile.TemporaryDirectory() as temp:
@@ -1158,6 +1193,9 @@ class CleanFlowTests(unittest.TestCase):
 
         default = plan()
         self.assertEqual(default, plan('--repcut-bitmask-boundary', '--pgo-parallel-solve'))
+        self.assertFalse(default['pgo_stage2_sparse_commit'])
+        late = plan('--pgo-stage2-sparse-commit')
+        self.assertEqual(late, dict(default, pgo_stage2_sparse_commit=True))
         stable = plan('--pgo-stable-solve')
         self.assertTrue(stable['pgo_stable_solve'] and stable['pgo_static_prior'])
         self.assertFalse(stable['pgo_parallel_solve'])
@@ -2351,6 +2389,14 @@ class CleanFlowTests(unittest.TestCase):
                 '  bit [7:0] big_always [0:139];',
                 '  bit [15:0] sram [0:15];',
                 '  bit [15:0] sram_q;',
+                # Keep scalar writes in the fixture even when arrays lower to memories.
+                '  bit [7:0] a, b, c, d;',
+                '  always_ff @(posedge clock) begin',
+                '    a <= reset ? 0 : stim;',
+                '    b <= reset ? 0 : a + stim;',
+                '    if (en_small) c <= reset ? 0 : b;',
+                '    if (en_giant) d <= reset ? 0 : c ^ stim;',
+                '  end',
                 '  wire const_one = 1\'b1;',
                 '  wire cond_bool = (!reset) && ((stim == 8\'h11) || (stim == 8\'h22) || (stim == 8\'h23) || (stim == 8\'h24));',
                 '  wire [31:0] cond_u32 = (!reset && (stim == 8\'h33 || stim == 8\'h44)) ? {20\'d0, stim, 4\'d0} : 32\'d0;',
@@ -2411,7 +2457,7 @@ class CleanFlowTests(unittest.TestCase):
                 'giant_r[0] ^ giant_r[64] ^ giant_r[129], '
                 'small_r[0] ^ small_r[3] ^ stage1[7], '
                 'stage0[3] ^ stage1[15]};',
-                '  assign out_hash = fold_big;',
+                '  assign out_hash = fold_big ^ {a, b, c, d};',
                 '  assign out_wide = wide_r;',
                 '  assign out_mem = sram_q;',
                 'endmodule',
@@ -2506,10 +2552,12 @@ class CleanFlowTests(unittest.TestCase):
             }
             p0_env = dict(base_env,
                           WOLVRIX_GRHSIM_COLD_SINK_DIRTY='1',
-                          WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY='1')
+                          WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY='1',
+                          WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES='2')
 
             _, _, _, base_out = _emit_build_run('base', base_env, pgo_hooks=False)
             p0_stage, p0_pkg, p0_stderr, p0_out = _emit_build_run('p0', p0_env, pgo_hooks=True)
+            _, sparse_pkg, _, sparse_out = _emit_build_run('sparse', p0_env)
 
             # 1. Bit-exact parity across all 180 cycles + all cold $display events!
             self.assertIn('COLD_BOOL stim=17', base_out)
@@ -2519,12 +2567,17 @@ class CleanFlowTests(unittest.TestCase):
             self.assertIn('COLD_U32 val=816', base_out)
             self.assertIn('COLD_U32 val=1088', base_out)
             self.assertEqual(p0_out, base_out)
+            self.assertEqual(sparse_out, base_out)
 
             # 2. Confirm P0-A dirty cold-sink dispatch & P0-B sparse commit + split helpers fired!
             self.assertIn('[GRHSIM_COLD_SINK_DIRTY] enabled=1', p0_stderr)
             self.assertIn('[GRHSIM_SPARSE_COMMIT_DIRTY] enabled=1', p0_stderr)
             helper_files = list(p0_pkg.glob('*_sched_commit_helper_*.cpp'))
             self.assertGreater(len(helper_files), 0)
+            # The late commit budget leaves instrumented writes observable.
+            eager = '// Eager scalar commit:'
+            self.assertFalse(any(eager in f.read_text() for f in helper_files))
+            self.assertTrue(any(eager in f.read_text() for f in sparse_pkg.glob('*_sched_commit_helper_*.cpp')))
             cold_files = list(p0_pkg.glob('*_cold_sinks_0.cpp'))
             self.assertGreater(len(cold_files), 0)
             self.assertTrue(any('dispatch_cold_event_sinks_ev0_' in f.read_text() for f in cold_files))

@@ -29,7 +29,8 @@ runtime_cpus=96-127
 flags="--jobs 128 --runtime-cpus $runtime_cpus --codepages auto --whole-graph-dce"
 flags+=" --repcut-cut-registered-memory-reads"
 flags+=" --no-sparse-commit-dirty --ccx-groups 4 --tzcnt-compute-dispatch"
-flags+=" --pgo-cold-split"
+flags+=" --pgo-cold-split --pgo-stage2-sparse-commit"
+flags+=" --model-option WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES=2"
 make grhsim32_p22d_perf_plan XS_P22D_OBJCACHE= XS_P22D_EMIT_JOBS=64 \
     XS_GRHSIM32_P22D_PERF_OUTPUT="$PWD/build/xs/grhsim32-p22d-parallel" \
     XS_P22D_PERF_ARGS="--build-only $flags"
@@ -49,6 +50,32 @@ The P22d target supplies fused global PGO, bucketed sampling, 16 P2 seeds,
 initial solves. The initial assignment can also enter P2 as a fallback, so
 16 successful new solves can yield 17 refinement tasks. No extra calibration
 pass is required.
+
+## Sparse register commits after calibration
+
+The example opts into `--pgo-stage2-sparse-commit`. The initial graph,
+Stage 1 and its probe use the ordinary `--sparse-commit-dirty` setting.
+With `--no-sparse-commit-dirty` they use dense commits. The Stage 2 replay
+then generates dirty and enable masks to skip inactive register groups.
+Keeping these masks out of the probe preserves the dense commit counts
+and the cost model used for partitioning. This adds no profiling passes.
+
+The Stage 2 override requires `--pgo-calibrate` and defaults to off.
+`configuration.json` and the dry-run plan record it in
+`pgo_stage2_sparse_commit`. The global option in `config.options` continues
+to describe the graph and probe. Use the same flags for `--run-only`.
+Omit the override to apply the global setting throughout a build. In
+particular, enabling `--sparse-commit-dirty` globally changes the training
+graph and probe as well as the final replay.
+
+The optional `WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES` budget
+defaults to zero. In a sparse commit helper, a small scalar register can
+store its next value directly once its outer guard has fired. The helper
+updates reader and producer masks only for changed values. A budget of
+two allows at most two activation and dirty-word writes in total, counting
+each merged producer bank once. The data store itself is outside the budget.
+Probe instrumentation and change-site profiling keep their original guards.
+The option has no effect on a dense Stage 1.
 
 ## CPU and model policy
 

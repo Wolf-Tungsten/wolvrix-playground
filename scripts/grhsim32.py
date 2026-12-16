@@ -438,6 +438,9 @@ class Pipeline:
         self._frontend_ran_whole_graph_dce = False
         self.pgo_calibrate = bool(getattr(args, 'pgo_calibrate', None) or False)
         self.pgo_global_repartition = bool(getattr(args, 'pgo_global_repartition', None) or False)
+        self.pgo_stage2_sparse_commit = bool(getattr(args, 'pgo_stage2_sparse_commit', False))
+        if self.pgo_stage2_sparse_commit and not self.pgo_calibrate:
+            raise ValueError('--pgo-stage2-sparse-commit requires --pgo-calibrate')
         self.pgo_feedback_refine = bool(getattr(args, 'pgo_feedback_refine', False))
         if self.pgo_feedback_refine and not (self.performance and self.pgo_global_repartition and
                                              self.postcut_local_refine and self.postcut_fused_barrier):
@@ -1509,6 +1512,10 @@ class Pipeline:
             cand_prof = self.pgo_profile if (self.pgo_profile is not None and self.pgo_profile.is_file()) else (self.out / 'pgo/pgo_profile.bin')
             if cand_prof.is_file() and not self.env.get('WOLVRIX_GRHSIM_PGO_PROFILE_PATH'):
                 replay_env = dict(self.env, WOLVRIX_GRHSIM_PGO_PROFILE_PATH=str(cand_prof.resolve()))
+        # Keep the static prior and probe on the same commit representation.
+        # Only change the lowering after calibration, including feedback replays.
+        if self.pgo_stage2_sparse_commit and not emit_pgo_probe_hooks:
+            replay_env = dict(replay_env, WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY='1')
         if replay_env is not self.env:
             self.run_command(replay, stage / 'replay.log', env=replay_env)
         else:
@@ -2132,6 +2139,8 @@ class Pipeline:
             raise ValueError('rebuild with the selected --pgo-calibrate mode')
         if bool(built_config.get('pgo_global_repartition', False)) != self.pgo_global_repartition:
             raise ValueError('rebuild with the selected --pgo-global-repartition mode')
+        if bool(built_config.get('pgo_stage2_sparse_commit', False)) != self.pgo_stage2_sparse_commit:
+            raise ValueError('rebuild with the selected --pgo-stage2-sparse-commit mode')
         built_options = built_config.get('config', {}).get('options', {})
         if built_options != self.config.get('options', {}):
             raise ValueError('rebuild with the selected emitter/runtime model options')
@@ -2177,6 +2186,7 @@ class Pipeline:
                                                   pgo_stable_solve=self.pgo_stable_solve,
                                                   pgo_parallel_solve=self.pgo_parallel_solve,
                                                   pgo_feedback_refine=self.pgo_feedback_refine,
+                                                  pgo_stage2_sparse_commit=self.pgo_stage2_sparse_commit,
                                                   pgo_p2_seeds=self.pgo_p2_seeds if self.pgo_global_repartition else None,
                                                   pgo_warmup_cycles=self.pgo_warmup_cycles if self.pgo_calibrate else None,
                                                   pgo_sample_cycles=self.pgo_sample_cycles if self.pgo_calibrate else None,
@@ -2392,6 +2402,8 @@ def main():
                         help='use single-eval-per-cycle fused posedge execution on latch-free/negedge-free RepCut partitions')
     parser.add_argument('--sparse-commit-dirty', action=argparse.BooleanOptionalAction, default=None,
                         help='gate single-writer scalar register commits on compact 64-bit dirty/enable bitmasks')
+    parser.add_argument('--pgo-stage2-sparse-commit', action=argparse.BooleanOptionalAction,
+                        help='enable sparse dirty commits after PGO calibration, leaving the graph and probe settings intact')
     parser.add_argument('--postcut-model-np1b', action=argparse.BooleanOptionalAction, default=None,
                         help='use experimental Route-I (N-P1b) static post-cut cost model')
     parser.add_argument('--repcut-emit-jobs', type=int, default=None,
@@ -2499,6 +2511,7 @@ def main():
                               pgo_stable_solve=pipeline.pgo_stable_solve,
                               pgo_parallel_solve=pipeline.pgo_parallel_solve,
                               pgo_feedback_refine=pipeline.pgo_feedback_refine,
+                              pgo_stage2_sparse_commit=pipeline.pgo_stage2_sparse_commit,
                               pgo_p2_seeds=pipeline.pgo_p2_seeds if pipeline.pgo_global_repartition else None,
                               pgo_warmup_cycles=pipeline.pgo_warmup_cycles if pipeline.pgo_calibrate else None,
                               pgo_sample_cycles=pipeline.pgo_sample_cycles if pipeline.pgo_calibrate else None,
