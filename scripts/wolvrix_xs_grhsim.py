@@ -210,6 +210,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="copy budget as a fraction of the pre-duplication graph operation count")
     parser.add_argument("--event-staged-dispatch", choices=("switch", "straight", "gsim-byte"),
                         help="event-staged activity-word dispatch (default: switch)")
+    parser.add_argument("--event-staged-gsim-byte-node-budget", type=int, default=argparse.SUPPRESS,
+                        help="node body byte budget for gsim-byte dispatch")
+    parser.add_argument("--event-staged-gsim-byte-batch-budget", type=int, default=argparse.SUPPRESS,
+                        help="batch byte budget for gsim-byte dispatch")
     parser.add_argument("--event-staged-round-continuation", choices=("legacy", "precise"),
                         help="event-staged continuation rule (default: legacy)")
     parser.add_argument("--event-staged-dynamic-counts", action="store_true",
@@ -250,13 +254,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         args.roundtrip_verify = args.simulation_model != "event-staged"
     if args.simulation_model == "single-clock" and not (args.sources_manifest or args.resume_from_flat_grh):
         parser.error("single-clock execution requires FIRRTL input")
+    byte_budgets = ("event_staged_gsim_byte_node_budget", "event_staged_gsim_byte_batch_budget")
+    if any(hasattr(args, name) for name in byte_budgets) and (
+            args.simulation_model != "event-staged" or args.event_staged_dispatch != "gsim-byte"):
+        parser.error("Byte budgets require --simulation-model=event-staged and --event-staged-dispatch=gsim-byte")
     if args.simulation_model == "event-staged":
         if args.emit_waveform:
             parser.error("--emit-waveform requires event or single-clock")
         if args.dump_pre_simplify_json or args.dump_post_conversion_json or args.dump_pre_partition_json:
             parser.error("Legacy pass checkpoint dump switches require event or single-clock")
         for name in ("event_staged_max_function_ops", "event_staged_max_tu_functions",
-                     "event_staged_segment_max_ops"):
+                     "event_staged_segment_max_ops", *byte_budgets):
             if hasattr(args, name) and not 1 <= getattr(args, name) <= 2147483647:
                 parser.error(f"--{name.replace('_', '-')} must be a positive int32")
         if getattr(args, "event_staged_fixed_cost", 0) < 0:
@@ -444,6 +452,8 @@ def run_event_staged(args) -> int:
         split_activity_min_members=args.event_staged_split_activity_min_members,
         duplicate_epsilon=args.event_staged_duplicate_epsilon,
         dispatch=args.event_staged_dispatch,
+        gsim_byte_node_budget=getattr(args, "event_staged_gsim_byte_node_budget", None),
+        gsim_byte_batch_budget=getattr(args, "event_staged_gsim_byte_batch_budget", None),
         round_continuation=args.event_staged_round_continuation,
         max_function_ops=getattr(args, "event_staged_max_function_ops", 64),
         max_tu_functions=getattr(args, "event_staged_max_tu_functions", 32),

@@ -35,7 +35,9 @@ GRHSIM_FROZEN_EVENT_BASELINE ?=
 GRHSIM_RULES_CHECK ?= 1
 GRHSIM_EMIT_SKIP_BUILD ?= 0
 GRHSIM_EMIT_BUILD_DEP = $(if $(filter 1,$(GRHSIM_EMIT_SKIP_BUILD)),,build_grhsim_emit_tools)
-GRHSIM_EVENT_ENTRY_DISPATCH = $(if $(strip $(GRHSIM_PARTITION_DISPATCH)),--event-staged-dispatch "$(GRHSIM_PARTITION_DISPATCH)")
+GRHSIM_EVENT_ENTRY_DISPATCH = $(if $(strip $(GRHSIM_PARTITION_DISPATCH)),--event-staged-dispatch "$(GRHSIM_PARTITION_DISPATCH)") \
+	$(if $(filter gsim-byte,$(GRHSIM_PARTITION_DISPATCH)),--event-staged-gsim-byte-node-budget "$(GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET)" \
+		--event-staged-gsim-byte-batch-budget "$(GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET)")
 GRHSIM_GENERATION_SWITCHES = \
 	$(if $(strip $(GRHSIM_PARTITION_INLINE_LIMITS)),--$(1)inline-limits "$(GRHSIM_PARTITION_INLINE_LIMITS)") \
 	$(if $(strip $(GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS)),--$(1)activity-word-registers "$(GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS)") \
