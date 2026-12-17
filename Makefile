@@ -2,6 +2,14 @@ SHELL := /bin/bash
 REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
 FST_ROI_DISCOVERY_GOALS := build_fst_roi_discovery test_fst_roi_discovery clean_fst_roi_discovery
+GRHSIM32_P22D_GOALS := xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d \
+	xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf \
+	xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build \
+	run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d \
+	run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf \
+	xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan \
+	xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan
+GRHSIM32_WALLJ_GOALS := $(subst _p22d,_wallj,$(GRHSIM32_P22D_GOALS))
 GRHSIM32_GOALS := xs_wolf_grhsim_repcut_emu xs_grhsim build_xs_repcut_grhsim \
 	run_xs_wolf_grhsim_repcut_emu run_xs_repcut_grhsim \
 	xs_wolf_grhsim_repcut_plan grhsim32_plan xs_wolf_grhsim_repcut_critical_path xs_grhsim_critical_path \
@@ -17,13 +25,7 @@ GRHSIM32_GOALS := xs_wolf_grhsim_repcut_emu xs_grhsim build_xs_repcut_grhsim \
 	xs_wolf_grhsim_repcut_g2f_perf_plan grhsim32_g2f_perf_plan \
 	xs_grhsim_route_i xs_grhsim_route_i_perf xs_grhsim_route_i_build \
 	grhsim32_route_i_plan grhsim32_route_i_perf_plan \
-	xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d \
-	xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf \
-	xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build \
-	run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d \
-	run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf \
-	xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan \
-	xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan
+	$(GRHSIM32_P22D_GOALS) $(GRHSIM32_WALLJ_GOALS)
 ifneq ($(filter $(FST_ROI_DISCOVERY_GOALS) $(GRHSIM32_GOALS),$(MAKECMDGOALS)),)
 SKIP_WOLF_ENV_CHECK := 1
 endif
@@ -361,6 +363,29 @@ XS_P22D_PERF_ARGS ?= $(XS_P22D_ARGS)
 XS_GRHSIM32_P22D_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-p22d
 XS_GRHSIM32_P22D_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-p22d-perf
 
+# wallJ adds the accepted emitter settings to P22d's two-stage PGO pipeline.
+# Only probe and clean timing runs use the runtime CPUs during a build.
+XS_WALLJ_LLVM_BIN ?= $(realpath $(REPO_ROOT)/../LLVM-23.1.7-fix-Linux-X64/bin)
+XS_WALLJ_JOBS ?= 128
+XS_WALLJ_EMIT_JOBS ?= 64
+XS_WALLJ_OBJCACHE ?=
+XS_WALLJ_RUNTIME_CPUS ?= 96-127
+XS_WALLJ_PIPELINE_FLAGS ?= --jobs $(XS_WALLJ_JOBS) --pgo-runtime-cpus $(XS_WALLJ_RUNTIME_CPUS) \
+	--codepages auto --whole-graph-dce --repcut-cut-registered-memory-reads \
+	--ccx-groups 4 --repcut-bitmask-boundary --pgo-parallel-solve \
+	--tzcnt-compute-dispatch --pgo-cold-split \
+	--no-sparse-commit-dirty --pgo-stage2-sparse-commit --pgo-stage2-keep-cmov \
+	--model-option WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES=2 \
+	--model-option WOLVRIX_REPCUT_PROPAGATE_COPIES=1 \
+	--model-option WOLVRIX_REPCUT_PRODUCER_ORDER=1 \
+	--model-option WOLVRIX_GRHSIM_FACTOR_REDUCTION_PRODUCTS=1 \
+	--model-option WOLVRIX_GRHSIM_PACKED_WORD_SLICES=1 \
+	--model-option WOLVRIX_REPCUT_RETAIN_BROADCAST=1
+XS_WALLJ_ARGS ?=
+XS_WALLJ_PERF_ARGS ?= $(XS_WALLJ_ARGS)
+XS_GRHSIM32_WALLJ_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-wallj
+XS_GRHSIM32_WALLJ_PERF_OUTPUT ?= $(BUILD_DIR)/xs/grhsim32-wallj-perf
+
 XS_DIFFTEST_GEN_DIR ?= $(XS_ROOT)/build/generated-src
 XS_DIFFTEST_GEN_DIR_ABS := $(abspath $(XS_DIFFTEST_GEN_DIR))
 XS_WOLF_INCLUDE_DIRS ?= $(XS_RTL_DIR_ABS) $(XS_VSRC_DIR_ABS) $(XS_DIFFTEST_GEN_DIR_ABS)
@@ -389,25 +414,7 @@ HDLBITS_GRHSIM_DUTS := $(sort $(patsubst grhtb_%,%,$(basename $(notdir $(HDLBITS
 .PHONY: all build init_submodule check_id build_fst_roi_discovery test_fst_roi_discovery clean_fst_roi_discovery run_hdlbits_test run_all_hdlbits_tests run_c910_test run_c910_ref_test \
 	run_hdlbits_grhsim run_all_hdlbits_grhsim_tests xs_rtl xs_gsim_rtl xs_wolf_filelist xs_wolf_emit xs_wolf_hier_json xs_wolf_grhsim_emit xs_ref_emu xs_gsim_emu xs_wolf_emu xs_wolf_grhsim_emu run_xs_json_test \
 	run_xs_repcut run_xs_repcut_partitioned_smoke build_xs_repcut_verilator run_xs_repcut_verilator xs_diff_clean run_xs_ref_emu run_xs_gsim_emu run_xs_wolf_emu run_xs_wolf_grhsim_emu run_xs_diff \
-	build_xs_repcut_grhsim build_xs_repcut_grhsim_legacy run_xs_repcut_grhsim run_xs_repcut_grhsim_legacy build_xs_repcut_sim run_xs_repcut_sim \
-	xs_wolf_grhsim_repcut_emu xs_grhsim xs_wolf_grhsim_repcut_plan grhsim32_plan xs_wolf_grhsim_repcut_critical_path xs_grhsim_critical_path \
-	xs_wolf_grhsim_repcut_perf_emu xs_grhsim_perf build_xs_repcut_grhsim_perf run_xs_wolf_grhsim_repcut_perf_emu run_xs_repcut_grhsim_perf xs_wolf_grhsim_repcut_perf_plan grhsim32_perf_plan \
-	xs_wolf_grhsim_repcut_g2f_emu xs_grhsim_g2f build_xs_repcut_grhsim_g2f \
-	xs_wolf_grhsim_repcut_g2f_perf_emu xs_grhsim_g2f_perf build_xs_repcut_grhsim_g2f_perf \
-	xs_wolf_grhsim_repcut_g2f_build_only xs_grhsim_g2f_build \
-	run_xs_wolf_grhsim_repcut_g2f_emu run_xs_grhsim_g2f run_xs_repcut_grhsim_g2f \
-	run_xs_wolf_grhsim_repcut_g2f_perf_emu run_xs_grhsim_g2f_perf run_xs_repcut_grhsim_g2f_perf \
-	xs_wolf_grhsim_repcut_g2f_plan grhsim32_g2f_plan \
-	xs_wolf_grhsim_repcut_g2f_perf_plan grhsim32_g2f_perf_plan \
-	xs_grhsim_route_i xs_grhsim_route_i_perf xs_grhsim_route_i_build \
-	grhsim32_route_i_plan grhsim32_route_i_perf_plan \
-	xs_wolf_grhsim_repcut_p22d_emu xs_grhsim_p22d build_xs_repcut_grhsim_p22d \
-	xs_wolf_grhsim_repcut_p22d_perf_emu xs_grhsim_p22d_perf build_xs_repcut_grhsim_p22d_perf \
-	xs_wolf_grhsim_repcut_p22d_build_only xs_grhsim_p22d_build \
-	run_xs_wolf_grhsim_repcut_p22d_emu run_xs_grhsim_p22d run_xs_repcut_grhsim_p22d \
-	run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_grhsim_p22d_perf \
-	xs_wolf_grhsim_repcut_p22d_plan grhsim32_p22d_plan \
-	xs_wolf_grhsim_repcut_p22d_perf_plan grhsim32_p22d_perf_plan \
+	$(GRHSIM32_GOALS) build_xs_repcut_grhsim_legacy run_xs_repcut_grhsim_legacy build_xs_repcut_sim run_xs_repcut_sim \
 	xs_no0076_stats clean
 
 all: build
@@ -1175,6 +1182,16 @@ run_xs_wolf_grhsim_repcut_p22d_perf_emu run_xs_grhsim_p22d_perf run_xs_repcut_gr
 		XS_DIFF_RAT_MODEL="$(XS_P22D_DIFF_RAT_MODEL)" \
 		XS_GRHSIM32_PERF_OUTPUT="$(XS_GRHSIM32_P22D_PERF_OUTPUT)" \
 		XS_GRHSIM32_PERF_ARGS="$(XS_P22D_PIPELINE_FLAGS) $(XS_P22D_PERF_ARGS)"
+
+$(GRHSIM32_WALLJ_GOALS):
+	@$(MAKE) --no-print-directory $(subst _wallj,_p22d,$@) \
+		$(if $(and $(XS_WALLJ_LLVM_BIN),$(filter file,$(origin CC))),CC="$(XS_WALLJ_LLVM_BIN)/clang") \
+		$(if $(and $(XS_WALLJ_LLVM_BIN),$(filter file,$(origin CXX))),CXX="$(XS_WALLJ_LLVM_BIN)/clang++") \
+		XS_P22D_EMIT_JOBS="$(XS_WALLJ_EMIT_JOBS)" XS_P22D_OBJCACHE="$(XS_WALLJ_OBJCACHE)" \
+		XS_GRHSIM32_P22D_OUTPUT="$(XS_GRHSIM32_WALLJ_OUTPUT)" \
+		XS_GRHSIM32_P22D_PERF_OUTPUT="$(XS_GRHSIM32_WALLJ_PERF_OUTPUT)" \
+		XS_P22D_ARGS="$(XS_WALLJ_PIPELINE_FLAGS) $(XS_WALLJ_ARGS)" \
+		XS_P22D_PERF_ARGS="$(XS_WALLJ_PIPELINE_FLAGS) --runtime-cpus $(XS_WALLJ_RUNTIME_CPUS) --measure-cycles 200000 $(XS_WALLJ_PERF_ARGS)"
 
 build_xs_repcut_grhsim_legacy:
 	@if [ "$(XS_WAVEFORM)" != "0" ] || [ "$(XS_WAVEFORM_FULL)" != "0" ] || [ "$(WOLVRIX_GRHSIM_WAVEFORM)" != "0" ]; then \

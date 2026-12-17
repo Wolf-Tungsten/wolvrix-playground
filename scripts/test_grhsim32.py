@@ -282,6 +282,93 @@ class CleanFlowTests(unittest.TestCase):
             self.assertEqual(env['WOLVI_REPCUT_PIN_THREADS'], '0')
             self.assertEqual(result['parts'], [])
 
+    def test_explicit_pgo_runtime_mask_does_not_pin_build_or_smoke(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.pgo_calibrate = args.postcut_refine = True
+            args.pgo_runtime_cpus = '96-127'
+            args.measure_cycles = 200000
+            args.image.touch()
+            args.pgo_from_stage = root / 'stage1'
+            clean = args.pgo_from_stage / 'harness/grhsim-compile/emu'
+            clean.parent.mkdir(parents=True)
+            clean.touch()
+            pipe = flow.Pipeline(args)
+            calls = []
+
+            def run(cmd, log, env):
+                calls.append((cmd, env))
+                log.write_text('Difftest enabled\nEXCEEDING CYCLE/INSTR LIMIT\n'
+                               'Host time spent: 1234ms\n[runtime-config] {"lanes":32}\n')
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(pipe, 'run_command', side_effect=run))
+                probe = 'grhsim32_pgo_probe.'
+                stack.enter_context(patch(probe + 'build_pgo_probe_stage',
+                                          return_value=dict(emu=root / 'probe', manifest={})))
+                stack.enter_context(patch(probe + 'parse_part_timing_from_jsonl_or_log', return_value=[]))
+                stack.enter_context(patch(probe + 'subtract_part_timings', return_value=[]))
+                stack.enter_context(patch(probe + 'merge_raw_counts_to_pgo_profile', return_value={}))
+                self.assertFalse(pipe.pin_build)
+                pipe.collect_pgo_profile(root / 'labels')
+                self.assertEqual([cmd[-1] for cmd, _ in calls], ['100000', '100000', '16000'])
+                for cmd, env in calls:
+                    self.assertEqual(cmd[:3], ['taskset', '-c', ','.join(map(str, range(96, 128)))])
+                    self.assertEqual(env['WOLVI_REPCUT_PIN_THREADS'], '1')
+                calls.clear()
+                pipe.functional_smoke(root / 'initial', root / 'smoke')
+                smoke, smoke_env = calls.pop()
+                self.assertNotIn('taskset', smoke)
+                self.assertEqual(smoke[-1], '100')
+                self.assertEqual(smoke_env['WOLVI_REPCUT_PIN_THREADS'], '0')
+                args.performance = True
+                pipe = flow.Pipeline(args)
+                stack.enter_context(patch.object(pipe, 'run_command', side_effect=run))
+                pipe.measure(root / 'initial', root / 'runs', repeats=1)
+                run_cmd, run_env = calls.pop()
+                self.assertEqual(run_cmd[:3], ['taskset', '-c', args.runtime_cpus])
+                self.assertEqual(run_cmd[-1], '200000')
+                self.assertEqual(run_env['WOLVI_REPCUT_PIN_THREADS'], '1')
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn('taskset', calls[0][0])
+                self.assertEqual(calls[0][1]['WOLVI_REPCUT_PIN_THREADS'], '0')
+                probe_cmd, _ = pipe._runtime_command(clean, 100000, pgo=True)
+                self.assertEqual(probe_cmd[:3], ['taskset', '-c', ','.join(map(str, range(96, 128)))])
+            args.pgo_runtime_cpus = '96-126'
+            with self.assertRaisesRegex(ValueError, '32 distinct CPUs'):
+                flow.Pipeline(args)
+
+    def test_explicit_pgo_runtime_mask_leaves_solver_on_build_cpu_pool(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = arguments(root)
+            args.performance = True
+            args.pgo_calibrate = args.pgo_global_repartition = True
+            args.postcut_refine = args.postcut_fused_barrier = True
+            args.repcut_receiver_pull = args.repcut_bitmask_boundary = True
+            args.pgo_parallel_solve = True
+            args.pgo_runtime_cpus = '96-127'
+            pipe = flow.Pipeline(args)
+            reduced = root / 'sample.hgr'
+            reduced.write_text('dummy')
+            pipe.solver = pipe.solver_config = reduced
+            commands = []
+
+            def run(command, log):
+                commands.append(command)
+                folder = Path(command[command.index('--partition-output-folder') + 1])
+                (folder / 'candidate.KaHyPar').write_text(''.join(f'{i}\n' for i in range(32)))
+
+            with patch.object(pipe, 'run_command', side_effect=run):
+                rows = pipe._solve_candidates(reduced, dict(nodes=32, isolated=[]),
+                                              [[0, 1], [2, 3]], root / 'solves')
+            self.assertTrue(all(row['status'] == 'pass' for row in rows))
+            self.assertEqual(len(commands), 2)
+            self.assertTrue(all(command[0] == reduced and 'taskset' not in command
+                                for command in commands))
+            self.assertIsNone(flow.read(root / 'solves/solver-timing.json')['pinned_cpus'])
+
     def test_failed_automatic_candidate_keeps_functional_initial_emu(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
@@ -1278,6 +1365,62 @@ class CleanFlowTests(unittest.TestCase):
         unmasked = plan('--no-repcut-bitmask-boundary')
         self.assertFalse(unmasked['pgo_parallel_solve'])
         self.assertEqual(unmasked['config']['options']['WOLVRIX_REPCUT_BITMASK_BOUNDARY'], '0')
+
+    def test_wallj_make_targets_encode_two_stage_build_and_separate_runtime_masks(self):
+        def make(*args):
+            return subprocess.check_output(
+                ['make', '--no-print-directory', *args, 'WOLF_ENV_SOURCED=', 'ENV_FILE=/absent'],
+                cwd=flow.ROOT, text=True)
+
+        base = json.loads(make('grhsim32_p22d_perf_plan'))
+        functional = json.loads(make('grhsim32_wallj_plan'))
+        wallj = json.loads(make('xs_wolf_grhsim_repcut_wallj_perf_plan'))
+        self.assertFalse(functional['performance'])
+        self.assertIsNone(functional['runtime_cpus'])
+        self.assertTrue(base['pin_build'])
+        self.assertEqual(base['measure_cycles'], 100000)
+        self.assertEqual(wallj['runtime_cpus'], list(range(96, 128)))
+        self.assertEqual(wallj['measure_cycles'], 200000)
+        self.assertEqual(functional['config'], wallj['config'])
+        for target in (functional, wallj):
+            self.assertFalse(target['pin_build'] or target['pgo_feedback_refine'])
+            self.assertEqual(target['pgo_runtime_cpus'], list(range(96, 128)))
+            self.assertIsNone(target['objcache'])
+            self.assertEqual(target['jobs'], 128)
+            self.assertEqual(target['ccx_groups'], 4)
+            for key in ('pgo_p2_seeds', 'pgo_sample_cycles', 'pgo_warmup_cycles', 'pgo_buckets',
+                        'pgo_extra_images', 'bpu_model', 'rob_wb_meta_model', 'diff_rat_model'):
+                self.assertEqual(target[key], base[key], key)
+            for key in ('whole_graph_dce', 'pgo_parallel_solve', 'pgo_stage2_sparse_commit',
+                        'pgo_stage2_keep_cmov'):
+                self.assertTrue(target[key], key)
+        expected = dict(base['config']['options'], WOLVRIX_REPCUT_EMIT_JOBS='64',
+                        WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS='1',
+                        WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH='1', WOLVRIX_GRHSIM_PGO_COLD_SPLIT='1',
+                        WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY='0', WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES='2',
+                        WOLVRIX_REPCUT_PROPAGATE_COPIES='1', WOLVRIX_REPCUT_PRODUCER_ORDER='1',
+                        WOLVRIX_GRHSIM_FACTOR_REDUCTION_PRODUCTS='1', WOLVRIX_GRHSIM_PACKED_WORD_SLICES='1',
+                        WOLVRIX_REPCUT_RETAIN_BROADCAST='1')
+        self.assertEqual(wallj['config']['options'], expected)
+        self.assertTrue(functional['output'].endswith('/build/xs/grhsim32-wallj'))
+        self.assertTrue(wallj['output'].endswith('/build/xs/grhsim32-wallj-perf'))
+        build = make('-n', 'xs_grhsim_wallj_build')
+        self.assertIn('--build-only', build)
+        self.assertIn('--clean --performance', build)
+        run = make('-n', 'run_xs_grhsim_wallj_perf')
+        self.assertIn('--run-only', run)
+        self.assertNotIn('--clean', run)
+        functional_run = make('-n', 'run_xs_grhsim_wallj')
+        self.assertIn('run_xs_wolf_grhsim_repcut_emu', functional_run)
+        self.assertIn('grhsim32-wallj"', functional_run)
+        self.assertNotIn('--performance', functional_run)
+        override = json.loads(make('grhsim32_wallj_perf_plan', 'XS_WALLJ_RUNTIME_CPUS=0-31',
+                                   'XS_WALLJ_PERF_ARGS=--build-only --measure-cycles 12345',
+                                   'XS_GRHSIM32_WALLJ_PERF_OUTPUT=build/custom'))
+        self.assertEqual(override['pgo_runtime_cpus'], list(range(32)))
+        self.assertEqual(override['measure_cycles'], 12345)
+        self.assertTrue(override['build_only'])
+        self.assertTrue(override['output'].endswith('/build/custom'))
 
     def test_parallel_pgo_default_respects_model_options_and_replay_inputs(self):
         with tempfile.TemporaryDirectory() as temp:

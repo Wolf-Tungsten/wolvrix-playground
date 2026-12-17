@@ -38,6 +38,52 @@ not silently reuse that older RTL. This needs the JDK / Scala / mill prerequisit
 [XiangShan's README](../testcase/xiangshan/README.md). The selected XiangShan
 submodule supplies the CoreMark image and NEMU shared library used at the end.
 
+## wallJ Make targets
+
+The wallJ targets reuse P22d's C++ models and two-stage PGO. They add whole-graph
+DCE, registered-memory cuts, parallel solving and the [wallJ code generation
+options](../tools/grhsim32/parallel-solve.md#optional-compute-optimizations).
+Run the following targets from the repository root on `node030`.
+
+| Purpose | Make target | Short name |
+|---|---|---|
+| Preview a functional build | `xs_wolf_grhsim_repcut_wallj_plan` | `grhsim32_wallj_plan` |
+| Build and smoke-test | `xs_wolf_grhsim_repcut_wallj_emu` | `xs_grhsim_wallj` |
+| Repeat the smoke test | `run_xs_wolf_grhsim_repcut_wallj_emu` | `run_xs_grhsim_wallj` |
+| Preview a performance build | `xs_wolf_grhsim_repcut_wallj_perf_plan` | `grhsim32_wallj_perf_plan` |
+| Build a performance binary and smoke-test it | `xs_wolf_grhsim_repcut_wallj_build_only` | `xs_grhsim_wallj_build` |
+| Measure the existing performance binary | `run_xs_wolf_grhsim_repcut_wallj_perf_emu` | `run_xs_grhsim_wallj_perf` |
+| Rebuild and measure | `xs_wolf_grhsim_repcut_wallj_perf_emu` | `xs_grhsim_wallj_perf` |
+
+To build once and measure later, run these commands in order.
+
+```bash
+make grhsim32_wallj_perf_plan XS_WALLJ_PERF_ARGS=--build-only
+make xs_grhsim_wallj_build
+make run_xs_grhsim_wallj_perf
+```
+
+Builds clean their output directory. The functional and performance directories
+default to `build/xs/grhsim32-wallj` and `build/xs/grhsim32-wallj-perf`. Override
+them with `XS_GRHSIM32_WALLJ_OUTPUT` and `XS_GRHSIM32_WALLJ_PERF_OUTPUT`.
+The `run_` targets reuse the matching binary. The performance target runs
+CoreMark eight times for 200,000 cycles each with NEMU DiffTest. It reports a
+single workload separately from the [three-arm acceptance experiment](../pdocs/xs_grhsim32_opt/TNO0066_wall_j_reproduction_20261217.md).
+
+* Compilation, solver candidates and the 100-cycle smoke test inherit the
+  caller's CPU pool. Only the instrumented probes and clean timing runs use
+  `--pgo-runtime-cpus` during the build. Performance samples use `--runtime-cpus`.
+  `XS_WALLJ_RUNTIME_CPUS` defaults to `96-127` for both masks. Set it to 32
+  available logical CPUs when porting the target.
+* `XS_WALLJ_LLVM_BIN` defaults to the sibling `../LLVM-23.1.7-fix-Linux-X64/bin`
+  when present. Explicit `CC`, `CXX` and `BPU_CLANGXX` take precedence.
+  Native tools use the host compiler. Model compilation requires x86-64 Clang
+  with support for the Stage 2 conditional-move option.
+* `XS_WALLJ_JOBS` defaults to 128, `XS_WALLJ_EMIT_JOBS` to 64 and
+  `XS_WALLJ_OBJCACHE` to empty. Append driver flags with `XS_WALLJ_ARGS`
+  or `XS_WALLJ_PERF_ARGS`. For example, `XS_WALLJ_PERF_ARGS="--measure-cycles 100000"`
+  changes the sample length independently of the 16k warm-up and 84k PGO window.
+
 ## Experimental ROB writeback metadata
 
 `XS_ROB_WB_META_MODEL` selects how the single-core DefaultConfig simulator

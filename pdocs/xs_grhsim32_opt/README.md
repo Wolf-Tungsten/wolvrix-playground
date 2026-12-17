@@ -1,6 +1,6 @@
 # XiangShan 32 分区 GrhSIM 协同加速记录（`xs_grhsim32_opt`）
 
-本目录记录 XiangShan 单核 `DefaultConfig` 的 CModel、分区、代码生成和 32 线程运行时优化。**更新到 2026-12-17，当前有完整验收数据的版本为 wallJ**，外层 `05af729`、Wolvrix `68d06ef`。性能组合需要显式传参。
+本目录记录 XiangShan 单核 `DefaultConfig` 的 CModel、分区、代码生成和 32 线程运行时优化。**更新到 2026-12-17，当前有完整验收数据的版本为 wallJ**，外层 `05af729`、Wolvrix `68d06ef`。在 node030 上用 `make xs_grhsim_wallj_build` 构建性能产物，再用 `make run_xs_grhsim_wallj_perf` 计时。
 
 [wallJ 结果与构建开销](./TNO0064_wall_j_acceptance_20261217.md) · [离线交互图](./data/TNO0064_wall_j_profile.html) · [逐拍瓶颈](./TNO0065_wall_j_critical_path_20261217.md) · [复现命令与离线复算](./TNO0066_wall_j_reproduction_20261217.md) · [样本来源](./data/TNO0066_sources.csv) · [归档规则](./RULES.md)
 
@@ -99,7 +99,7 @@ Route H 在 node031 运行。Route I、J1–J3 有部分组切换过核集，详
 
 ## 二、时间顺序实验记录总索引（`TNO0001` – `TNO0066`）
 
-旧表中的“默认启用”指当时的 G2f 实验入口。通用 `make xs_grhsim` 默认走纯 RTL 功能检查。新建 P22d 性能配置在相应条件下默认并行求解，wallJ 的六项附加开关仍需显式启用，见 [TNO0066](./TNO0066_wall_j_reproduction_20261217.md)。
+旧表中的“默认启用”指当时的 G2f 实验入口。通用 `make xs_grhsim` 默认走纯 RTL 功能检查。新建 P22d 性能配置在相应条件下默认并行求解。[wallJ 专用入口](../../docs/grhsim32.md#wallj-make-targets) 已包含 [TNO0066](./TNO0066_wall_j_reproduction_20261217.md) 所列的六项附加开关。
 
 ### 1. CModel 与 G2f
 

@@ -37,7 +37,7 @@ make grhsim32_p22d_perf_plan XS_P22D_OBJCACHE= XS_P22D_EMIT_JOBS=64 \
 ```
 
 To build, replace `grhsim32_p22d_perf_plan` with
-`xs_wolf_grhsim_repcut_p22d_perf_emu` and pass `XS_P22D_PERF_ARGS="$flags"`.
+`xs_wolf_grhsim_repcut_p22d_build_only` and pass `XS_P22D_PERF_ARGS="$flags"`.
 The build target supplies `--build-only` and runs the functional smoke test.
 Set `CXX`, `CC` and `BPU_CLANGXX` to the chosen toolchain before invoking make.
 The native tools and solver use the host compilers. Setup applies the patches
@@ -138,8 +138,9 @@ publishing the next epoch and skips clearing it on ordinary completion.
 The error and shutdown paths still clear it. Worker collection order,
 error priority and condition-variable signaling stay the same.
 
-All six options default to off. The two new model options leave PGO probe
-packages unchanged and add no profiling pass.
+All six options default to off in P22d. The [wallJ Make targets](../../docs/grhsim32.md#wallj-make-targets)
+enable them together. The two new model options leave PGO probe packages
+unchanged and add no profiling pass.
 
 ## CPU and model policy
 
@@ -148,7 +149,11 @@ packages unchanged and add no profiling pass.
   socket pool gives 8 groups of 24 physical cores and then 16 groups of 12.
   If there are at least as many candidates as physical cores, each gets
   one logical CPU, spreading across cores before using siblings.
-* `--runtime-cpus` sets the probe and emulator affinity. The two compilers
+* `--runtime-cpus` sets probe and emulator affinity in performance mode.
+  `--pgo-runtime-cpus` can set a separate 32-CPU mask for instrumented PGO
+  probes and clean calibration runs. With this option, compilation, solver
+  candidates and functional smoke inherit the build process CPU pool. The
+  final performance runs still use `--runtime-cpus`. The two compilers
   share `--jobs` when building a fresh Stage 1. The probe overlay can compile
   independently of the clean objects. Both finish before the probe archive
   is linked and sampling begins.

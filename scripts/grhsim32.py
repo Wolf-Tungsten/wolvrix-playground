@@ -593,14 +593,30 @@ class Pipeline:
         self.out = (args.output or ROOT / 'build/xs' / default_out).resolve()
         self.jobs = args.jobs or len(os.sched_getaffinity(0))
         self.cpus = sorted(os.sched_getaffinity(0))
+        self.measure_cycles = getattr(args, 'measure_cycles', 100000)
+        if self.measure_cycles < 1:
+            raise ValueError('--measure-cycles must be positive')
         if self.performance:
             self.runtime = cpu_list(args.runtime_cpus) if args.runtime_cpus else runtime_cpus(self.cpus)
             if len(self.runtime) != 32:
                 raise ValueError('runtime CPUs must name 32 distinct CPUs')
         else:
             self.runtime = None
+        # An explicit probe mask leaves the build pool and functional smoke
+        # inherited, including in a performance build. Keep legacy placement
+        # for callers that only specify --runtime-cpus.
+        probe_mask = getattr(args, 'pgo_runtime_cpus', None)
+        self.pin_build = self.performance and probe_mask is None
+        self.pgo_runtime = self.runtime if self.pgo_calibrate else None
+        if probe_mask is not None:
+            if not self.pgo_calibrate:
+                raise ValueError('--pgo-runtime-cpus requires --pgo-calibrate')
+            self.pgo_runtime = cpu_list(probe_mask)
+            if len(self.pgo_runtime) != 32:
+                raise ValueError('PGO runtime CPUs must name 32 distinct CPUs')
         self.aslr_off = False
         self.numa = None
+        self.pgo_numa = None
         self.cxx = compiler()
         self.bpu_cxx = os.environ.get('BPU_CLANGXX') or self.cxx
         self.cc = shutil.which(os.environ.get('CC', '')) or shutil.which('clang') or shutil.which('gcc')
@@ -652,10 +668,12 @@ class Pipeline:
             mode = '--pgo-parallel-solve' if self.pgo_parallel_solve else '--pgo-stable-solve'
             raise ValueError(f'{mode} requires bucketed PGO and bitmask boundaries')
 
-    def _runtime_env(self, timing_path=None, trace=None):
+    def _runtime_env(self, timing_path=None, trace=None, *, managed=None):
+        if managed is None:
+            managed = self.performance
         env = dict(self.env, XS_EMU_THREADS='32',
-                   WOLVI_REPCUT_PIN_THREADS='1' if self.performance else '0')
-        if self.performance:
+                   WOLVI_REPCUT_PIN_THREADS='1' if managed else '0')
+        if managed:
             preload = str(self.build / 'libgrhsim32_collapse_retry.so') + ':' + str(
                 self.build / 'libgrhsim32_codepage.so')
             env.update(LD_PRELOAD=preload,
@@ -668,28 +686,32 @@ class Pipeline:
             env['REPCUT_CYCLE_TRACE_FILE'] = str(trace)
         return env
 
-    def _runtime_prefix(self):
-        if not self.performance:
+    def _runtime_prefix(self, cpus, numa):
+        if cpus is None:
             return []
         command = []
         if self.aslr_off:
             command += ['setarch', platform.machine(), '-R']
-        if self.numa is not None and shutil.which('numactl'):
-            command = ['numactl', f'--preferred={self.numa}', *command]
-        command = ['taskset', '-c', ','.join(map(str, self.runtime)), *command]
+        if numa is not None and shutil.which('numactl'):
+            command = ['numactl', f'--preferred={numa}', *command]
+        command = ['taskset', '-c', ','.join(map(str, cpus)), *command]
         return command
 
-    def _runtime_command(self, binary, cycles, timing_path=None, trace=None, image=None):
-        env = self._runtime_env(timing_path=timing_path, trace=trace)
-        command = self._runtime_prefix()
-        if self.performance:
+    def _runtime_command(self, binary, cycles, timing_path=None, trace=None, image=None,
+                         *, pgo=False, inherited=False):
+        cpus, numa = (self.pgo_runtime, self.pgo_numa) if pgo else (self.runtime, self.numa)
+        if inherited:
+            cpus = None
+        env = self._runtime_env(timing_path=timing_path, trace=trace, managed=cpus is not None)
+        command = self._runtime_prefix(cpus, numa)
+        if cpus is not None:
             command += ['env', 'LD_PRELOAD=' + env['LD_PRELOAD'],
                         'REPCUT_CODEPAGE_MODE=' + env['REPCUT_CODEPAGE_MODE']]
         image_path = (Path(image) if image is not None else self.args.image).resolve()
         command += [
             str(binary), '-i', str(image_path), '--diff', str(self.args.nemu.resolve()),
             '-b', '0', '-e', '0', '-C', str(cycles)]
-        if self.performance:
+        if cpus is not None:
             # Keep preload/code-page variables after taskset/numactl/setarch;
             # the helpers themselves must run with the ordinary environment.
             env = dict(env)
@@ -915,7 +937,7 @@ class Pipeline:
             hit = labels is not None
             if not hit:
                 prefix = (['taskset', '-c', ','.join(map(str, groups[seed]))]
-                          if self.performance else [])
+                          if self.pin_build else [])
                 # Recalibration can reuse an output directory. Never publish
                 # a file from a previous invocation under a new cache key.
                 existing = reuse_folder and any(dest.glob('*.KaHyPar'))
@@ -956,7 +978,7 @@ class Pipeline:
             elapsed = time.monotonic() - batch_start
             save(folder / 'solver-timing.json',
                  dict(batch_s=elapsed, solver_span_s=span, intervals_s=intervals,
-                      threads=list(map(len, groups)), pinned_cpus=groups if self.performance else None))
+                      threads=list(map(len, groups)), pinned_cpus=groups if self.pin_build else None))
             print(f'[grhsim32] {folder.name} solver span {span:.2f}s '
                   f'({len(runs)}/{len(groups)} launched), batch {elapsed:.2f}s', flush=True)
         if cache:
@@ -1144,7 +1166,7 @@ class Pipeline:
         def capture(tag, cycles):
             timing = folder / f'clean_{tag}{suffix}.timing.jsonl'
             log = folder / f'clean_{tag}{suffix}.log'
-            cmd, env = self._runtime_command(emu, cycles, timing_path=timing, image=image)
+            cmd, env = self._runtime_command(emu, cycles, timing_path=timing, image=image, pgo=True)
             self.run_command(cmd, log, env=dict(env, XS_REPCUT_STEP_TIMING='1'))
             return parse_part_timing_from_jsonl_or_log(timing, log)
 
@@ -1244,7 +1266,8 @@ class Pipeline:
             suffix = '' if idx == 0 else f'_w{idx}_{slug}'
             raw_dump = pgo_dir / f'pgo_raw_counts{suffix}.bin'
             cmd, run_env = self._runtime_command(
-                built['emu'], total_cycles, timing_path=pgo_dir / f'probe{suffix}.timing.jsonl', image=img_path)
+                built['emu'], total_cycles, timing_path=pgo_dir / f'probe{suffix}.timing.jsonl',
+                image=img_path, pgo=True)
             run_env = dict(
                 run_env,
                 XS_REPCUT_STEP_TIMING='1',
@@ -1936,11 +1959,13 @@ class Pipeline:
                 shutil.copyfile(scratch_ar, package / 'libgrhsim_SimTop.a')
         self.harness(stage, jobs=jobs)
 
-    def simulate(self, stage, folder, name, cycles=100000, trace=None):
+    def simulate(self, stage, folder, name, cycles=100000, trace=None, *, inherited=False):
         folder.mkdir(parents=True, exist_ok=True)
         binary = stage / 'harness/grhsim-compile/emu'
-        timing_path = folder / (name + '.timing.jsonl') if self.performance else None
-        command, env = self._runtime_command(binary, cycles, timing_path=timing_path, trace=trace)
+        managed = self.performance and not inherited
+        timing_path = folder / (name + '.timing.jsonl') if managed else None
+        command, env = self._runtime_command(binary, cycles, timing_path=timing_path, trace=trace,
+                                             inherited=inherited)
         begin = time.monotonic()
         self.run_command(command, folder / (name + '.log'), env)
         elapsed = time.monotonic() - begin
@@ -1965,21 +1990,22 @@ class Pipeline:
                     functional='pass', runtime=json.loads(config[1]),
                     codepages=(dict(mode=page[1], bytes=int(page[2]), huge_bytes=int(page[3]), regions=int(page[4]))
                                if page else None), parts=parts,
-                    performance_mode=self.performance)
+                    performance_mode=managed)
 
     def measure(self, stage, folder, repeats=8):
         if not self.performance:
             raise RuntimeError('walltime measurement requires --performance')
         self.stage('final functional and walltime runs: ' + stage.name)
-        self.simulate(stage, folder, 'smoke', 100)
-        runs = [self.simulate(stage, folder, f'run{i + 1:02d}') for i in range(repeats)]
-        save(folder / 'summary.json', dict(runs=runs, walltime_median_s=statistics.median(r['elapsed_s'] for r in runs),
+        self.simulate(stage, folder, 'smoke', 100, inherited=not self.pin_build)
+        runs = [self.simulate(stage, folder, f'run{i + 1:02d}', self.measure_cycles) for i in range(repeats)]
+        save(folder / 'summary.json', dict(runs=runs, measure_cycles=self.measure_cycles,
+                                         walltime_median_s=statistics.median(r['elapsed_s'] for r in runs),
                                          host_median_s=statistics.median(r['host_s'] for r in runs)))
         return runs
 
     def functional_smoke(self, stage, folder):
         self.stage('functional smoke: ' + stage.name)
-        run = self.simulate(stage, folder, 'smoke', 100)
+        run = self.simulate(stage, folder, 'smoke', 100, inherited=not self.pin_build)
         save(folder / 'summary.json', dict(mode='functional-smoke', runs=[run],
                                            walltime_median_s=run['elapsed_s'],
                                            host_median_s=run['host_s']))
@@ -2095,17 +2121,17 @@ class Pipeline:
         return median < 0 and wins >= 6
 
     def configure_runtime(self):
-        if not self.performance:
-            self.aslr_off = False
-            self.numa = None
+        if self.runtime is None and self.pgo_runtime is None:
             return
         self.aslr_off = shutil.which('setarch') is not None and subprocess.run(
             ['setarch', platform.machine(), '-R', 'true'], stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL).returncode == 0
-        self.numa = None
         for path in Path('/sys/devices/system/node').glob('node[0-9]*/cpulist'):
-            if set(self.runtime) <= set(cpu_list(path.read_text().strip())):
-                self.numa = int(path.parent.name[4:]); break
+            cpus = set(cpu_list(path.read_text().strip()))
+            if self.runtime and set(self.runtime) <= cpus:
+                self.numa = int(path.parent.name[4:])
+            if self.pgo_runtime and set(self.pgo_runtime) <= cpus:
+                self.pgo_numa = int(path.parent.name[4:])
 
     def run_existing(self):
         from xs_bpu import CXX_IMPLEMENTATION
@@ -2186,6 +2212,9 @@ class Pipeline:
                                                   diff_rat_implementation=(DIFF_RAT_IMPLEMENTATION
                                                                           if self.diff_rat_model == 'cpp' else None),
                                                   runtime_cpus=self.runtime,
+                                                  pgo_runtime_cpus=self.pgo_runtime,
+                                                  pin_build=self.pin_build, ccx_groups=self.ccx_groups,
+                                                  measure_cycles=self.measure_cycles if self.performance else None,
                                                   codepages=self.args.codepages if self.performance else None,
                                                   pre_bank_accumulate=self.pre_bank_accumulate,
                                                   whole_graph_dce=self.whole_graph_dce,
@@ -2290,7 +2319,7 @@ class Pipeline:
             if path.is_symlink():
                 path.unlink()
         (self.out / 'emu.bin').symlink_to(binary)
-        launch = self._runtime_prefix()
+        launch = self._runtime_prefix(self.runtime, self.numa)
         if self.performance:
             env = self._runtime_env()
             assignments = [f'{key}={env[key]}' for key in
@@ -2311,7 +2340,7 @@ class Pipeline:
         save(self.out / 'result.json', dict(status='pass', retained=retained.name,
                                           selected_seed=read(self.out / 'selection.json')['selected']['seed'],
                                           emu=str(self.out / 'emu'), runtime_cpus=self.runtime,
-                                          aslr_disabled=self.aslr_off, numa_node=self.numa,
+                                          aslr_disabled=self.performance and self.aslr_off, numa_node=self.numa,
                                           performance=self.performance,
                                           timings=read(retained / 'runs/summary.json'),
                                           migration=migration))
@@ -2460,6 +2489,11 @@ def main():
     parser.add_argument('--nemu', type=Path, default=ROOT / 'testcase/xiangshan/ready-to-run/riscv64-nemu-interpreter-so')
     parser.add_argument('--jobs', type=int)
     parser.add_argument('--runtime-cpus')
+    parser.add_argument('--pgo-runtime-cpus',
+                        help='pin only PGO probe and clean runs during builds, leaving solvers and smoke '
+                             'on inherited CPUs. Performance runs still use --runtime-cpus')
+    parser.add_argument('--measure-cycles', type=int, default=100000,
+                        help='cycles per final walltime run (default: 100000), independent of the PGO window')
     parser.add_argument('--codepages', choices=('auto', 'thp', 'small', 'file'), default='auto')
     parser.add_argument('--performance', action='store_true',
                         help='enable runtime placement, code pages and walltime measurement')
@@ -2471,7 +2505,7 @@ def main():
     parser.add_argument('--dry-run', action='store_true', help='show stages and resolved machine settings only')
     parser.add_argument('--run-only', action='store_true', help='measure the emu produced by the last clean build')
     args = parser.parse_args()
-    if not args.run_only and args.performance:
+    if not args.run_only and args.performance and args.pgo_runtime_cpus is None:
         enable_generation_cpus()
     pipeline = Pipeline(args)
     if args.dry_run:
@@ -2546,6 +2580,10 @@ def main():
                               objcache=str(pipeline.objcache) if pipeline.objcache else None,
                               build_only=pipeline.build_only, structure_only=pipeline.structure_only,
                               runtime_cpus=pipeline.runtime,
+                              pgo_runtime_cpus=pipeline.pgo_runtime, pin_build=pipeline.pin_build,
+                              whole_graph_dce=pipeline.whole_graph_dce, ccx_groups=pipeline.ccx_groups,
+                              codepages=args.codepages if args.performance else None,
+                              measure_cycles=pipeline.measure_cycles if args.performance else None,
                               config=pipeline.config), indent=2))
         return
     if args.run_only:

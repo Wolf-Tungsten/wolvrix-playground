@@ -1,6 +1,6 @@
 # TNO0066 · wallJ · 构建、开关和验收复现
 
-**只核对数字时直接运行第一段，不需要本地构建目录。** 重新构建时使用下方的 P22d 性能入口和完整参数。[wallJ 的 54 次正式计时](./TNO0064_wall_j_acceptance_20261217.md) 使用专门的三臂对照，标准构建命令不会自动重做这场实验。
+**只核对数字时直接运行第一段，不需要本地构建目录。** wallJ 现提供专用 Make 入口，使用方式见本文末尾的增量说明。历史手动重建方式仍记录在下方的 P22d 完整参数中。[wallJ 的 54 次正式计时](./TNO0064_wall_j_acceptance_20261217.md) 使用专门的三臂对照，标准构建命令不会自动重做这场实验。
 
 ## 1. 从随档 CSV 复算
 
@@ -115,6 +115,20 @@ make run_xs_grhsim_p22d_perf "${args[@]}" XS_P22D_PERF_ARGS="$flags"
 - 每个 100k 场次核对各版本同一负载的 99,999 条记录及哈希，每个 200k 场次核对 199,999 条记录与逐位一致标志。各阶段的 PERF、构建和特殊重试以对应记录为准。诊断日志与大文件留在 `build/`，干净检出可直接读取随档表格。
 
 [Makefile](../../Makefile) · [流程驱动](../../scripts/grhsim32.py) · [原生采样](../../scripts/grhsim32_pgo_probe.py) · [并行求解](../../tools/grhsim32/parallel-solve.md) · [原始验收目录](../../build/muxtwo/parsolve/trial_wallJ/bench_node030_200k/)
+
+## 增量补充（2026-12-17）
+
+[wallJ 专用目标](../../docs/grhsim32.md#wallj-make-targets) 在 P22d 两阶段 PGO 上叠加第 3 节的优化参数。以下三条命令可在 node030 上依次执行。构建会清理 `build/xs/grhsim32-wallj-perf`，运行已有产物时只需最后一条。
+
+```bash
+make grhsim32_wallj_perf_plan XS_WALLJ_PERF_ARGS=--build-only
+make xs_grhsim_wallj_build
+make run_xs_grhsim_wallj_perf
+```
+
+- **功能构建**可直接用 `make xs_grhsim_wallj`，独立输出到 `build/xs/grhsim32-wallj`。两种构建都保留 8 个初划、16 个重划候选和 Stage 1 回退。只在 PGO 探针及配套无插桩计时时绑核。编译、并行求解、精调和 100 周期冒烟继承调用方的核池。
+- **重复计时**默认运行 8 次 CoreMark，每次 200k 周期。使用 `XS_WALLJ_RUNTIME_CPUS=96-127` 同时设置 PGO 和性能仿真的核集。第 3 节手动 P22d 入口的重复计时仍默认 100k 周期。核对结果时检查各次日志的 `anon_huge` 和 `setup_s`，再与第 4 节的验收条件对照。
+- **工具链**默认优先使用工作区同级的 `LLVM-23.1.7-fix-Linux-X64/bin`。本次验证时该目录已更新为 LLVM `4e407c1e`，编译器 SHA-256 以 `733cec60fa2b60da` 开头。第 2 节的历史计时对应 `4d28b0b9`，同一路径下的文件已经变化。
 
 ---
 
