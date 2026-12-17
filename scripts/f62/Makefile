@@ -1,12 +1,27 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
+SIDE ?= grhsim
+# Only archived GRHSIM models can contain the old multiprecision header.
+ifndef F62_NATIVE_ROOT
+ifeq ($(SIDE),grhsim)
 include $(ROOT)/scripts/f62/boost.mk
+endif
+endif
 WORK ?= $(ROOT)/ptmp/firrtl-ingest/F62
 export DRAMSIM3_HOME ?= $(WORK)/DRAMsim3
 ROUND ?= R00
 RUN := $(WORK)/rounds/$(ROUND)
+ifdef F62_NATIVE_ROOT
+F62_NATIVE_REV ?= $(shell git -C $(ROOT) rev-parse HEAD:testcase/xiangshan)
+XS := $(F62_NATIVE_ROOT)/XiangShan-$(SIDE)
+READY := $(F62_NATIVE_ROOT)/XiangShan-grhsim/ready-to-run
+EMU_SUBDIR := $(SIDE)-compile
+else
 XS ?= $(WORK)/XiangShan
+READY := $(XS)/ready-to-run
+EMU_SUBDIR := gsim-compile
+endif
 RTL := $(XS)/build/rtl
 FIR := $(RTL)/SimTop.fir
 SOURCES := $(WORK)/sources.json
@@ -22,6 +37,7 @@ GSIM_DIR := $(WORK)/rounds/R00/gsim
 FROZEN_GSIM := $(WORK)/deps/rounds/R00S/gsim
 X3D_GSIM_DIR ?= $(if $(wildcard $(FROZEN_GSIM)/use/binary.sha256),$(FROZEN_GSIM),$(WORK)/rounds/R00S/gsim)
 X3D_CONTROL ?= R12-x3d
+X3D_CONTROL_DIR ?= $(WORK)/rounds/$(X3D_CONTROL)/grhsim
 GRH_DIR := $(RUN)/grhsim
 GRH_SOURCE ?= $(GRH_DIR)/model
 TRAIN_SLP ?= 1
@@ -73,7 +89,12 @@ check:
 prepare:
 	@mkdir -p $(RUN) $(TMPDIR) $(CCACHE_DIR) $(PERF_BUILDID_DIR)
 	@test -s "$(DRAMSIM3_HOME)/build/libdramsim3.a" && test -s "$(DRAMSIM3_HOME)/configs/XiangShan.ini"
+ifdef F62_NATIVE_ROOT
+	@test "$$(git -C $(XS) rev-parse HEAD)" = "$(F62_NATIVE_REV)"
+	@test "$$(git -C $(XS)/difftest rev-parse HEAD)" = "$$(git -C $(XS) rev-parse HEAD:difftest)"
+else
 	@test "$$(git -C $(XS) rev-parse HEAD)" = b0ff794eeb27bc6131fef1f634cc60a9c36cc0f2
+endif
 
 rtl: prepare
 	+PATH="$(ROOT):$$PATH" $(MAKE) -C $(XS) sim-chirrtl GSIM=1 WITH_DRAMSIM3=1 NUM_CORES=1 CONFIG=DefaultConfig
@@ -132,11 +153,14 @@ gsim-gen: prepare
 	+/usr/bin/time -v -o $(GSIM_DIR)/time.txt $(DIFFTEST) gsim-gen-cpp BUILD_DIR=$(GSIM_DIR) > $(GSIM_DIR)/gen.log 2>&1
 	@test -s $(GSIM_DIR)/gsim-compile/model/SimTop0.cpp
 
-SIDE ?= grhsim
 ifeq ($(SIDE),grhsim)
 OUT := $(GRH_DIR)
 else ifeq ($(SIDE),gsim)
+ifdef F62_NATIVE_ROOT
+OUT := $(RUN)/gsim
+else
 OUT := $(if $(filter 0,$(TRAIN_SLP)),$(WORK)/rounds/R00S/gsim,$(GSIM_DIR))
+endif
 else
 $(error SIDE must be grhsim or gsim)
 endif
@@ -146,14 +170,15 @@ REFERENCE := $(WORK)/rounds/R00/$(SIDE)/pgo
 ifeq ($(wildcard $(REFERENCE)/train.log),)
 REFERENCE := $(if $(filter gsim,$(SIDE)),$(X3D_GSIM_DIR),$(WORK)/rounds/R12-x3d/grhsim)/pgo
 endif
-IMAGE := $(XS)/ready-to-run/coremark-2-iteration.bin
-REF := $(XS)/ready-to-run/riscv64-nemu-interpreter-so
+IMAGE := $(READY)/coremark-2-iteration.bin
+REF := $(READY)/riscv64-nemu-interpreter-so
 COMMON_ARGS := -i $(IMAGE) --diff $(REF) --dramsim3-ini $(DRAMSIM3_HOME)/configs/XiangShan.ini
 EMU_ARGS := $(COMMON_ARGS) -b 0 -e 0
 PHASE ?= use
 STAGE := $(OUT)/$(PHASE)
 MODEL := $(STAGE)/model
-EXE := $(STAGE)/gsim-compile/emu
+EXE := $(STAGE)/$(EMU_SUBDIR)/emu
+RUN_EXE ?= $(OUT)/use/$(EMU_SUBDIR)/emu
 ifeq ($(PHASE),train)
 ifeq ($(TRAIN_SLP),0)
 OPT += -fno-slp-vectorize
@@ -186,6 +211,30 @@ ifneq ($(PHASE),fast)
 	@echo $(TRAIN_SLP) > $(STAGE)/slp
 endif
 	@echo '$(strip $(OPT) $(PGO))' > $(STAGE)/options
+ifdef F62_NATIVE_ROOT
+	@cd $(OUT)/gen/$(EMU_SUBDIR)/model && sha256sum --quiet -c $(OUT)/model.sha256
+ifeq ($(SIDE),grhsim)
+	@mkdir $(MODEL)
+	@cp -p $(OUT)/gen/grhsim-compile/model/* $(MODEL)/
+	@sha256sum --quiet -c $(WORK)/tools.sha256
+# The native backend owns the feature defines and resolves libfst via the release CLI.
+	+$(F62_BUILD_SCOPE) /usr/bin/time -v -o $(STAGE)/build.time \
+		taskset -c $(BUILD_CPUS) $(MAKE) --no-print-directory -C $(F62_DIFFTEST_DIR) -j$(JOBS) emu \
+		GRHSIM=1 DESIGN_DIR=$(XS) SIM_TOP=SimTop WITH_DRAMSIM3=1 NUM_CORES=1 WITH_CHISELDB=0 WITH_CONSTANTIN=0 \
+		EMU_THREADS=0 BUILD_DIR=$(STAGE) RTL_DIR=$(RTL) GEN_CSRC_DIR=$(XS)/build/generated-src \
+		GEN_VSRC_DIR=$(XS)/build/generated-src GRHSIM_MODEL_DIR=$(MODEL) GRHSIM_CXX=$(CLANG) \
+		GRHSIM_CXXFLAGS='$(OPT)' PGO_CFLAGS='$(PGO)' PGO_LDFLAGS='$(PGO)' > $(STAGE)/build.log 2>&1
+	@grep -q -- '-DGRHSIM ' $(STAGE)/grhsim-compile/host.args
+	@grep -Fq -- '$(PGO) -DWOLVRIX_GRHSIM_WAVEFORM=1 -DWOLVRIX_GRHSIM_SNAPSHOT=1' $(STAGE)/grhsim-compile/host.args
+	@grep -Fq -- 'libwolvrix-libfst.a' $(STAGE)/grhsim-compile/host.args
+	@nm -C $(EXE) | grep -E ' T GrhSIM_SimTop::(dump_waveform|save_snapshot|load_snapshot)\(' > $(STAGE)/symbols.txt
+	@test "$$(wc -l < $(STAGE)/symbols.txt)" -eq 3
+else
+	+$(F62_BUILD_SCOPE) /usr/bin/time -v -o $(STAGE)/build.time taskset -c $(BUILD_CPUS) $(DIFFTEST) -j$(JOBS) gsim-build-emu \
+		BUILD_DIR=$(STAGE) GSIM_GEN_CSRC_DIR=$(OUT)/gen/gsim-compile/model \
+		PGO_CFLAGS='$(PGO)' PGO_LDFLAGS='$(PGO)' > $(STAGE)/build.log 2>&1
+endif
+else
 ifeq ($(SIDE),grhsim)
 	@mkdir -p $(MODEL)
 	@cp -p $(GRH_SOURCE)/*.{hpp,cpp} $(GRH_SOURCE)/Makefile $(MODEL)/
@@ -196,6 +245,7 @@ endif
 	+/usr/bin/time -v -o $(STAGE)/build.time taskset -c $(BUILD_CPUS) $(DIFFTEST) -j$(JOBS) gsim-build-emu \
 		BUILD_DIR=$(STAGE) GSIM_GEN_CSRC_DIR=$(HARNESS) PGO_CFLAGS='$(PGO) $(EXTRA_FLAGS) $(F62_DRIVER_FLAGS)' \
 		PGO_LDFLAGS='$(PGO) $(ARCHIVE) $(F62_DRIVER_LIBS)' > $(STAGE)/build.log 2>&1
+endif
 	@test -x $(EXE)
 	@sha256sum $(EXE) > $(STAGE)/binary.sha256
 	@size -A $(EXE) > $(STAGE)/size.txt
@@ -206,7 +256,7 @@ train: prepare
 	@mkdir -p $(PROFILE)
 	@test ! -e $(PROFILE)/train.profraw
 	@cd $(PROFILE) && LLVM_PROFILE_FILE=$(PROFILE)/train.profraw /usr/bin/time -v -o train.time \
-		taskset -c $(CPU) $(OUT)/train/gsim-compile/emu $(EMU_ARGS) --dramsim3-outdir $(PROFILE) > train.log 2>&1
+		taskset -c $(CPU) $(OUT)/train/$(EMU_SUBDIR)/emu $(EMU_ARGS) --dramsim3-outdir $(PROFILE) > train.log 2>&1
 	@rg 'HIT GOOD TRAP' $(PROFILE)/train.log
 	@$(PYTHON) -S $(ROOT)/scripts/f62/measure.py $(PROFILE) $(REFERENCE)
 	@$(LLVM)/llvm-profdata merge $(PROFILE)/train.profraw -o $(PROFILE)/default.profdata
@@ -242,7 +292,7 @@ fast-run: prepare
 	@echo $(CPU) > $(MEASURE)/cpu
 	@cd $(MEASURE) && exec 9>$(WORK)/cpu$(CPU).lock && flock 9 && cp /proc/stat before && \
 		taskset -c $(CPU) numactl --membind=0 setarch x86_64 -R perf stat -x, -o stat.csv \
-		-e $(EVENTS) /usr/bin/time -v -o time.txt $(GRH_DIR)/fast/gsim-compile/emu $(EMU_ARGS) \
+		-e $(EVENTS) /usr/bin/time -v -o time.txt $(GRH_DIR)/fast/$(EMU_SUBDIR)/emu $(EMU_ARGS) \
 		--dramsim3-outdir $(MEASURE) > emu.log 2>&1 && cp /proc/stat after
 	@$(PYTHON) -S $(ROOT)/scripts/f62/measure.py --fast $(MEASURE)
 
@@ -259,6 +309,7 @@ else
 CPU_LOCK := flock 9
 endif
 run: prepare
+	@test "$(RUN_EXE)" = "$$(cut -d' ' -f3- $(OUT)/use/binary.sha256)"
 	@sha256sum --quiet -c $(WORK)/inputs.sha256 $(OUT)/use/binary.sha256 $(PROFILE)/profile.sha256
 	@for stage in train use; do if test -e $(OUT)/$$stage/slp; then grep -qx $(TRAIN_SLP) $(OUT)/$$stage/slp; else test "$(TRAIN_SLP)" = 1; fi; done
 	@mkdir -p $(RUN)/measure
@@ -271,7 +322,7 @@ run: prepare
 	else test "$(TRAIN_SLP)" = 1; fi; done
 	@cd $(MEASURE) && exec 9>$(WORK)/cpu$(CPU).lock && $(CPU_LOCK) && $(WAIT_FOR_BATCH) cp /proc/stat before && \
 		taskset -c $(CPU) perf stat -x, -o stat.csv \
-		-e $(EVENTS) /usr/bin/time -v -o time.txt $(OUT)/use/gsim-compile/emu $(EMU_ARGS) \
+		-e $(EVENTS) /usr/bin/time -v -o time.txt $(RUN_EXE) $(EMU_ARGS) \
 		--dramsim3-outdir $(MEASURE) > emu.log 2>&1 && cp /proc/stat after
 	+@$(SELF) analyze
 
@@ -288,7 +339,7 @@ $(X3D_TARGETS): prepare
 	@test "$(TRAIN_SLP)" = 0
 	@taskset -c 2 numactl --membind=0 setarch x86_64 -R $(PYTHON) -S -u $(ROOT)/scripts/f62/x3d.py \
 		$@ $(X3D_ROOT) $(SIDE) $(GRH_DIR) $(X3D_GSIM_DIR) \
-		$(if $(filter x3d-dev,$@),$(WORK)/rounds/$(X3D_CONTROL)/grhsim) \
+		$(if $(filter x3d-dev,$@),$(X3D_CONTROL_DIR)) \
 		$(SELF) run TRAIN_SLP=0 EVENTS=$(EVENTS)
 
 x3d-report:
@@ -306,13 +357,14 @@ LABELS ?= $(LABEL)
 report:
 	@$(PYTHON) -S $(ROOT)/scripts/f62/report.py $(RUN) $(LABELS)
 
-TRACE := $(RUN)/trace/$(SIDE)
+TRACE := $(RUN)/$(if $(filter fast,$(PHASE)),plain-trace,trace)/$(SIDE)
 TRACE_REFERENCE ?= $(if $(wildcard $(WORK)/rounds/R12-x3d/trace/grhsim/trace.json),$(WORK)/rounds/R12-x3d,$(WORK)/rounds/R00)/trace
 trace: prepare
-	@sha256sum --quiet -c $(WORK)/inputs.sha256 $(OUT)/use/binary.sha256 $(PROFILE)/profile.sha256
-	@mkdir -p $(RUN)/trace
+	@test "$(PHASE)" = use || test "$(PHASE)" = fast
+	@sha256sum --quiet -c $(WORK)/inputs.sha256 $(STAGE)/binary.sha256 $(if $(filter use,$(PHASE)),$(PROFILE)/profile.sha256)
+	@mkdir -p $(dir $(TRACE))
 	@mkdir $(TRACE)
-	@cd $(TRACE) && flock $(WORK)/cpu$(CPU).lock taskset -c $(CPU) $(OUT)/use/gsim-compile/emu \
+	@cd $(TRACE) && flock $(WORK)/cpu$(CPU).lock taskset -c $(CPU) $(EXE) \
 		$(COMMON_ARGS) -b 0 -e 1000000000 --dump-commit-trace --dramsim3-outdir $(TRACE) > emu.log 2>&1
 	@rg 'HIT GOOD TRAP' $(TRACE)/emu.log
 	@$(PYTHON) -S $(ROOT)/scripts/f62/trace.py $(TRACE) $(TRACE_REFERENCE)/$(SIDE)
@@ -323,7 +375,7 @@ record: prepare
 	@mkdir -p $(RUN)/record
 	@mkdir $(RECORD)
 	@cd $(RECORD) && flock $(WORK)/cpu$(CPU).lock taskset -c $(CPU) perf record -o perf.data \
-		-e cycles:u -e instructions:u -e branch-misses:u -F 2500 $(OUT)/use/gsim-compile/emu \
+		-e cycles:u -e instructions:u -e branch-misses:u -F 2500 $(OUT)/use/$(EMU_SUBDIR)/emu \
 		$(EMU_ARGS) --dramsim3-outdir $(RECORD) > emu.log 2>&1
 	@rg 'HIT GOOD TRAP' $(RECORD)/emu.log
 	@cd $(RECORD) && perf report --stdio --no-children -n --percent-limit 0.03 --sort symbol -i perf.data > report.txt

@@ -90,7 +90,6 @@ PROBE := $(F63)/D25/probe
 COVER ?= full
 OBS := $(F63)/D25/$(COVER)
 LLVM ?= $(dir $(shell command -v clang++))
-export CPLUS_INCLUDE_PATH := $(F62)/deps/apt-prefix/usr/include$(if $(CPLUS_INCLUDE_PATH),:$(CPLUS_INCLUDE_PATH))
 .PHONY: cover-build cover-run cover-worker cover-export cover-verify cover-trace
 cover-build: inputs check-source
 	@test ! -e "$(PROBE)/use"
@@ -157,7 +156,7 @@ cover-summary: cover-verify check-source
 	@cat $(OBS)/{density,guards,writes}.tsv
 check:
 	@mkdir -p $(TMPDIR)
-	@$(PY) -S $(HERE)/test_diagnostics.py
+	@PYTHONPATH=$(ROOT)/scripts/f62 $(PY) -S $(HERE)/test_diagnostics.py
 	+$(BASE) check
 
 # Replay the archived runs. No generation, training or timed executions.
@@ -173,3 +172,6 @@ include $(HERE)/d26.mk
 include $(HERE)/d27.mk
 include $(HERE)/d28.mk
 include $(HERE)/prereq.mk
+include $(HERE)/native.mk
+include $(HERE)/debug.mk
+include $(HERE)/alignment.mk

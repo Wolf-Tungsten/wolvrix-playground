@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from build_cost import peak
 from coverage import density, frequency, guard, scan
 from demand import ALWAYS, NEVER, Demand, Node, all_uses, alternative, choose, data_index
 from demand_report import check_history, disabled, enabled, publisher
@@ -12,6 +13,7 @@ from flow import Graph, Op, Slot, candidates, chain_lengths
 from flow_report import histogram, planes
 from flow_sites import resolve, site_class
 from instrument import observe, slot_number
+from native_check import timing
 from region_instrument import cell_index
 from region_report import bands, propagate, windows
 from regions import Boundary, Graph as RegionGraph, Node as RegionNode, partition, private
@@ -151,6 +153,38 @@ class Observability(unittest.TestCase):
 
 
 class Diagnostics(unittest.TestCase):
+    def test_build_memory_peak(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage = Path(folder)
+            limits = (f"path\tscope1\nmemory.max\t{140 * 2**30}\nmemory.swap.max\t0\n"
+                      "memory.events\tmax 0\nmemory.events\toom 0\n"
+                      "memory.events\toom_kill 0\nmemory.events\toom_group_kill 0\n")
+            (stage / "cgroup.before.tsv").write_text(limits + "memory.peak\t1024\n")
+            after = stage / "cgroup.after.tsv"
+            data = limits + "memory.peak\t8192\n"
+            after.write_text(data)
+            scopes = set()
+            self.assertEqual(peak(stage, scopes), 8192)
+            with self.assertRaises(ValueError):
+                peak(stage, scopes)
+            for old, new in (("max 0", "max 1"), ("oom_kill 0", "oom_kill 1"),
+                             ("scope1", "scope2"), ("8192", "512")):
+                after.write_text(data.replace(old, new))
+                with self.assertRaises(ValueError):
+                    peak(stage, set())
+
+    def test_native_timing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "build.time"
+            for elapsed, seconds in (("6:59.23", 419.23), ("1:02:03", 3723)):
+                data = (f"\tElapsed (wall clock) time (h:mm:ss or m:ss): {elapsed}\n"
+                        "\tMaximum resident set size (kbytes): 100\n")
+                log.write_text(data + "\tExit status: 0\n")
+                self.assertEqual(timing(log), {"wall_s": seconds, "peak_rss_kib": 100})
+                log.write_text(data + "\tExit status: 2\n")
+                with self.assertRaises(ValueError):
+                    timing(log)
+
     def test_observation_placement(self):
         self.assertEqual(slot_number(16, 128), 135)
         with self.assertRaises(ValueError):

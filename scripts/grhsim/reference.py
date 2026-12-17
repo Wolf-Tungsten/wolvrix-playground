@@ -20,7 +20,7 @@ FIRRTL = ROOT / "wolvrix/tests/ingest/data/firrtl"
 DIRECTED = ("schedule", "exchange", "activity-words", "word-dispatch", "publish-masks", "large-task", "array-write-batch", "round-trip",
             "array-reads", "decoder-families", "partial-flat-array-read", "signed-index-read", "inner-array-bounds",
             "activity-outputs", "guarded-construction", "fixed-point", "oscillating", "wide", "native-wide-concat", "very-wide",
-            "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
+            "wide-shift", "over-bitint-limit", "latch-transparent", "state-write-change", "local-rewrites", "local-coverage",
             "shared-write-guards", "shared-write-guards-split", "segmented-nodes",
             "round-register-chain", "round-event-chain")
 FIRRTL_FIXTURES = ("comb/basic.fir", "state/priority.fir", "memory/multi-clock.fir", "effects/ordered.fir")
@@ -107,6 +107,7 @@ def run_reference(args):
         output.mkdir(parents=True, exist_ok=True)
         model = output / "model"
         row = {"name": name, "group": group, "input": str(source), "success": False}
+        rows.append(row)
         started = time.perf_counter()
         try:
             replay = name in ("exchange", "activity-words", "word-dispatch", "publish-masks", "local-rewrites",
@@ -144,6 +145,14 @@ def run_reference(args):
             emit.generate_staged(source, "top", output, model, case_args, from_partition=replay)
             row["generate_wall_s"] = time.perf_counter() - started
             row["generated"] = emit.emitted_sources(model)
+            if name == "over-bitint-limit":
+                emit.require_command(row, "width_guard", [
+                    "make", "--no-print-directory", "_grhsim_reference_bitint_guard",
+                    f"GRHSIM_TEST_MODEL_DIR={model}", f"GRHSIM_TEST_CXX={args.cxx}",
+                    f"GRHSIM_TEST_CXXFLAGS={args.cxxflags}"], output, threads=1)
+                row["success"] = True
+                print(f"PASS {group}/{name} (header guard)", flush=True)
+                continue
             if name == "decoder-families":
                 rewrites = json.loads((output / "model.json").read_text(encoding="utf-8"))["rewrites"]
                 if rewrites["decode_families"] != 2 or rewrites["decode_comparisons"] != 16:
@@ -247,7 +256,6 @@ def run_reference(args):
             row["success"] = True
         except Exception as error:
             row["error"] = str(error)
-        rows.append(row)
         print(f"{'PASS' if row['success'] else 'FAIL'} {group}/{name} {row.get('error', '')}", flush=True)
     result = {"cases": rows, "passed": sum(row["success"] for row in rows), "total": len(rows)}
     simplify.write_json(args.work / "summary.json", result)

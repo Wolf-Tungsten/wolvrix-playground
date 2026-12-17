@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from x3d import (CPUS, ENDPOINT, PAIRS, check_barrier, check_command, check_placement,
-                 compare, save_workers, sha256, summarize, worker_dir)
+                 compare, copy_image, save_workers, sha256, stage_binary, summarize, worker_dir)
 from x3d_reference import DEV_PAIRS, GSIM_BINARY, GSIM_PROFILE, INTERLEAVED, SCREEN
 
 
@@ -188,6 +188,36 @@ class BatchTest(unittest.TestCase):
                 save_workers(path, workers)
             self.assertEqual(path.read_text(), "edited\n")
 
+    def test_image_follows_recorded_backend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            stage = source / "use"
+            for backend in ("gsim", "grhsim"):
+                build = stage / f"{backend}-compile"
+                build.mkdir(parents=True)
+                (build / "emu").write_text(backend)
+                (build / "difftest-mma-worker").write_text(backend)
+            manifest = stage / "binary.sha256"
+            for side, backend in (("gsim", "gsim"), ("grhsim", "gsim"), ("grhsim", "grhsim")):
+                with self.subTest(side=side, backend=backend):
+                    original = stage / f"{backend}-compile/emu"
+                    manifest.write_text(f"{sha256(original)}  {original}\n")
+                    image = root / f"{side}-{backend}"
+                    exe = copy_image(image, side, source)
+                    self.assertEqual(exe, image / "use" / f"{backend}-compile/emu")
+                    self.assertNotEqual(exe.stat().st_ino, original.stat().st_ino)
+                    self.assertEqual(exe.with_name("difftest-mma-worker").read_text(), backend)
+                    self.assertEqual(stage_binary(image / "use", side), (exe, sha256(original)))
+            with self.assertRaises(ValueError):
+                stage_binary(stage, "gsim")
+            original.write_text("changed")
+            with self.assertRaises(ValueError):
+                copy_image(root / "bad-hash", "grhsim", source)
+            manifest.write_text(f"{sha256(original)}  {source}/train/grhsim-compile/emu\n")
+            with self.assertRaises(ValueError):
+                stage_binary(stage, "grhsim")
+
     def test_identical_development_profiles_require_separate_records(self):
         batches = []
         for i, role in enumerate(DEV_PAIRS):
@@ -203,7 +233,8 @@ class BatchTest(unittest.TestCase):
             for i, role in enumerate(DEV_PAIRS[:2], 1):
                 source = root / role
                 plan[role] = str(source)
-                exe = source / "train/gsim-compile/emu"
+                backend = "grhsim" if role == "candidate" else "gsim"
+                exe = source / "train" / f"{backend}-compile/emu"
                 exe.parent.mkdir(parents=True)
                 exe.write_text(role)
                 (source / "train/binary.sha256").write_text(f"{sha256(exe)}  {exe}\n")

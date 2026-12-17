@@ -1,6 +1,8 @@
 # F63 昆明湖 v2 整机执行成本与结构优化
 
-**2026-12-17 已完成三项前置条件，尚未启动优化迭代。** GSIM 已切至远端主线 `4ffac766`。GRHSIM 的同一份 LLVM PGO 程序支持按需导出 FST 和跨进程保存恢复整机快照。两项功能均关闭时，7950X3D 同 CCD 八进程完整 CoreMark 的[正式墙钟比](#带接口性能版正式三对)为 **1.502704×**，单进程中位数为 GRHSIM 7.40730 kHz、GSIM 4.85645 kHz。与原版 V146src 穿插对照，未测到性能回退。
+**2026-12-17 [GRHSIM 后端收敛复测](#grhsim-后端收敛复测)中，完整 CoreMark 正式三对的单进程中位速度为 GRHSIM 7.38223 kHz、GSIM 4.93301 kHz，批墙钟比 1.501885×。** 沿用[宽整数复测](#宽整数复测)中已去除 Boost 的模型，重新训练 GRHSIM 的 LLVM PGO 程序。计时时保留波形和快照接口，均不调用。尚未启动优化迭代。
+
+[前置条件验收](#f63-前置条件)使用旧版香山和带补丁的 Difftest 私有副本，支持整机波形和跨进程快照。其[正式墙钟比](#带接口性能版正式三对)为 1.502704×，与原版 V146src 穿插对照未测到性能回退。新旧结果涉及不同版本、驱动和生成参数，不能据此单独归因于宿主或模型。
 
 R00 和 D24–D28 记录保留原始口径。[D26](#d26-跨节点数据流诊断) 的固定槽打包无法连续跨级。[D27](#d27-私有数据的观察条件) 中，含选择器的槽内可屏蔽赋值按周期样本加权约占 1.25%。[D28](#d28-纯组合区域的逐轮求值) 中，内部判变集中在共同活动率低的区域。后续按[全流程迭代方法](#d28-后的迭代方法)逐项验证。
 
@@ -10,11 +12,246 @@ R00 和 D24–D28 记录保留原始口径。[D26](#d26-跨节点数据流诊断
 
 ## 冻结条件
 
-- 沿用 [F62 R00 输入](F62-coremark-pgo.md#r00冻结输入与对照) 和本机独立工作树。单核 DefaultConfig，完整两轮 CoreMark、seed 0、NEMU Difftest、DRAMsim3，到 GOOD TRAP，保留任务、性能计数和全部时钟。分别检查退出 PC、指令与拍数、计时、五项 CRC 和双通道 DRAM 流量。保留两侧 RTC 差异，GRHSIM 为 302,645 客体拍，GSIM 为 302,785 客体拍。提交轨迹按各侧独立摘要验收。
+- 历史实验沿用 [F62 R00 输入](F62-coremark-pgo.md#r00冻结输入与对照) 和本机独立工作树，原生复测的两套 RTL 见[构建与输入](#构建与输入)。单核 DefaultConfig，完整两轮 CoreMark、seed 0、NEMU Difftest、DRAMsim3，到 GOOD TRAP，保留任务、性能计数和全部时钟。分别检查退出 PC、指令与拍数、计时、五项 CRC 和双通道 DRAM 流量。保留两侧 RTC 差异，GRHSIM 为 302,645 客体拍，GSIM 为 302,785 客体拍。提交轨迹按各侧独立摘要验收。
 - R00 和 D24–D28 的 GRHSIM 基线为从原始输入生成的 `V146src-pgo`，Wolvrix `8ad3da7` 加 F62 第八轮补丁。前置条件完成后，性能版必须含可用的 FST 和快照接口。GSIM 取 `4ffac766` 的 R00S 冻结产物。两侧独立进行完整 LLVM 22.1.2 训练，`TRAIN_SLP=0` 只在插桩时禁用 SLP。新模型独立重训，计时使用 `-O3 -march=native` 的 profile-use 程序。模型生成不读活动轨迹、负载常量或专用层级名单。
 - 从原始 FIRRTL 和 SV 到发射结束，包含所有校验。上限沿用 R00solo 的 457.725 s 和 73,306,544 KiB。编译、训练、仿真单列。
 - 沿用 [X3D 放置和计时方法](F62-coremark-pgo.md#r11-x3d-的测试方法)。每批一个引擎，CPU 0–7 各一个单线程进程，共享 96 MiB L3，CPU 10 监控。CPU 2 为每批复制新映像，关闭 ASLR，NUMA 绑定节点 0，检查放行后 1、5、10 秒的映射和线程。双 CCD 共用节点 0，不能据此保证缓存行驻留。SMT 同胞忙时不超过 5%，调度损失不超过 1%，启动偏差不超过 100 ms。
 - 正式成绩取正、反、正三对，两侧各自批墙钟中位数相除。整批从最早开始到最晚结束，单进程速度和事件先取批内中位再取批间中位。比较候选与 V146src 时，沿用 [13 批穿插方法](F62-coremark-pgo.md#r12-x3d-开发对照增加同-ccd-的固定-gsim)，7 批固定 GSIM 实跑，按相邻中点插值，每个 GRHSIM 版本 3 批，报告原始及校正的配对变化。采样、覆盖率和诊断构建均不参与计分。
+
+## 三方 CoreMark 行为对齐
+
+2026-12-17 在独立的香山工作树中用 Verilator 5.051 devel 的四线程模型跑完整 CoreMark，以其提交轨迹为参照，复核[宽整数复测](#宽整数复测)中 GRHSIM 和 GSIM 正式 PGO 程序的全程日志。三方共用单核 DefaultConfig、seed 0、镜像、NEMU 和 DRAMsim3 配置，使用各自原生的 RTL 生成流程。三方均通过 NEMU，到达 `GOOD TRAP 0x80001ca0`，五项 CRC 一致，双通道分别读 141、136 次，零写。
+
+| 引擎 | 提交记录 | instrCnt | cycleCnt | 客体拍 | 三次计时器读数 | 提交 SHA-256 前缀 |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Verilator | 493,499 | 663,692 | 302,639 | 302,645 | 18 / 157 / 2,672 | `7204eb4d212c` |
+| GRHSIM | 493,499 | 663,692 | 302,639 | 302,645 | 18 / 157 / 2,672 | `7204eb4d212c` |
+| GSIM | 493,554 | 663,764 | 302,780 | 302,785 | 2,082 / 15,994 / 267,411 | `320c6073fcc8` |
+
+GRHSIM 与 Verilator 的提交记录逐字节相同，包含未使能写回的数据域。GSIM 首差为从零计数的第 60 号记录，PC `0x80001c84` 读 `mtime`，写入 x15 的值为 2,082，另两侧均为 18。该版 GSIM 未保留 RTC 的 100 分频。前 485,209 条记录的 PC 和指令相同，其中有效写回和未使能的数据域各有 37 处差异。第 485,209 号记录中，GSIM 的 PC 为 `0x80001e2e`，另两侧为 `0x80001e62`。计时仍用[正式三对](#去掉-boost-后的正式三对)的不带提交日志结果。
+
+用 `make -f scripts/f63/Makefile alignment-report` 复核输入和已有轨迹，结果位于 `ptmp/firrtl-ingest/F63/alignment/rounds/R00/verilator/alignment.json`。若要重跑 Verilator，给 `ALIGN_ROOT` 指定 `ptmp/` 下的新绝对路径，在同一路径依次执行 `alignment-build`、`alignment-trace` 和 `alignment-report`。
+
+## C++ 生成和 emu 构建成本
+
+2026-12-17 至 18 日在 Ryzen 9 7950X3D 上复测。香山 `684c8f07ad`、Difftest `ec40af2d88`、grhsim-release `242e48627c`、Wolvrix `a6159c6fdb`、GSIM `4ffac766`。使用[两套冻结输入](#构建与输入)，核对原生 FIRRTL、配套生成源和完整 CoreMark 环境。GRHSIM 使用发布仓安装版的启动器、绑定和 libfst，编入波形与快照接口，运行时均不调用。GSIM 使用原生默认配置，未开波形。
+
+| 阶段 | GRHSIM 秒 | GSIM 秒 | GSIM / GRHSIM 用时 | GRHSIM 峰值 GiB | GSIM 峰值 GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 生成 C++ | 420.94 | 436.66 | 1.04× | 57.38 | 90.36 |
+| 普通 emu 编译和链接 | 77.38 | 148.16 | 1.91× | 2.35 | 7.24 |
+| PGO 插桩编译和链接 | 83.01 | 169.69 | 2.04× | 2.53 | 7.84 |
+| PGO 正式编译和链接 | 75.27 | 320.29 | 4.26× | 2.34 | 7.97 |
+
+生成阶段耗时相近，GRHSIM 峰值低 36.5%。普通编译耗时低 47.8%，正式 PGO 编译耗时低 76.5%。GSIM 正式编译中，按目标文件落盘时间，最后约 128 秒只剩 `SimTop130.o` 和 `SimTop78.o` 两个模型文件待完成。两侧分别生成 824、292 个 C++ 源文件。
+
+两次 PGO 编译合计 158.28 / 489.98 秒，独立跑完整 CoreMark 训练另用 75.91 / 128.09 秒。按计时阶段求和，从 FIRRTL 开始，普通版为 498.32 / 584.82 秒，首次 PGO 版为 655.13 / 1,054.73 秒。后者含生成、插桩编译、训练和正式编译，未计画像合并、文件准备和额外复核。各侧再用普通版和正式版各跑一次提交日志，均通过 NEMU、五项 CRC 和 DRAM 核对，两版分别与[各自冻结轨迹](#三方-coremark-行为对齐)一致。此处未重测八进程吞吐。
+
+### 构建计时与复核
+
+- 各阶段串行、每项单次，取原生 Make 目标墙钟。生成从已有 `SimTop.fir` 和配套源开始，不含 Mill。编译从空目录开始，包含模型、Difftest 宿主和最终链接。Clang 22.1.2，`-O3 -march=native`、`-j28`、禁用 ccache，仅插桩时禁用 SLP。两侧生成与编译均限制在 CPU `0-1,3-12,14-17,19-28,30-31`，训练绑定 CPU 2。
+- 每次生成或编译新建一个 cgroup v2，取 `memory.peak`，包括整个进程树、该组计费的文件缓存和内核内存。限额 140 GiB，禁用 swap，均无触限或 OOM。生成时 GNU time 的单进程峰值 RSS 分别为 61,829,044 和 91,622,612 KiB。GRHSIM 的生成用时和 RSS 均满足 F63 上限。
+- 归档在 `ptmp/firrtl-ingest/F63/build-cost/R01`。主表使用 `release/grhsim` 和 `gsim`。首轮 `grhsim` 复用 R02 工具，生成、普通、插桩、正式编译分别为 419.52、77.61、84.30、76.16 秒。发布仓独立重跑的 830 项生成文件与首轮 SHA-256 逐项一致。GSIM 重新生成并独立训练。正式程序 SHA-256 前缀为 `6b5e6577e55f` 和 `d16403cf01d2`。
+
+用下列命令从归档复核生成清单、程序、画像和两版轨迹，读取分阶段计时与内存。重新计时可用原生入口在新目录准备相同的 `inputs.sha256`、`tools.sha256` 和独立检出，按侧串行运行 `native-cost-gen`、`native-cost-emu`、`native-trace` 和 `native-plain-trace`。主仓 gitlink 尚未更新时显式传入 `F62_NATIVE_REV=684c8f07ad1e077b0ce3061d74a0497a83b80edc`。
+
+```sh
+base="$PWD/ptmp/firrtl-ingest/F63"
+run="$base/build-cost/R01"
+make -f scripts/f63/Makefile NATIVE="$run" \
+  N_RUN="$run/release" N_TOOLS="$PWD/grhsim-release" \
+  N_COST_G="$run" N_COST_G_TOOLS="$base/noboost/build" native-cost-report
+```
+
+## 宽整数复测
+
+以 `native-debug/rounds/R01` 为对照，固定相同的原生 Difftest 宿主、[两套 RTL](#构建与输入)、CoreMark 镜像、NEMU、DRAMsim3 和 GSIM 程序。候选位于 `ptmp/firrtl-ingest/F63/native-bitint/rounds/R01`。从顶层 `wolvrix/` 重新构建绑定，走 release 启动器和 Difftest 的 `emu-mk`、`emu`。全程清空 `CPATH` 和 `CPLUS_INCLUDE_PATH`，不使用旧 F62 的本地 Boost 头文件。
+
+### 位宽和适用范围
+
+GRHSIM 对超过 64 位的逻辑值使用 Clang `_BitInt`，内部按精确位宽存储，公开端口向上对齐到 64 位的整数倍。生成器已删除 Boost.Multiprecision、`LargeBits` 和专用的字符串快照分支。恢复仍要求相同的模型指纹和宿主，旧版本的快照不能移用。详见 [E-02](../../wolvrix/docs/grhsim-rules/emit-rules.md#e-02-宿主类型与模型存储)。
+
+本机 Clang 22.1.2 的 `__BITINT_MAXWIDTH__` 为 8,388,608。支持声明某种位宽不保证每种运算都能在有限内存和时间内编译。探针设置 5,000,000 KiB 虚拟内存上限和 30 秒超时，131,073 位乘法触及内存限制，除法和取余超时，加法、异或和移位均能编译。详见 `ptmp/firrtl-ingest/F63/noboost/bitint/ops.log`。生成器保守地在逻辑乘、除、取余的任一输入或结果超过 131,072 位时明确报错。其余操作由模型头检查编译器宽度要求。测试包括 131,073 位状态、移位和切片，以及 8,388,609 位图值要求对齐至 8,388,672 位时的编译诊断。
+
+### 生成和正确性
+
+| 版本 | C++ 生成 s | 峰值 RSS KiB | 插桩编译 s | 完整训练 s | 正式编译 s | 正式版 .text 字节 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GRHSIM 原生调试接口 | 420.75 | 61,827,652 | 89.40 | 77.75 | 83.34 | 37,052,386 |
+| GRHSIM 去掉 Boost | 425.20 | 61,840,324 | 84.10 | 78.58 | 74.95 | 37,052,386 |
+| 冻结 GSIM | 436.68 | 91,647,288 | 169.04 | 124.88 | 317.96 | 55,267,986 |
+
+GSIM 的构建数据来自[原生宿主首轮](#双侧独立-llvm-pgo)，本轮重新计时其冻结程序。候选的生成清单、正式程序、画像 SHA-256 前缀分别为 `4859dba02dd4`、`f00ae254fc36`、`77ae2367dc16`。830 个生成文件中，全部 821 个 `grhsim_SimTop_tu*.cpp` 与对照逐字节一致，仅运行时头、API 实现和清单发生变化。香山最大实际类型为 19,200 位，模型头保守要求 24,832 位。两版香山都已用原生宽整数，本轮只验证移除旧回退路径对整机的影响。
+
+完整 CoreMark 到 `GOOD TRAP 0x80001ca0`，663,692 条指令、302,639 模型拍、302,645 客体拍、2,515 ms、五项 CRC、277 读和零写均与对照相符。493,499 条提交的摘要前缀为 `7204eb4d212c`，三个计时器读数一致。客体拍 150,000 和 220,000 连续两次保存并跨进程恢复，分别核对其后 247,209 和 85,149 条提交。四份 FST 各含 551,880 个变量，覆盖低沿、双沿以及保存前和恢复后的独立窗口。首提交滚动保存、有无 NEMU、Linux 第 250,000 拍恢复到模型拍 350,000 及八项负例均通过。上一轮的 Linux 长时滚动结果单列于[原生调试功能验收](#原生调试功能验收)。
+
+### 同宿主穿插对照
+
+`x3d/vsDebug` 共 13 批，每批八进程占满 CPU 0–7。七批固定 GSIM 的墙钟中位为 62.36937 s，极差占中位数 0.891%。各批映射基址均为 `0x555555554000`，最大启动偏差 0.926 ms，进程重叠至少 95.96%，SMT 忙时最高 1.185%，off-CPU 最高 0.096%。
+
+| GRHSIM | 三批墙钟 s | 墙钟中位 s | 单进程 kHz | 总 kHz |
+| --- | --- | ---: | ---: | ---: |
+| 去掉 Boost | 41.12610 / 41.22654 / 42.45621 | 41.22654 | 7.38198 | 58.72818 |
+| 原生调试接口 | 42.30033 / 42.23850 / 42.31125 | 42.30033 | 7.36951 | 57.23738 |
+
+候选相对对照的墙钟中位数变化为 −2.538%。按相邻 GSIM 插值校正，三组配对变化为 −2.758%、−2.175%、+0.421%，中位数为 **−2.175%**。单进程中位速度只相差 +0.169%。批墙钟受最晚退出的进程影响，`workers.tsv` 中旧版 CPU 1、7 的耗时中位数为 42.09、42.19 s，新版为 40.88、41.02 s。没有观察到明显回退，三组结果不足以将批墙钟变化归因为宽整数提速。
+
+### 去掉 Boost 后的正式三对
+
+`x3d/official` 按 `G H H G G H` 独立计时，使用上述固定 GSIM 和去掉 Boost 的 GRHSIM。两个后端各 24 次完整 CoreMark，计时命令均不带波形或快照参数。144 个映射样本基址均为 `0x555555554000`，最大启动偏差 0.916 ms，八路重叠至少 96.22%，SMT 忙时最高 1.386%，off-CPU 最高 0.155%。
+
+| 引擎 | 三批墙钟 s | 墙钟中位 s | 单进程 kHz | 总 kHz |
+| --- | --- | ---: | ---: | ---: |
+| GRHSIM | 41.42368 / 41.46871 / 41.81298 | 41.46871 | 7.36523 | 58.38522 |
+| GSIM | 62.15071 / 62.87265 / 62.93040 | 62.87265 | 4.86073 | 38.52677 |
+
+三对墙钟比分别为 1.500366、1.516147、1.505045。按引擎取中位数再相除为 **1.516147×**，实际客体拍数归一的总吞吐比为 **1.515446×**。两份报告均通过原始记录复算。
+
+### 独立发布版验证
+
+在 `grhsim-release/wolvrix` 同步与顶层 `wolvrix/` 一致的本地修改，基于 `a4d635be` 重新安装。发布仓的 `make example` 运行 FIRRTL 和 SystemVerilog 混合的 8 位累加器与 C++ 驱动。开发回归已移至 playground，运行 `make -C scripts/grhsim/release-tests test` 和 `make -C scripts/grhsim/release-tests test-wide WIDE_WIDTH=131073`，19,200 位与 131,073 位模型均通过输入输出类型检查、快照恢复、恢复后的时钟沿更新和两次 FST 全位回读。后者内部为 `unsigned _BitInt(131073)`，公开端口为 `unsigned _BitInt(131136)`。
+
+最终位宽检查只覆盖所选顶层和它引用的固定点体，其他模块的超宽乘除不再影响本顶层。用独立安装的 release 重新发射同一香山输入，`native-bitint/installed/SimTop/grhsim/model.sha256` 的 830 条记录与计时版完全一致。此项验证与单元测试并行，只比较生成内容。顶层 Wolvrix 从空目录构建后通过 10 项 C++ 测试、48 项参考测试（含超限诊断）和 5 组单线程与四线程确定性检查。规则检查和 39 项脚本测试通过。
+
+### 重跑与复算
+
+保留上述原生输入、旧版参照和 [F62 环境](#复测入口)。重新发射用新的目录，依次完成构建、正确性检查和计时。
+
+```bash
+base="$PWD/ptmp/firrtl-ingest/F63"
+old="$base/native-debug/rounds/R01/grhsim"
+bench=(make -f scripts/f63/Makefile DBG_CONTROL="$old" CPATH= CPLUS_INCLUDE_PATH=)
+root="$base/native-bitint-next"
+"${bench[@]}" DEBUG_ROOT="$root" debug-gen-local debug-build debug-trace debug-functional
+"${bench[@]}" DEBUG_ROOT="$root" debug-dev LABEL=vsDebug
+"${bench[@]}" DEBUG_ROOT="$root" debug-pairs LABEL=official
+
+# 只复核本次归档
+saved=(DEBUG_ROOT="$base/native-bitint" DBG_TOOLS="$base/noboost/build")
+"${bench[@]}" "${saved[@]}" debug-check
+"${bench[@]}" "${saved[@]}" debug-report LABEL=vsDebug
+"${bench[@]}" "${saved[@]}" debug-report LABEL=official
+```
+
+## 原生波形和快照
+
+[Difftest 的使用说明](../../testcase/xiangshan/difftest/docs/test.md#grhsim-waveforms-and-snapshots)和 [grhsim-release 的模型接口](../../grhsim-release/README.md#capture-waveforms-and-save-model-state)包含构建与调用示例。香山仍为 `adc5d2495`，宿主在 `99548cd48` 上修改。release 在 `9e78aa6` 上将内部 Wolvrix 指针更新至 `a4d635be`，与开发仓一致。运行 `make emu GRHSIM=1` 时原生 Difftest 默认传入 `--trace-fst --snapshot` 并自动链接 libfst 和 zlib。可分别用 `EMU_TRACE=0` 和 `EMU_SNAPSHOT=0` 裁剪。单独调用 release 生成器时这两个选项默认关闭。
+
+性能版不传调试运行参数。只有 `--dump-wave` 或 `--dump-wave-full` 才创建写入器，分别在低电平或高、低两个电平求值结束后采样。两沿共用上升沿前判断的 `-b/-e` 模型周期闭区间。`--enable-snapshot` 从首个提交起保留两份滚动快照，正常结束时落盘。`GRHSIM_SNAPSHOT_CYCLE` 指定未来客体拍进行一次保存，写盘后释放 DRAM 事件记录。`GRHSIM_SNAPSHOT_PATH` 可指定路径。默认文件名含进程号。`--load-snapshot` 在新进程内恢复，可重新选择窗口、采样方式，亦可再次保存。
+
+### 当前适用范围
+
+- 仅使用可信的本地快照。要求单核、单时钟、单缓冲、线性内存、相同程序和启动输入。Difftest 恢复模型、调度状态、待比较事件、NEMU 寄存器、CSR、LR/SC 保留状态、中断输入、待核对的 store、DUT 与参考和黄金内存映射，以及 SD 卡位置。外部文件内容、波形句柄和调试历史不迁移。
+- 启用参考检查时，NEMU 的私有布局限定为 `ready-to-run 05f8ea68` 的 KMHv2 单核参考库。运行时 `--no-diff` 要求保存与恢复模式一致。超过 256 MiB 的映射使用 Linux `PAGEMAP_SCAN`。DRAMsim3 通过带时间戳的已接受请求和已取出响应重建控制器，内存随记录的事务数增长，恢复耗时随保存前拍数增长。未启用快照时不保留这份历史。
+
+### GRHSIM 后端收敛复测
+
+香山 Difftest 的[后端目录](../../testcase/xiangshan/difftest/src/test/csrc/grhsim/)负责波形窗口、快照调度、稀疏内存、NEMU 状态和 DRAMsim3 事务回放。波形复用原有的两个采样回调。只有请求采集快照时才包装 DRAM 控制器。公共层保留模拟器初始化、拍末与退出入口，允许后端访问检查器状态，并在 GRHSIM 实例中保存卡死计时器。公共 RAM、参数解析、参考代理和主程序均保持上游版本。整机快照格式更新为 v6，恢复时仍校验同一可执行文件。
+
+本机归档位于 `ptmp/firrtl-ingest/F63/backend/rounds/R02`。复用[宽整数复测](#宽整数复测)的 830 个生成文件，独立执行插桩编译、完整 CoreMark 训练和正式编译，分别为 91.80、76.89、75.81 s。四种波形和快照开关组合、无 DRAMsim3 及编译期 `NO_DIFF=1` 构建均通过。后者会拒绝快照请求。
+
+在客体拍 150,000 和 220,000 两次保存并跨进程恢复，剩余 247,209 和 85,149 条提交与连续运行逐条相符。四个 FST 窗口、八项负例、运行时 `--no-diff` 和 Linux 恢复均通过。滚动保存至同一路径时，四次采集中最后一次位于 1,019,301 客体拍。回放 3,294 个 DRAM 事件后继续执行到 1,100,000 模型拍，PC、计数和 DRAM 统计与连续执行一致。
+
+另用本地 Difftest 重编 GSIM 和四线程 Verilator 宿主，复用两者各自的模型对象。三方完整 CoreMark 的对齐报告 `compat/verilator/alignment.json` 与[原始报告](#三方-coremark-行为对齐)逐字节相同。GRHSIM 与 Verilator 的 493,499 条提交完全一致，GSIM 仍在首次读取 `mtime` 时出现差异。MicroBench 正常结束，Linux 300 s 和 600 s 均运行至时限，无断言或比对错误。
+
+功能验证结束后单独运行同一 CCD 的八进程正式三对，使用固定的 GSIM PGO 基准。48 次运行全部到达 GOOD TRAP，未生成 FST 或快照。GRHSIM 单进程中位速度较[收敛前](#去掉-boost-后的正式三对)变化 +0.23%，总吞吐变化 +0.05%。两次独立测量未见明显回退。
+
+| 引擎 | 三批墙钟 s | 墙钟中位 s | 单进程 kHz | 总 kHz |
+| --- | --- | ---: | ---: | ---: |
+| GRHSIM | 42.00506 / 41.44635 / 41.16854 | 41.44635 | 7.38223 | 58.41672 |
+| GSIM | 62.00575 / 62.82695 / 62.24765 | 62.24765 | 4.93301 | 38.91360 |
+
+总吞吐比 1.501190×。复核时使用冻结清单中的工具路径。
+
+```bash
+base="$PWD/ptmp/firrtl-ingest/F63"
+make -f scripts/f63/Makefile DEBUG_ROOT="$base/backend" DBG="$base/backend/rounds/R02" \
+  DBG_TOOLS="$base/noboost/build" LABEL=official debug-check debug-report
+```
+
+### 原生调试接口首轮构建与复测
+
+原生 GRHSIM 使用[上一轮的两套冻结输入](#构建与输入)和顶层 `wolvrix/` 的本地绑定。启动器及 Difftest 使用工作区版本，直接调用 Difftest 的 `emu-mk` 和 `emu`。生成耗时 420.75 s，峰值 RSS 61,827,652 KiB。所有生成文件的 SHA-256 与上一轮逐一相同。`native-debug/rounds/R01` 复用本次 R00 的发射文件，对最终宿主独立编译和训练。插桩编译 89.40 s，完整训练 77.75 s，正式编译 83.34 s。正式版 `.text` 为 37,052,386 字节，程序和画像摘要前缀分别为 `7616b0b8de25` 和 `611dc805f139`。
+
+原生调试接口首轮正式三对中，GRHSIM 为 41.89498 s、7.38503 kHz，GSIM 为 62.06349 s、4.95623 kHz，墙钟比 1.481406×。另用 `vsNative` 穿插 13 批，与仅保留模型接口的原生版比较。两版 GRHSIM 单进程中位分别为 7.36620 和 7.37082 kHz，批墙钟原始变化 +1.854%，GSIM 插值校正后 +1.715%。
+
+在本机保留原生输入、工具和静态 GSIM 的条件下通过 [debug.mk](../../scripts/f63/debug.mk) 复算或重跑。`debug-gen` 适用于仅更改启动器或宿主的情况。更改 Wolvrix 源码时使用 `debug-gen-local` 构建绑定并发射模型。
+
+```bash
+make -f scripts/f63/Makefile debug-check
+make -f scripts/f63/Makefile debug-report LABEL=official
+make -f scripts/f63/Makefile debug-report LABEL=vsNative
+
+root="$PWD/ptmp/firrtl-ingest/F63/native-debug-next"
+make -f scripts/f63/Makefile DEBUG_ROOT="$root" debug-gen debug-build debug-micro
+make -f scripts/f63/Makefile DEBUG_ROOT="$root" debug-linux SECONDS_RUN=300
+make -f scripts/f63/Makefile DEBUG_ROOT="$root" debug-trace debug-functional debug-periodic
+make -f scripts/f63/Makefile DEBUG_ROOT="$root" debug-linux SECONDS_RUN=600
+make -f scripts/f63/Makefile DEBUG_ROOT="$root" debug-pairs LABEL=official
+make -f scripts/f63/Makefile DEBUG_ROOT="$root" debug-dev LABEL=vsNative
+```
+
+### 原生调试功能验收
+
+使用与计时相同的 R01 正式程序。`debug-check` 重读 `native-debug/rounds/R01/functional/` 的日志、FST、快照大小和 DRAM 统计。比较的是保存后所有提交记录的序号及内容摘要，恢复时不再执行保存点之前的客体指令。完整 CoreMark 两轮到 `GOOD TRAP 0x80001ca0`，663,692 条指令、302,639 模型拍、302,645 客体拍、2,515 ms。五项 CRC 与基线一致。两通道共读 277 次、写 0 次。连续运行的 493,499 条提交摘要前缀为 `7204eb4d212c`，与 V146src 的 GRHSIM 一致。
+
+| 场景 | 实测结果 |
+| --- | --- |
+| CoreMark 第一次保存与恢复 | 客体拍 150,000，251,716 字节，重建 466 个 DRAM 事件，后续 247,209 条提交一致 |
+| 恢复后再次保存并用第三个进程加载 | 客体拍 220,000，254,018 字节，重建 468 个 DRAM 事件，后续 85,149 条提交一致 |
+| 独立 libfst 回读 | 每份 551,880 个变量。低沿时间 10,000–10,003，恢复后双沿 320,000–320,007。检查时钟、复位、窗口和计时器 |
+| 同时启用两项功能 | 客体拍 15,000 保存，双沿记录模型拍 14,992–14,998。恢复时改为低沿记录模型拍 15,002–15,005。两次运行到模型拍 20,000 时 PC、指令数和 DRAM 统计相同 |
+| 首提交滚动保存 | 启用 NEMU 和 `--no-diff` 时分别从客体拍 1,082 和 1,080 恢复。到模型拍 10,000 均为 6,787 条指令 |
+| Linux 定点恢复 | 客体拍 250,000 恢复 2,754 个 DRAM 事件，到模型拍 350,000 共 1,581,316 条指令，后续 392,625 条提交相同 |
+| Linux 滚动覆盖同一路径 | 捕获 5 次，从最新的客体拍 946,333 恢复 3,270 个 DRAM 事件。到模型拍 1,100,000 共 4,933,932 条指令，两次运行的 PC 和 DRAM 统计相同 |
+
+8 个错误用例均被拒绝，包括截断、DRAM 配置变化、请求过去或未到达的保存点、波形路径不可用、参考模式不符、输出路径冲突及输入硬链接冲突。额外用最小模型和真实 DPI 验证四组 `EMU_TRACE` 与 `EMU_SNAPSHOT` 组合的编译和链接，拒绝 5 项非法构建与 4 项被裁剪功能的运行请求。release 的 `make test` 通过混合语言、模型保存恢复、坏快照和 FST 读回测试。
+
+## 原生 Difftest 整机复测
+
+### 构建与输入
+
+2026-12-17 起使用 [原生测试入口](../../scripts/f63/native.mk)。主仓基于 `fe6563e`，按 gitlink 从本机复制香山 `adc5d2495`、Difftest `99548cd48`、ready-to-run `05f8ea68` 和其余依赖。两个后端分别在 `ptmp/` 下构建，原始检出不写入构建产物。两侧均保留单核 DefaultConfig、完整两轮 CoreMark、seed 0、NEMU 和 DRAMsim3。镜像、NEMU、DRAM 库及配置与 F62 按 SHA-256 核对。
+
+- GRHSIM 按 [grhsim-release](../../grhsim-release/README.md) 的 `emu-mk GRHSIM=1` 接口生成。原样复制 `9e78aa6` 的启动器，私有环境加载主仓 `wolvrix/` 的本地绑定（本轮为 `a4d635be`）。使用启动器默认分图和发射参数。标准 DPI-C 的 `SimTop.fir` SHA-256 为 `97d1ed25bc82405a94b3503e98ac32a78bc778b6445a86da026419a0d38bf916`。
+- GSIM 用 `4ffac766` 重新生成模型。香山 `GSIM=1` 额外传入 `--difftest-config G`，生成 `difftest-extmodule.cpp`。对应的 `SimTop.fir` SHA-256 为 `a72ade09dce65f4460e412d2ed9e1d26f6b5ce5c2f7b2227cb36a8e86efb8d22`。两侧分别保留配套的 FIRRTL 和生成源，核对相同的 Difftest 状态定义及 DPI 实现。
+- 香山顶层 `Makefile.pdb` 会覆盖从环境传入的 `SIM_LDFLAGS`。发射后将 `GRHSIM_MODEL_DIR` 交给 Difftest 自带的 `emu GRHSIM=1`，在链接时保留 PGO、libfst 和 Difftest 的外部库。训练版和正式版均检查 `dump_waveform`、`save_snapshot`、`load_snapshot` 符号。计时不调用这些接口。本节记录的是原生宿主接入整机调试命令行前的结果。下节的补丁式宿主仅供历史实验复核。
+
+### 双侧独立 LLVM PGO
+
+两侧均使用 Clang 22.1.2，28 路编译，训练阶段禁用 SLP，完整跑完 CoreMark 后合并画像，再用 `-O3 -march=native` 和各自的画像重新编译模型和宿主。生成用时取外层 Make 目标墙钟，包括从原始 FIRRTL 到 C++ 的完整流程，不含 Mill 导出 FIRRTL。内层生成器分别为 418.91 和 436.46 秒。首次链接失败的目录单独保存于 `native/rejected/pdb-link/`，表中仅统计从空目录成功构建的记录。
+
+| 引擎 | C++ 生成 s | 峰值 RSS KiB | .cpp 数 | 插桩编译及链接 s | 训练 s | 正式编译及链接 s | 正式版 .text 字节 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GRHSIM | 419.23 | 61,817,572 | 824 | 83.48 | 79.18 | 74.63 | 37,030,258 |
+| GSIM | 436.68 | 91,647,288 | 289 | 169.04 | 124.88 | 317.96 | 55,267,986 |
+
+GRHSIM 生成时间和峰值内存均在 F63 上限内。GRHSIM 的正式程序和画像 SHA-256 前缀为 `750e6ee26ebb` 和 `5421a54aca92`，GSIM 为 `63c8535f53ce` 和 `6552229ae487`。另用正式程序单独打开提交日志，GRHSIM 的 493,499 条提交（`7204eb4d212c`）和 GSIM 的 493,554 条（`320c6073fcc8`）分别与 V146src 对应侧的完整摘要和三个计时器读取点一致。保留原有 RTC 差异。
+
+### 原生宿主正式三对
+
+按 `G H H G G H` 跑六批，CPU 0–7 每核一个单线程进程。每批各自复制一份程序，ASLR 关闭，基址均为 `0x555555554000`。144 个放置样本通过校验，最大启动偏差 0.436 ms，八路重叠至少 96.15%，SMT 最高 1.159%，off-CPU 最高 0.166%。两侧各 24 次均以 `GOOD TRAP` 退出于 `0x80001ca0`，五项 CRC、指令数、客体拍数、计时、双通道读 141 + 136 和零写均与各自训练一致。
+
+| 引擎 | 三批墙钟 s | 墙钟中位 s | 单进程 kHz | 总 kHz | 宿主指令 G | 周期 G | 分支 G | 失误 G | ic_cache_fill_sys G |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GRHSIM | 42.40811 / 42.25026 / 42.32680 | 42.326796 | 7.30618 | 57.20159 | 256.873 | 202.186 | 19.236 | 1.596 | 21.038 |
+| GSIM | 62.38446 / 62.49496 / 62.23579 | 62.384463 | 4.90404 | 38.82826 | 389.206 | 298.564 | 33.978 | 1.809 | 42.867 |
+
+三对墙钟比分别为 1.471050、1.479162、1.470364。按侧取中位再相除为 **1.473876×**，总吞吐比 **1.473195×**。单进程速度按各自实际客体拍数先取批内中位，再取批间中位。完整记录在 `ptmp/firrtl-ingest/F63/native/rounds/R00/x3d/official/`，重新从原始计数、日志和映射复算与 `comparison.json` 一致。
+
+### 复测入口
+
+在本机 F62 环境运行，需保留 Mill/JDK 17、项目 `.venv`、Wolvrix 依赖缓存、F62 第八轮构建环境、GSIM 生成器、DRAMsim3，以及 R00S、V146src 的训练和提交轨迹参考。新建独立工作目录，避免覆盖先前的生成器、模型和画像。
+
+```bash
+make -f scripts/f63/Makefile native-coremark NATIVE="$PWD/ptmp/firrtl-ingest/F63/native-next" LABEL=official
+```
+
+分步执行时先运行 `native-tools`，再对两侧分别运行 `native-rtl`，以 `native-inputs` 冻结两套输入。依次执行 `native-gen`、`native-pgo`、`native-trace`，每一步都用 `SIDE=gsim` 和 `SIDE=grhsim` 各跑一次。最后运行 `native-pairs LABEL=official`。仅重测已验证的程序时换一个 `LABEL`。以下命令复核本次记录。
+
+```bash
+make -f scripts/f63/Makefile native-report LABEL=official
+```
 
 ## F63 前置条件
 

@@ -77,6 +77,18 @@ def worker_dir(folder, side, cpu):
     return folder / f"cpu{cpu}" / "measure" / f"full-{side}"
 
 
+def stage_binary(stage, side):
+    # F62 and the early F63 runs used the GSIM adapter for both engines.
+    # Follow the recorded layout even if another build exists alongside it.
+    digest, recorded = (stage / "binary.sha256").read_text().split()
+    allowed = [stage / "gsim-compile/emu"]
+    if side == "grhsim":
+        allowed.append(stage / "grhsim-compile/emu")
+    if recorded not in map(str, allowed):
+        raise ValueError(f"{stage}: unexpected {side} executable {recorded}")
+    return Path(recorded), digest
+
+
 def check_command(path, exe, training=None):
     # Check the effective invocation as well as the hashes copied by make.
     manifest = [line.split(maxsplit=1)[1] for line in (path / "inputs.sha256").read_text().splitlines()]
@@ -108,7 +120,7 @@ def check_independent_training(root, plan):
     for role in ("candidate", "control"):
         source = Path(plan[role]).resolve()
         profile = source / "pgo"
-        exe = source / "train/gsim-compile/emu"
+        exe, digest = stage_binary(source / "train", "grhsim")
         for path in (exe, profile / "train.time", profile / "train.log",
                      profile / "train.profraw", profile / "default.profdata"):
             info = path.stat()
@@ -116,11 +128,25 @@ def check_independent_training(root, plan):
             if not info.st_size or path.resolve() != path or key in seen:
                 raise ValueError(f"{path}: missing or shared training evidence")
             seen.add(key)
-        if (source / "train/binary.sha256").read_text().split() != [sha256(exe), str(exe)]:
+        if sha256(exe) != digest:
             raise ValueError(f"{source}: wrong training executable")
         first = plan["order"].index(role) + 1
         path = worker_dir(root / f"{first:02}-{role}", "grhsim", 0)
         check_command(path, exe, profile)
+
+
+def copy_image(image, side, source):
+    original, digest = stage_binary(source / "use", side)
+    exe = image / original.relative_to(source)
+    exe.parent.mkdir(parents=True)
+    for path in ("train", "use/options", "use/slp"):
+        (image / path).symlink_to(source / path)
+    exe.with_name("difftest-mma-worker").symlink_to(original.with_name("difftest-mma-worker"))
+    subprocess.run(["cp", "--reflink=never", "--sparse=never", original, exe], check=True)
+    if sha256(exe) != digest:
+        raise ValueError(f"{source}: PGO binary changed")
+    (image / "use/binary.sha256").write_text(f"{digest}  {exe}\n")
+    return exe
 
 
 def launch(folder, side, source, make):
@@ -128,15 +154,7 @@ def launch(folder, side, source, make):
     # run recipe hashes the image on each worker's own CPU before the barrier.
     os.sched_setaffinity(0, {2})
     image = folder / "image"
-    exe = image / "use/gsim-compile/emu"
-    exe.parent.mkdir(parents=True)
-    for path in ("train", "use/options", "use/slp", "use/gsim-compile/difftest-mma-worker"):
-        (image / path).symlink_to(source / path)
-    subprocess.run(["cp", "--reflink=never", "--sparse=never", source / "use/gsim-compile/emu", exe], check=True)
-    digest = sha256(exe)
-    if digest != (source / "use/binary.sha256").read_text().split()[0]:
-        raise ValueError(f"{source}: PGO binary changed")
-    (image / "use/binary.sha256").write_text(f"{digest}  {exe}\n")
+    exe = copy_image(image, side, source)
     os.sched_setaffinity(0, {MONITOR})
     barrier = folder / "barrier"
     workers = {}
@@ -145,7 +163,7 @@ def launch(folder, side, source, make):
             fcntl.flock(lock, fcntl.LOCK_EX)
             for cpu in CPUS:
                 cmd = ["taskset", "-c", str(cpu), *make, f"CPU={cpu}", f"SIDE={side}", "LABEL=full",
-                       f"RUN={folder}/cpu{cpu}", f"OUT={image}", f"X3D_BARRIER={barrier}",
+                       f"RUN={folder}/cpu{cpu}", f"OUT={image}", f"RUN_EXE={exe}", f"X3D_BARRIER={barrier}",
                        f"PROFILE={source}/pgo", f"REFERENCE={source}/pgo",
                        f"PYTHON=taskset -c {MONITOR} {sys.executable}"]
                 with (folder / f"cpu{cpu}.log").open("w") as log:
@@ -233,7 +251,7 @@ def check_barrier(folder, side, spans):
 
 
 def read_batch(folder, side, source):
-    exe = folder / "image/use/gsim-compile/emu"
+    exe, digest = stage_binary(folder / "image/use", side)
     profile = source / "pgo"
     # Historical plans and worker manifests retain their original absolute
     # paths. Only the training evidence may have moved to the archive.
@@ -257,7 +275,8 @@ def read_batch(folder, side, source):
     result = summarize(side, runs, spans)
     if not {"cycles:u", "instructions:u", "branches:u", "branch-misses:u", "ic_cache_fill_sys:u"} <= result["events"].keys():
         raise ValueError(f"{folder}: missing F62 perf counters")
-    if result["binary"] != sha256(exe) or result["profile"] != sha256(profile / "default.profdata"):
+    if (result["binary"] != digest or digest != sha256(exe)
+            or result["profile"] != sha256(profile / "default.profdata")):
         raise ValueError(f"{folder}: binary/profile mismatch")
     result.update(check_placement(json.loads((folder / "placement.json").read_text()), exe, spans))
     return result, runs
@@ -350,7 +369,10 @@ if __name__ == "__main__":
             plan.update(order=INTERLEAVED, candidate=plan.pop("grhsim"), control=str(control))
         if "gsim" in plan["order"]:
             reference = Path(plan["gsim"])
-            check_reference(sha256(reference / "use/gsim-compile/emu"), sha256(reference / "pgo/default.profdata"))
+            exe, digest = stage_binary(reference / "use", "gsim")
+            if sha256(exe) != digest:
+                raise ValueError(f"{reference}: PGO binary changed")
+            check_reference(digest, sha256(reference / "pgo/default.profdata"))
         root.mkdir(parents=True)
         save(root / "plan.json", plan)
     results = []
