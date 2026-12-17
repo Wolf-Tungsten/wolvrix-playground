@@ -340,3 +340,16 @@ def model_flags(compiler: str) -> tuple[str, ...]:
             if _passes_backend_probes(compiler, flags, tmp):
                 return flags
     raise RuntimeError(f'{compiler}: failed backend soundness probes even with -fno-slp-vectorize')
+
+
+@cache
+def schedule_cmov_flags(compiler: str) -> tuple[str, ...]:
+    """Check the selected ISA and LLVM option together before compiling the model."""
+    if platform.machine() not in ('x86_64', 'AMD64') or not compiler_is_clang(compiler):
+        raise ValueError('--pgo-stage2-keep-cmov requires x86-64 Clang')
+    extra = ('-mllvm', '-x86-cmov-converter=false')
+    flags = model_flags(compiler) + extra
+    with tempfile.TemporaryDirectory(prefix='grhsim-cmov-') as folder:
+        if not _passes_backend_probes(compiler, flags, Path(folder)):
+            raise RuntimeError(f'{compiler}: --pgo-stage2-keep-cmov failed backend probes')
+    return extra

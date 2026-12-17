@@ -745,6 +745,73 @@ class CleanFlowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'pgo-stage2-sparse-commit'):
                     flow.Pipeline(args).run_existing()
 
+    def test_stage2_cmov_flags_are_scoped_and_change_only_schedule_cache_keys(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            args = arguments(out)
+            args.pgo_stage2_keep_cmov = True
+            with self.assertRaisesRegex(ValueError, 'requires --pgo-calibrate'):
+                flow.Pipeline(args)
+            args.pgo_calibrate = args.postcut_refine = True
+            args.objcache = out / 'objects'
+            pipe = flow.Pipeline(args)
+            labels = out / 'labels.txt'
+            labels.write_text('0\n1\n')
+            names = ['grhsim_Gunit_model_sched_7.cpp', 'grhsim_Gunit_model_sched_commit_1.cpp',
+                     'grhsim_Gunit_model_eval.cpp', 'wrapper.cpp']
+
+            def replay_or_run(cmd, log, **kwargs):
+                if 'replay' not in cmd:
+                    return flow.Pipeline.run_command(pipe, cmd, log, **kwargs)
+                pkg = log.parent / 'package'
+                pkg.mkdir()
+                (pkg / 'Makefile').write_text('SRCS := ' + ' '.join(names) + '\n')
+                for i, name in enumerate(names):
+                    (pkg / name).write_text(f'int f{i}() {{ return {i}; }}\n')
+
+            # Use a portable flag in this test so the cache path also runs on GCC.
+            extra = ('-DTEST_SCHEDULE=1',)
+            with patch.object(flow, 'schedule_cmov_flags', return_value=extra) as flags:
+                pipe.write_configuration()
+                cfg = flow.read(out / 'configuration.json')
+                self.assertTrue(cfg['pgo_stage2_keep_cmov'])
+                self.assertEqual(cfg['stage2_schedule_extra_flags'], list(extra))
+                for idx, (probe, hits) in enumerate(((True, 0), (False, 3), (False, 4), (True, 4))):
+                    stage = out / str(idx)
+                    flags.reset_mock()
+                    with patch.object(pipe, 'harness', return_value=stage / 'emu'), \
+                         patch.object(pipe, 'run_command', side_effect=replay_or_run) as run:
+                        pipe.emit(stage, labels, emit_pgo_probe_hooks=probe)
+                    self.assertEqual(flags.called, not probe)
+                    modified = [Path(cmd[cmd.index('-c') + 1]).name for call in run.call_args_list
+                                for cmd in [call.args[0]] if extra[0] in cmd]
+                    self.assertEqual(modified, [names[0]] if idx == 1 else [])
+                    self.assertEqual(flow.read(stage / 'objcache-stats.json')['cache_hits'], hits)
+            flow.save(out / 'result.json', {'retained': '1'})
+            args.pgo_stage2_keep_cmov = False
+            with self.assertRaisesRegex(ValueError, 'pgo-stage2-keep-cmov'):
+                flow.Pipeline(args).run_existing()
+
+    def test_cmov_backend_check_uses_selected_target_and_rejects_unsupported_compilers(self):
+        import grhsim_compiler as gc
+        extra = ('-mllvm', '-x86-cmov-converter=false')
+        base = ('-std=c++20', '-O3', '-march=native', '-mno-avx512vl')
+        gc.schedule_cmov_flags.cache_clear()
+        self.addCleanup(gc.schedule_cmov_flags.cache_clear)
+        with patch.object(gc.platform, 'machine', return_value='x86_64'), \
+             patch.object(gc, 'model_flags', return_value=base), \
+             patch.object(gc, '_passes_backend_probes', side_effect=[True, False]) as probes:
+            self.assertEqual(gc.schedule_cmov_flags('test-clang++'), extra)
+            self.assertEqual(probes.call_args.args[1], base + extra)
+            with self.assertRaisesRegex(RuntimeError, 'failed backend probes'):
+                gc.schedule_cmov_flags('bad-clang++')
+            with patch.object(gc, 'compiler_is_clang', return_value=False), \
+                 self.assertRaisesRegex(ValueError, 'requires x86-64 Clang'):
+                gc.schedule_cmov_flags('test-g++')
+        with patch.object(gc.platform, 'machine', return_value='aarch64'), \
+             self.assertRaisesRegex(ValueError, 'requires x86-64 Clang'):
+            gc.schedule_cmov_flags('arm-clang++')
+
     def test_cycle_instrument_supports_sharded_wrapper_files(self):
         from repcut_cycle_instrument import instrument_package_sources
         with tempfile.TemporaryDirectory() as temp:
@@ -1194,6 +1261,8 @@ class CleanFlowTests(unittest.TestCase):
         default = plan()
         self.assertEqual(default, plan('--repcut-bitmask-boundary', '--pgo-parallel-solve'))
         self.assertFalse(default['pgo_stage2_sparse_commit'])
+        self.assertFalse(default['pgo_stage2_keep_cmov'])
+        self.assertEqual(plan('--pgo-stage2-keep-cmov'), dict(default, pgo_stage2_keep_cmov=True))
         late = plan('--pgo-stage2-sparse-commit')
         self.assertEqual(late, dict(default, pgo_stage2_sparse_commit=True))
         stable = plan('--pgo-stable-solve')

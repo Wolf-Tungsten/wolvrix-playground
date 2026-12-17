@@ -33,7 +33,7 @@ import threading
 import time
 import atexit
 from contextlib import contextmanager, nullcontext
-from grhsim_compiler import compiler_is_clang, model_flags
+from grhsim_compiler import compiler_is_clang, model_flags, schedule_cmov_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'scripts'
@@ -441,6 +441,9 @@ class Pipeline:
         self.pgo_stage2_sparse_commit = bool(getattr(args, 'pgo_stage2_sparse_commit', False))
         if self.pgo_stage2_sparse_commit and not self.pgo_calibrate:
             raise ValueError('--pgo-stage2-sparse-commit requires --pgo-calibrate')
+        self.pgo_stage2_keep_cmov = bool(getattr(args, 'pgo_stage2_keep_cmov', False))
+        if self.pgo_stage2_keep_cmov and not self.pgo_calibrate:
+            raise ValueError('--pgo-stage2-keep-cmov requires --pgo-calibrate')
         self.pgo_feedback_refine = bool(getattr(args, 'pgo_feedback_refine', False))
         if self.pgo_feedback_refine and not (self.performance and self.pgo_global_repartition and
                                              self.postcut_local_refine and self.postcut_fused_barrier):
@@ -1201,7 +1204,7 @@ class Pipeline:
                       defer_compile=self.pgo_parallel_solve)
             if self.pgo_parallel_solve:
                 def compile_clean(jobs):
-                    self.compile(source_stage, jobs=jobs)
+                    self.compile(source_stage, jobs=jobs, probe_stage=True)
         self.stage('instrument and run short PGO probe')
         probe_images = [self.args.image.resolve(), *self.pgo_extra_images]
         if self.pgo_buckets >= 2:
@@ -1521,7 +1524,7 @@ class Pipeline:
         else:
             self.run_command(replay, stage / 'replay.log')
         if not defer_compile:
-            self.compile(stage)
+            self.compile(stage, probe_stage=emit_pgo_probe_hooks)
 
     def harness(self, stage, *, jobs=None):
         archive = stage / 'package/libgrhsim_SimTop.a'
@@ -1562,7 +1565,7 @@ class Pipeline:
         if result.returncode:
             raise RuntimeError(f'command exited {result.returncode}; log: {log}')
 
-    def compile(self, stage, *, jobs=None):
+    def compile(self, stage, *, jobs=None, probe_stage=False):
         jobs = jobs or self.jobs
         self.stage('compile ' + stage.name)
         filelist = self.out/'input.f'
@@ -1577,6 +1580,11 @@ class Pipeline:
         objects.mkdir()
         names = re.search(r'^SRCS :=(.*)$', (package / 'Makefile').read_text(), re.M)[1].split()
         flags = model_flags(self.cxx)
+        # The clean training binary and the probe overlay share Stage 1 code.
+        # Only the numbered schedule batches of a calibrated replay opt in.
+        extra = schedule_cmov_flags(self.cxx) if self.pgo_stage2_keep_cmov and not probe_stage else ()
+        schedule_re = re.compile(r'grhsim_.+_model_sched_\d+\.cpp')
+        unit_flags = [flags + extra if extra and schedule_re.fullmatch(name) else flags for name in names]
         use_pch = self.enable_pch and compiler_is_clang(self.cxx)
         pch_unit_re = re.compile(r'^(grhsim_.+_model)_(?:state(?:_[^/]+)?|eval|sched_[^/]+|cold_sinks_[^/]+)\.cpp$')
         header_hashes = {}
@@ -1698,6 +1706,8 @@ class Pipeline:
                         tu_digest_dirty = True
 
                 h = hashlib.sha256(compiler_sig)
+                if unit_flags[idx] != flags:
+                    h.update(b'\0UNIT_FLAGS:' + json.dumps(unit_flags[idx]).encode())
                 h.update(b'\0SRC:' + name.encode() + b'\0')
                 h.update(src_digest)
                 seen_hdrs = set()
@@ -1845,7 +1855,7 @@ class Pipeline:
                                 log_file = stage_obj.with_suffix('.log')
                                 try:
                                     self._run_compile_command(
-                                        [self.cxx, *flags, '-pthread', '-I', package, *pch_args,
+                                        [self.cxx, *unit_flags[idx], '-pthread', '-I', package, *pch_args,
                                          '-c', package / name, '-o', target_obj],
                                         log_file)
                                 except RuntimeError:
@@ -1860,7 +1870,7 @@ class Pipeline:
                                     # Changed codegen flags invalidate the cache key. Keep this
                                     # object's retry local to the build and skip the original PCH.
                                     self._run_compile_command(
-                                        [self.cxx, *flags, retry_flag, '-pthread', '-I', package,
+                                        [self.cxx, *unit_flags[idx], retry_flag, '-pthread', '-I', package,
                                          '-c', package / name, '-o', target_obj],
                                         stage_obj.with_suffix('.retry.log'))
                                     target_retries[idx] = retry_flag
@@ -2141,6 +2151,8 @@ class Pipeline:
             raise ValueError('rebuild with the selected --pgo-global-repartition mode')
         if bool(built_config.get('pgo_stage2_sparse_commit', False)) != self.pgo_stage2_sparse_commit:
             raise ValueError('rebuild with the selected --pgo-stage2-sparse-commit mode')
+        if bool(built_config.get('pgo_stage2_keep_cmov', False)) != self.pgo_stage2_keep_cmov:
+            raise ValueError('rebuild with the selected --pgo-stage2-keep-cmov mode')
         built_options = built_config.get('config', {}).get('options', {})
         if built_options != self.config.get('options', {}):
             raise ValueError('rebuild with the selected emitter/runtime model options')
@@ -2187,6 +2199,9 @@ class Pipeline:
                                                   pgo_parallel_solve=self.pgo_parallel_solve,
                                                   pgo_feedback_refine=self.pgo_feedback_refine,
                                                   pgo_stage2_sparse_commit=self.pgo_stage2_sparse_commit,
+                                                  pgo_stage2_keep_cmov=self.pgo_stage2_keep_cmov,
+                                                  stage2_schedule_extra_flags=(schedule_cmov_flags(self.cxx)
+                                                                               if self.pgo_stage2_keep_cmov else ()),
                                                   pgo_p2_seeds=self.pgo_p2_seeds if self.pgo_global_repartition else None,
                                                   pgo_warmup_cycles=self.pgo_warmup_cycles if self.pgo_calibrate else None,
                                                   pgo_sample_cycles=self.pgo_sample_cycles if self.pgo_calibrate else None,
@@ -2404,6 +2419,8 @@ def main():
                         help='gate single-writer scalar register commits on compact 64-bit dirty/enable bitmasks')
     parser.add_argument('--pgo-stage2-sparse-commit', action=argparse.BooleanOptionalAction,
                         help='enable sparse dirty commits after PGO calibration, leaving the graph and probe settings intact')
+    parser.add_argument('--pgo-stage2-keep-cmov', action=argparse.BooleanOptionalAction,
+                        help='disable the x86-64 LLVM cmov-to-branch pass for calibrated schedule batches')
     parser.add_argument('--postcut-model-np1b', action=argparse.BooleanOptionalAction, default=None,
                         help='use experimental Route-I (N-P1b) static post-cut cost model')
     parser.add_argument('--repcut-emit-jobs', type=int, default=None,
@@ -2512,6 +2529,7 @@ def main():
                               pgo_parallel_solve=pipeline.pgo_parallel_solve,
                               pgo_feedback_refine=pipeline.pgo_feedback_refine,
                               pgo_stage2_sparse_commit=pipeline.pgo_stage2_sparse_commit,
+                              pgo_stage2_keep_cmov=pipeline.pgo_stage2_keep_cmov,
                               pgo_p2_seeds=pipeline.pgo_p2_seeds if pipeline.pgo_global_repartition else None,
                               pgo_warmup_cycles=pipeline.pgo_warmup_cycles if pipeline.pgo_calibrate else None,
                               pgo_sample_cycles=pipeline.pgo_sample_cycles if pipeline.pgo_calibrate else None,

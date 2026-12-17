@@ -73,9 +73,73 @@ defaults to zero. In a sparse commit helper, a small scalar register can
 store its next value directly once its outer guard has fired. The helper
 updates reader and producer masks only for changed values. A budget of
 two allows at most two activation and dirty-word writes in total, counting
-each merged producer bank once. The data store itself is outside the budget.
-Probe instrumentation and change-site profiling keep their original guards.
+each merged producer bank once. For scalar registers sharing an enable and
+the same readers, the budget covers the entire group. A change to any member
+activates the shared readers. Each producer dirty bit still depends on its
+own register's comparison. The register stores are outside the budget.
+Probe instrumentation, change-site profiling, conditional mux caches and
+the fallback that tracks reader activation retain their change guards.
 The option has no effect on a dense Stage 1.
+
+## Optional compute optimizations
+
+To try the following options together, append them to `flags` before running
+the plan or build above. Each can also be enabled independently.
+
+```bash
+flags+=" --model-option WOLVRIX_REPCUT_PROPAGATE_COPIES=1"
+flags+=" --model-option WOLVRIX_REPCUT_PRODUCER_ORDER=1"
+flags+=" --pgo-stage2-keep-cmov"
+flags+=" --model-option WOLVRIX_GRHSIM_FACTOR_REDUCTION_PRODUCTS=1"
+flags+=" --model-option WOLVRIX_GRHSIM_PACKED_WORD_SLICES=1"
+flags+=" --model-option WOLVRIX_REPCUT_RETAIN_BROADCAST=1"
+```
+
+The first two model options apply to RepCut units emitted without PGO probe hooks.
+They leave the training graph, operation identifiers and probe layout intact.
+Copy propagation removes internal, unannotated logic assignments with matching
+width and signedness on the private unit clone. It preserves output bindings
+and storage-intent producers. Producer ordering places materialized compute
+results in schedule order within each storage type. This can reduce the number
+of cache lines touched by stores. The two options also work on ordinary
+non-PGO packages when explicitly selected.
+
+`--pgo-stage2-keep-cmov` requires calibration and an x86-64 Clang toolchain
+that passes the backend checks. It disables LLVM's x86 conditional-move
+conversion for numbered schedule files in Stage 2. This includes compute
+and commit batches. Separate commit helpers, precompiled headers, the
+harness and Stage 1 retain their usual flags. The object cache accounts
+for the extra flags on affected files. Use the same options for `--run-only`.
+
+`WOLVRIX_GRHSIM_FACTOR_REDUCTION_PRODUCTS=1` optimizes OR reductions of
+four or more single-bit terms. When the AND terms already inline at the
+same evaluation point, `(a & b) | (a & c) | d | e` can become
+`(a & (b | c)) | d | e`. The emitter groups prefixes in descending order of input frequency, with ties
+resolved by storage slot. It can also test several independent single-bit
+terms with one masked load from a complete eight-byte word. The final
+partial word keeps individual reads. This requires scalar concat reduction
+and preserves separate snapshots, inverted terms and PGO probe code.
+
+`WOLVRIX_GRHSIM_PACKED_WORD_SLICES=1` extends scalar slice packing to
+eight adjacent one-bit results from a single 64-bit word of a wider
+value or a slice with a constant index. For example, bits 64 through 71
+of a 128-bit value can use bits 0 through 7 of its second word. The
+emitter checks the source, destination slots, aliases and change observers.
+For ordered positions on x86-64 with BMI2, the helper gathers bits with
+a shift or PEXT and distributes them to bool bytes with PDEP. Other
+orders and targets retain the portable calculation. Disabling
+`WOLVRIX_GRHSIM_PACKED_SCALAR_SLICES` also disables this option.
+
+`WOLVRIX_REPCUT_RETAIN_BROADCAST=1` applies to fused epoch dispatch
+with the bitmask boundary enabled. If the number of step functions
+matches the worker count, worker i calls function i directly.
+In the all-spin path, the host overwrites the task pointer before
+publishing the next epoch and skips clearing it on ordinary completion.
+The error and shutdown paths still clear it. Worker collection order,
+error priority and condition-variable signaling stay the same.
+
+All six options default to off. The two new model options leave PGO probe
+packages unchanged and add no profiling pass.
 
 ## CPU and model policy
 
