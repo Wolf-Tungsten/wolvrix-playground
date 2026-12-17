@@ -17,3 +17,6 @@
 [submodule "reference/gsim"]
 	path = reference/gsim
 	url = https://github.com/OpenXiangShan/gsim.git
+[submodule "grhsim"]
+	path = grhsim-release
+	url = https://github.com/Wolf-Tungsten/grhsim.git
