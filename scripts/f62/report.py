@@ -5,6 +5,8 @@ from pathlib import Path
 from statistics import median
 import sys
 
+from measure import check_noise
+
 
 def compare(root, labels):
     samples = {side: [] for side in ("grhsim", "gsim")}
@@ -14,11 +16,7 @@ def compare(root, labels):
         for side, runs in samples.items():
             path = root / "measure" / f"{label}-{side}" / "result.json"
             result = json.loads(path.read_text())
-            l3 = result.get("peak_l3_peer_pct", result["peak_peer_pct"])
-            smt = result.get("peak_smt_peer_pct", result["peak_peer_pct"])
-            off_cpu = result["off_cpu_s"] / result["wall_s"] * 100
-            if l3 > 10 or smt > 5 or abs(off_cpu) > 1:
-                raise ValueError(f"{path}: noisy sample (L3 {l3:.2f}%, SMT {smt:.2f}%, off CPU {off_cpu:.2f}%)")
+            check_noise(path, result)
             if runs and any(result[key] != runs[0][key] for key in (
                     "profile", "binary", "guest_cycles", "cycleCnt", "instrCnt", "coremark_ms")):
                 raise ValueError(f"{path}: binary, profile or endpoint changed")

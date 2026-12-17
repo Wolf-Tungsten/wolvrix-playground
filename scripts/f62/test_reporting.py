@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from measure import measure_fast
 from report import compare
 from trace import trace
 
@@ -71,6 +73,68 @@ class ReportTest(unittest.TestCase):
             path.write_text(bad)
             with self.assertRaises(ValueError):
                 trace(path)
+
+
+class FastScreenTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        files = {
+            "emu.log": """DRAMsim3 memory system initialized.
+Running CoreMark for 2 iterations
+Difftest enabled.
+Iterations : 2
+seedcrc : 0xe9f5 crclist : 0xe714 crcmatrix : 0x1fd7 crcstate : 0x8e3a crcfinal : 0x72be
+Total time (ms) : 2,515
+HIT GOOD TRAP at pc = 0x80001ca0
+Core-0 instrCnt = 663,692 cycleCnt = 302,639
+Seed=0 Guest cycle spent: 302,645
+Host time spent: 10,000ms""",
+            "dramsim3.json": json.dumps({i: dict(num_reads_done=n, num_writes_done=0)
+                                         for i, n in enumerate((141, 136))}),
+            "cpu": "2", "binary.sha256": "emu  /emu", "inputs.sha256": "fixed",
+            "options": "-O3 -march=native",
+            "before": "cpu2 0 0 0 0 0\ncpu3 0 0 0 0 0\ncpu18 0 0 0 0 0",
+            "after": "cpu2 100 0 0 0 0\ncpu3 9 0 0 91 0\ncpu18 4 0 0 96 0",
+            "stat.csv": """1200,,cycles:u,100,100.00
+1000,,instructions:u,100,100.00
+200,,branches:u,100,100.00
+7,,branch-misses:u,100,100.00
+100,,ic_cache_fill_sys:u,100,100.00
+10000.00,msec,task-clock,100,100.00
+10000000000,,duration_time,1,100.00""",
+        }
+        for name, content in files.items():
+            (self.root / name).write_text(content)
+        topology = patch("measure.shared_cpus", side_effect=lambda cpu, path: (
+            {2, 18} if "siblings" in path else {2, 3, 18}))
+        topology.start()
+        self.addCleanup(topology.stop)
+
+    def test_no_training_required(self):
+        result = measure_fast(self.root)
+        self.assertEqual(result["wall_s"], 10)
+        self.assertEqual(result["cycles_per_instruction"], 1.2)
+        self.assertNotIn("profile", result)
+
+    def test_invalid_screen(self):
+        for name, old, new in (
+            ("emu.log", "663,692", "663,764"), ("emu.log", "72be", "72bf"),
+            ("emu.log", "GOOD", "BAD"), ("dramsim3.json", "141", "142"),
+            ("options", "-O3", "-O3 -fprofile-use=pgo"),
+            ("stat.csv", "ic_cache_fill_sys:u", "ic_cache_fill_l2:u"),
+            ("stat.csv", "cycles:u,100,", "cycles:u,99,"),
+            ("stat.csv", "100.00", "99.99"), ("stat.csv", "10000.00", "9800.00"),
+            ("after", "9 0 0 91", "11 0 0 89"), ("after", "4 0 0 96", "6 0 0 94"),
+        ):
+            with self.subTest(name=name, old=old):
+                path = self.root / name
+                original = path.read_text()
+                path.write_text(original.replace(old, new))
+                with self.assertRaises(ValueError):
+                    measure_fast(self.root)
+                path.write_text(original)
 
 
 if __name__ == "__main__":

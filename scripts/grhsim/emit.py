@@ -127,7 +127,7 @@ def run_emit(source, top, output, model_dir, args, *, verify_only=False,
 
 
 def generate_staged(source, top, output, model_dir, args, *, frontend=None, ingest_threads=None, flat_output=None,
-                    overwrite=True, from_partition=False, hdlbits_alias=False, checkpoints=True):
+                    overwrite=True, from_simplify=False, from_partition=False, hdlbits_alias=False, checkpoints=True):
     if model_dir == output or model_dir in output.parents:
         raise ValueError(f"Model output overlaps the checkpoint directory: {model_dir}")
     output.mkdir(parents=True, exist_ok=True)
@@ -142,12 +142,17 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
         if session is not None:
             first, second = output / "simplify", output / "partition"
             is_checkpoint = frontend is None and source.suffix.lower() == ".json"
-            result = simplify.run_simplify(source, top, first, args.threads, frontend=frontend, ingest_threads=ingest_threads,
-                                       project_two_state=True, flat_output=flat_output,
-                                       session=session, checkpoint=checkpoints, keep_declared_symbols=is_checkpoint)
-            top = result["top"]
+            if not from_simplify:
+                result = simplify.run_simplify(source, top, first, args.threads, frontend=frontend,
+                                              ingest_threads=ingest_threads, project_two_state=True,
+                                              flat_output=flat_output, session=session, checkpoint=checkpoints,
+                                              keep_declared_symbols=is_checkpoint)
+                top = result["top"]
+                if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
+                    provenance_passes.extend([*result["prefix"], *result["passes"]])
             second_result = partition.run_partition(source, top, second, args.threads, args.capacity,
-                              session=session, checkpoint=checkpoints, keep_declared_symbols=is_checkpoint,
+                              session=session, load_checkpoint=from_simplify, checkpoint=checkpoints,
+                              keep_declared_symbols=is_checkpoint,
                               fixed_cost=getattr(args, "fixed_cost", 0),
                               boundary_cost=getattr(args, "boundary_cost", None),
                               partition_mode=getattr(args, "partition_mode", None),
@@ -163,8 +168,9 @@ def generate_staged(source, top, output, model_dir, args, *, frontend=None, inge
                               duplicate_epsilon=getattr(args, "duplicate_epsilon", None),
                               activity_driven_outputs=getattr(args, "activity_driven_outputs", None),
                               cross_node_values=os.environ.get("WOLVRIX_GRHSIM_CROSS_NODE_VALUES") == "1")
+            top = second_result["top"]
             if os.environ.get("GRHSIM_TRACK_PROVENANCE") == "1":
-                provenance_passes = [*result["prefix"], *result["passes"], *second_result["passes"]]
+                provenance_passes.extend(second_result["passes"])
         candidate = Path(work) / "generated"
         candidate.mkdir()
         run_emit(source, top, output, candidate, args, session=session, checkpoint=checkpoints,
@@ -334,7 +340,8 @@ def begin_generation(row, source, output, model, args):
     cpu = time.process_time()
     if args.model == "event-staged":
         with measure_staged_generation(row, output, started, cpu, from_partition=args.from_partition):
-            generate_staged(source, args.top, output, model, args, from_partition=args.from_partition,
+            generate_staged(source, args.top, output, model, args, from_simplify=args.from_simplify,
+                            from_partition=args.from_partition,
                             hdlbits_alias=args.kind == "hdlbits", checkpoints=not args.no_checkpoints)
         return
     from grhsim.profile import profile_actions
@@ -667,7 +674,9 @@ def main():
     run.add_argument("--case")
     run.add_argument("--kind", choices=("hdlbits", "trace", "fixture"))
     run.add_argument("--generate-only", action="store_true")
-    run.add_argument("--from-partition", action="store_true", help="load a verified partition GRH checkpoint")
+    replay = run.add_mutually_exclusive_group()
+    replay.add_argument("--from-simplify", action="store_true", help="load a verified simplify GRH checkpoint")
+    replay.add_argument("--from-partition", action="store_true", help="load a verified partition GRH checkpoint")
     run.add_argument("--semantic-ownership-output", type=Path,
                      help="write first-layer Compute ownership in event-two-layer mode")
     run.add_argument("--no-checkpoints", action="store_true", help="skip writing stage boundary checkpoints")
@@ -712,6 +721,8 @@ def main():
     if args.command == "traces" and any(capacity < 1 for capacity in args.capacities):
         parser.error("--capacities must be positive")
     if args.command == "run":
+        if args.from_simplify and (args.model != "event-staged" or args.input.suffix.lower() != ".json"):
+            parser.error("--from-simplify requires an event-staged GRH JSON checkpoint")
         if args.model == "event" and args.kind is None:
             parser.error("event is the reference for an HDLBits or F50 fixture")
         if args.model == "event" and args.dynamic_counts:

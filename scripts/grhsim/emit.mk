@@ -5,6 +5,7 @@ GRHSIM_TEST_CXXFLAGS ?= -std=c++20 -O2 -Wno-psabi
 GRHSIM_TEST_CASE_JOBS ?= 8
 GRHSIM_TEST_COMPILE_JOBS ?= 1
 GRHSIM_EMIT_COMPILE ?= 1
+GRHSIM_EMIT_FROM_SIMPLIFY ?= 0
 GRHSIM_EMIT_FROM_PARTITION ?= 0
 GRHSIM_PIPELINE_STORE_CHECKPOINTS ?= 1
 GRHSIM_FLAT_PROBE ?= $(REPO_ROOT)/ptmp/firrtl-ingest/F50/complete/xiangshan_flat_grh.json
@@ -102,6 +103,7 @@ run_grhsim_emit: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	@mkdir -p "$(GRHSIM_EMIT_OUTPUT)"
 	@set -o pipefail; $(GRHSIM_RUN_EMIT) run --input "$(GRHSIM_PIPELINE_INPUT)" --output "$(GRHSIM_EMIT_OUTPUT)" \
 		$(if $(GRHSIM_PIPELINE_TOP),--top "$(GRHSIM_PIPELINE_TOP)") $(if $(filter 0,$(GRHSIM_EMIT_COMPILE)),--generate-only) \
+		$(if $(filter 1,$(GRHSIM_EMIT_FROM_SIMPLIFY)),--from-simplify) \
 		$(if $(filter 1,$(GRHSIM_EMIT_FROM_PARTITION)),--from-partition) \
 		$(if $(strip $(GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT)),--semantic-ownership-output "$(GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT)") \
 		$(if $(filter 0,$(GRHSIM_PIPELINE_STORE_CHECKPOINTS)),--no-checkpoints) \

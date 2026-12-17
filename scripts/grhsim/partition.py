@@ -69,7 +69,7 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
                duplicate_decisions=None, activity_driven_outputs=None, same_activity=None,
                split_activity=False, split_activity_min_members=None, stats_args=(), input_stats_args=(),
                verify_events=False, verify_events_diagnostic_limit=None, legacy_verifier_report=None,
-               semantic_ownership_output=None, keep_declared_symbols=True):
+               semantic_ownership_output=None, keep_declared_symbols=True, load_checkpoint=False):
     event_two_layer = partition_mode == EVENT_TWO_LAYER_MODE
     if event_contract is None:
         setting = os.environ.get("GRHSIM_EVENT_CONTRACT", "")
@@ -105,8 +105,8 @@ def run_partition(source, top, output, threads, capacity=DEFAULT_CAPACITY, *, se
               "read": loads, "guide": guide_passes, "passes": passes, "success": False}
     wall, cpu = time.perf_counter(), time.process_time()
     try:
-        replay = session is None
-        with (simplify.wolvrix.Session() if replay else nullcontext(session)) as session, \
+        replay = session is None or load_checkpoint
+        with (simplify.wolvrix.Session() if session is None else nullcontext(session)) as session, \
                 tempfile.TemporaryDirectory(dir=output, prefix="partition-") as work:
             work = Path(work)
             if replay:

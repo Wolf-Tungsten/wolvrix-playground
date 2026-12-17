@@ -1,7 +1,9 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
+include $(ROOT)/scripts/f62/boost.mk
 WORK ?= $(ROOT)/ptmp/firrtl-ingest/F62
+export DRAMSIM3_HOME ?= $(WORK)/DRAMsim3
 ROUND ?= R00
 RUN := $(WORK)/rounds/$(ROUND)
 XS ?= $(WORK)/XiangShan
@@ -16,6 +18,10 @@ GEN_ENV = $(if $(GEN_ALLOCATOR),LD_PRELOAD="$(GEN_ALLOCATOR)" MALLOC_CONF="$(GEN
 GSIM_HOME ?= $(WORK)/gsim
 GSIM_BIN ?= $(GSIM_HOME)/build/gsim/gsim
 GSIM_DIR := $(WORK)/rounds/R00/gsim
+# The frozen reference is independent of the writable GSIM build directories.
+FROZEN_GSIM := $(WORK)/deps/rounds/R00S/gsim
+X3D_GSIM_DIR ?= $(if $(wildcard $(FROZEN_GSIM)/use/binary.sha256),$(FROZEN_GSIM),$(WORK)/rounds/R00S/gsim)
+X3D_CONTROL ?= R12-x3d
 GRH_DIR := $(RUN)/grhsim
 GRH_SOURCE ?= $(GRH_DIR)/model
 TRAIN_SLP ?= 1
@@ -40,11 +46,17 @@ unexport GRHSIM_EVENT_CONTRACT GRHSIM_GUIDE_SOURCE GRHSIM_GUIDE_SAMPLE_PREFIX
 unexport GRHSIM_SIMPLIFY_SPLIT_ARRAYS GRHSIM_PARTITION_SCALAR_STATE_READ_LOCALIZATION
 unexport GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES GRHSIM_TRACK_PROVENANCE
 LOCAL_MAKE = $(MAKE) --no-print-directory -C $(ROOT) PYTHON=$(PYTHON) WOLVRIX_BUILD_DIR=$(TOOLS)
-GEN_OPTS = GRHSIM_PARTITION_MODE=event-two-layer GRHSIM_EVENT_PARTITION_CAPACITY=15 \
+COMMON_GEN_OPTS = GRHSIM_PARTITION_MODE=event-two-layer \
 	GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1 GRHSIM_PARTITION_DUPLICATE_EPSILON=0.01 \
-	GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING=0 GRHSIM_EMIT_MAX_FUNCTION_OPS=64 \
+	GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING=0 \
 	GRHSIM_EMIT_MAX_TU_FUNCTIONS=32 GRHSIM_PARTITION_DISPATCH=gsim-byte \
-	GRHSIM_EVENT_DYNAMIC_COUNTS=0 GRHSIM_PIPELINE_THREADS=16 GRHSIM_XS_GENERATION_TIMEOUT=1800s
+	GRHSIM_EVENT_DYNAMIC_COUNTS=0 GRHSIM_PIPELINE_THREADS=16
+GEN_OPTS = $(COMMON_GEN_OPTS) GRHSIM_EVENT_PARTITION_CAPACITY=15 \
+	GRHSIM_EMIT_MAX_FUNCTION_OPS=64 GRHSIM_XS_GENERATION_TIMEOUT=1800s
+SIMPLIFY_CHECKPOINT ?= $(WORK)/rounds/V131-x3d/grhsim/simplify/simplify.json
+FAST_GEN_OPTS = $(COMMON_GEN_OPTS) GRHSIM_EVENT_PARTITION_CAPACITY=16 \
+	GRHSIM_PARTITION_SEGMENT_MAX_OPS=3840 GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET=65536 \
+	GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET=262144 GRHSIM_EMIT_MAX_FUNCTION_OPS=128
 DIFFTEST = $(MAKE) --no-print-directory -C $(XS)/difftest GSIM=1 WITH_DRAMSIM3=1 NUM_CORES=1 WITH_CHISELDB=0 WITH_CONSTANTIN=0 \
 	EMU_THREADS=0 RTL_DIR=$(RTL) GEN_CSRC_DIR=$(XS)/build/generated-src GEN_VSRC_DIR=$(XS)/build/generated-src \
 	GSIM_CXX=$(CLANG) EMU_OPTIMIZE='$(OPT)' GSIM_BIN=$(GSIM_BIN)
@@ -53,6 +65,7 @@ DIFFTEST = $(MAKE) --no-print-directory -C $(XS)/difftest GSIM=1 WITH_DRAMSIM3=1
 check:
 	@mkdir -p $(TMPDIR)
 	@$(PYTHON) -S $(ROOT)/scripts/f62/test_reporting.py
+	@$(PYTHON) -S $(ROOT)/scripts/f62/test_x3d.py
 
 .PHONY: prepare rtl inputs tools grh-gen gsim-gen
 prepare:
@@ -77,20 +90,34 @@ tools: prepare
 	+CMAKE_BUILD_PARALLEL_LEVEL=$(JOBS) $(LOCAL_MAKE) build CC=$(abspath $(LLVM)/clang) CXX=$(CLANG) \
 		WOLVRIX_CMAKE_ARGS='-DSKBUILD_PLATLIB_DIR=. $(EXTRA_CMAKE_ARGS)' WOLVRIX_BUILD_TARGETS=wolvrix_python
 
-grh-gen: prepare
+.PHONY: gen-prepare verify-gen fast-gen fast-compile fast-run fast-screen
+gen-prepare: prepare
 	@sha256sum --quiet -c $(WORK)/inputs.sha256
 	@test ! -e $(GRH_DIR)/model
 	@mkdir -p $(GRH_DIR)
 	@sha256sum $(TOOLS)/libwolvrix-lib.so $(TOOLS)/python/wolvrix/_wolvrix.so > $(RUN)/tools.sha256
+
+grh-gen: gen-prepare
 	@jq --argjson jobs $(LOWER_THREADS) '.firrtl_options.lower_threads = $$jobs' $(SOURCES) > $(GEN_SOURCES)
 	+$(GEN_ENV) taskset -c $(BUILD_CPUS) $(LOCAL_MAKE) -j1 generate_grhsim_xiangshan_bench \
 		GRHSIM_XIANGSHAN_BENCH_WORK=$(RUN) GRHSIM_XIANGSHAN_BENCH_GENERATION_DIR=$(GRH_DIR) \
 		GRHSIM_XIANGSHAN_BENCH_SOURCES_MANIFEST=$(GEN_SOURCES) $(GEN_OPTS) $(GEN_EXTRA)
+	+@$(SELF) verify-gen
+
+fast-gen: gen-prepare
+	@test -s "$(SIMPLIFY_CHECKPOINT)"
+	+$(GEN_ENV) taskset -c $(BUILD_CPUS) $(LOCAL_MAKE) -j1 run_grhsim_emit GRHSIM_EMIT_SKIP_BUILD=1 \
+		GRHSIM_EMIT_WORK=$(RUN) GRHSIM_EMIT_OUTPUT=$(GRH_DIR) GRHSIM_PIPELINE_INPUT="$(SIMPLIFY_CHECKPOINT)" \
+		GRHSIM_PIPELINE_TOP=SimTop GRHSIM_EMIT_FROM_SIMPLIFY=1 GRHSIM_EMIT_COMPILE=0 GRHSIM_PIPELINE_STORE_CHECKPOINTS=0 \
+		$(FAST_GEN_OPTS) $(GEN_EXTRA)
+	+@$(SELF) verify-gen
+
+verify-gen:
 	@jq -e 'select(.success and .threads == 16) | {generation, generated}' $(GRH_DIR)/timing.json
 	@test "$$(rg -c 'event verification summary: ownership=0 rule1=0 rule2=0 rule3=0 activation=0 two_layer=0 ' $(GRH_DIR)/run.log)" = 2
 	@rg 'event local verification: violations=0 ' $(GRH_DIR)/run.log
 	@rg 'event shape verification: violations=0 ' $(GRH_DIR)/run.log
-	+@$(MAKE) --no-print-directory -f $(ROOT)/scripts/f62/Makefile fingerprint
+	+@$(SELF) fingerprint
 
 .PHONY: fingerprint
 fingerprint:
@@ -114,6 +141,9 @@ endif
 OPT := -O3 -march=native -fno-strict-aliasing -gline-tables-only -std=c++20 -Wno-psabi
 PROFILE := $(OUT)/pgo
 REFERENCE := $(WORK)/rounds/R00/$(SIDE)/pgo
+ifeq ($(wildcard $(REFERENCE)/train.log),)
+REFERENCE := $(if $(filter gsim,$(SIDE)),$(X3D_GSIM_DIR),$(WORK)/rounds/R12-x3d/grhsim)/pgo
+endif
 IMAGE := $(XS)/ready-to-run/coremark-2-iteration.bin
 REF := $(XS)/ready-to-run/riscv64-nemu-interpreter-so
 COMMON_ARGS := -i $(IMAGE) --diff $(REF) --dramsim3-ini $(DRAMSIM3_HOME)/configs/XiangShan.ini
@@ -129,8 +159,10 @@ endif
 PGO := -fprofile-generate=$(PROFILE)
 else ifeq ($(PHASE),use)
 PGO := -fprofile-use=$(PROFILE)/default.profdata -Werror=profile-instr-out-of-date
+else ifeq ($(PHASE),fast)
+PGO :=
 else
-$(error PHASE must be train or use)
+$(error PHASE must be train, use or fast)
 endif
 ifeq ($(SIDE),grhsim)
 HARNESS := $(ROOT)/scripts/f62
@@ -144,11 +176,14 @@ SELF = $(MAKE) --no-print-directory -f $(ROOT)/scripts/f62/Makefile
 .PHONY: compile train pgo run analyze preflight
 compile: prepare
 	@sha256sum --quiet -c $(WORK)/inputs.sha256
-	@mkdir -p $(STAGE) $(PROFILE)
+	@mkdir -p $(STAGE)
+ifneq ($(PHASE),fast)
+	@mkdir -p $(PROFILE)
 	@test "$(PHASE)" = train || test -s $(PROFILE)/default.profdata
 	@test ! -e $(STAGE)/slp || grep -qx $(TRAIN_SLP) $(STAGE)/slp
 	@echo $(TRAIN_SLP) > $(STAGE)/slp
-	@echo '$(OPT) $(PGO)' > $(STAGE)/options
+endif
+	@echo '$(strip $(OPT) $(PGO))' > $(STAGE)/options
 ifeq ($(SIDE),grhsim)
 	@mkdir -p $(MODEL)
 	@cp -p $(GRH_SOURCE)/*.{hpp,cpp} $(GRH_SOURCE)/Makefile $(MODEL)/
@@ -181,13 +216,46 @@ pgo:
 	+$(SELF) train
 	+$(SELF) compile PHASE=use
 
+fast-compile:
+	+$(SELF) compile SIDE=grhsim PHASE=fast PGO=
+	+$(SELF) static SIDE=grhsim PHASE=fast
+
+fast-screen:
+	+$(SELF) fast-gen
+	+$(SELF) fast-compile
+	+$(SELF) fast-run
+
 LABEL ?= sample
 MEASURE := $(RUN)/measure/$(LABEL)-$(SIDE)
 EVENTS ?= cycles:u,instructions:u,branches:u,branch-misses:u,task-clock,duration_time
+X3D_EVENTS := cycles:u,instructions:u,branches:u,branch-misses:u,ic_cache_fill_sys:u,task-clock,duration_time
+
+fast-run: EVENTS := $(X3D_EVENTS)
+fast-run: MEASURE := $(RUN)/measure/$(LABEL)-fast-grhsim
+fast-run: prepare
+	@sha256sum --quiet -c $(WORK)/inputs.sha256 $(GRH_DIR)/fast/binary.sha256
+	@mkdir -p $(RUN)/measure
+	@mkdir $(MEASURE)
+	@cp $(GRH_DIR)/fast/{binary.sha256,options} $(WORK)/inputs.sha256 $(MEASURE)
+	@echo $(CPU) > $(MEASURE)/cpu
+	@cd $(MEASURE) && exec 9>$(WORK)/cpu$(CPU).lock && flock 9 && cp /proc/stat before && \
+		taskset -c $(CPU) numactl --membind=0 setarch x86_64 -R perf stat -x, -o stat.csv \
+		-e $(EVENTS) /usr/bin/time -v -o time.txt $(GRH_DIR)/fast/gsim-compile/emu $(EMU_ARGS) \
+		--dramsim3-outdir $(MEASURE) > emu.log 2>&1 && cp /proc/stat after
+	@$(PYTHON) -S $(ROOT)/scripts/f62/measure.py --fast $(MEASURE)
+
 preflight: prepare
 	@taskset -c $(CPU) perf stat -x, -o $(RUN)/preflight.csv -e $(EVENTS) sha256sum $(IMAGE) > /dev/null
 	@cat $(RUN)/preflight.csv
 
+# An X3D worker must fail immediately on contention: two batches could
+# otherwise each hold half the cores while waiting for the other half.
+ifneq ($(X3D_BARRIER),)
+CPU_LOCK := flock -n 9
+WAIT_FOR_BATCH := touch ready && flock -s $(X3D_BARRIER) true && test -e $(X3D_BARRIER).go &&
+else
+CPU_LOCK := flock 9
+endif
 run: prepare
 	@sha256sum --quiet -c $(WORK)/inputs.sha256 $(OUT)/use/binary.sha256 $(PROFILE)/profile.sha256
 	@for stage in train use; do if test -e $(OUT)/$$stage/slp; then grep -qx $(TRAIN_SLP) $(OUT)/$$stage/slp; else test "$(TRAIN_SLP)" = 1; fi; done
@@ -199,7 +267,7 @@ run: prepare
 	@for stage in train use; do if test -s $(OUT)/$$stage/options; then \
 		cp $(OUT)/$$stage/options $(MEASURE)/$$stage-options; \
 	else test "$(TRAIN_SLP)" = 1; fi; done
-	@cd $(MEASURE) && exec 9>$(WORK)/cpu$(CPU).lock && flock 9 && cp /proc/stat before && \
+	@cd $(MEASURE) && exec 9>$(WORK)/cpu$(CPU).lock && $(CPU_LOCK) && $(WAIT_FOR_BATCH) cp /proc/stat before && \
 		taskset -c $(CPU) perf stat -x, -o stat.csv \
 		-e $(EVENTS) /usr/bin/time -v -o time.txt $(OUT)/use/gsim-compile/emu $(EMU_ARGS) \
 		--dramsim3-outdir $(MEASURE) > emu.log 2>&1 && cp /proc/stat after
@@ -207,6 +275,22 @@ run: prepare
 
 analyze:
 	@$(PYTHON) -S $(ROOT)/scripts/f62/measure.py $(PROFILE) $(REFERENCE) $(MEASURE)
+
+# F62 R11 and later use independent TRAIN_SLP=0 profiles on the local 7950X3D.
+X3D_ROOT := $(RUN)/x3d/$(LABEL)
+X3D_TARGETS := x3d-run x3d-pairs x3d-screen x3d-dev
+.PHONY: $(X3D_TARGETS) x3d-report
+$(X3D_TARGETS): TRAIN_SLP := 0
+$(X3D_TARGETS): EVENTS := $(X3D_EVENTS)
+$(X3D_TARGETS): prepare
+	@test "$(TRAIN_SLP)" = 0
+	@taskset -c 2 numactl --membind=0 setarch x86_64 -R $(PYTHON) -S -u $(ROOT)/scripts/f62/x3d.py \
+		$@ $(X3D_ROOT) $(SIDE) $(GRH_DIR) $(X3D_GSIM_DIR) \
+		$(if $(filter x3d-dev,$@),$(WORK)/rounds/$(X3D_CONTROL)/grhsim) \
+		$(SELF) run TRAIN_SLP=0 EVENTS=$(EVENTS)
+
+x3d-report:
+	@$(PYTHON) -S $(ROOT)/scripts/f62/x3d.py $@ $(X3D_ROOT)
 
 .PHONY: pair reverse report trace record static
 pair:
@@ -221,6 +305,7 @@ report:
 	@$(PYTHON) -S $(ROOT)/scripts/f62/report.py $(RUN) $(LABELS)
 
 TRACE := $(RUN)/trace/$(SIDE)
+TRACE_REFERENCE ?= $(if $(wildcard $(WORK)/rounds/R12-x3d/trace/grhsim/trace.json),$(WORK)/rounds/R12-x3d,$(WORK)/rounds/R00)/trace
 trace: prepare
 	@sha256sum --quiet -c $(WORK)/inputs.sha256 $(OUT)/use/binary.sha256 $(PROFILE)/profile.sha256
 	@mkdir -p $(RUN)/trace
@@ -228,7 +313,7 @@ trace: prepare
 	@cd $(TRACE) && flock $(WORK)/cpu$(CPU).lock taskset -c $(CPU) $(OUT)/use/gsim-compile/emu \
 		$(COMMON_ARGS) -b 0 -e 1000000000 --dump-commit-trace --dramsim3-outdir $(TRACE) > emu.log 2>&1
 	@rg 'HIT GOOD TRAP' $(TRACE)/emu.log
-	@$(PYTHON) -S $(ROOT)/scripts/f62/trace.py $(TRACE) $(WORK)/rounds/R00/trace/$(SIDE)
+	@$(PYTHON) -S $(ROOT)/scripts/f62/trace.py $(TRACE) $(TRACE_REFERENCE)/$(SIDE)
 
 RECORD := $(RUN)/record/$(LABEL)-$(SIDE)
 record: prepare
@@ -242,10 +327,10 @@ record: prepare
 	@cd $(RECORD) && perf report --stdio --no-children -n --percent-limit 0.03 --sort symbol -i perf.data > report.txt
 
 static: prepare
-	@sha256sum --quiet -c $(OUT)/use/binary.sha256
-	@objdump -d -j .text --no-show-raw-insn $(OUT)/use/gsim-compile/emu | \
+	@sha256sum --quiet -c $(STAGE)/binary.sha256
+	@objdump -d -j .text --no-show-raw-insn $(EXE) | \
 		awk '/^[[:space:]]*[[:xdigit:]]+:/ {count++; branches+=($$2 ~ /^j/); calls+=($$2 ~ /^call/)} \
-		END {print "instructions", count; print "jumps", branches; print "calls", calls}' | tee $(OUT)/use/instructions.txt
+		END {print "instructions", count; print "jumps", branches; print "calls", calls}' | tee $(STAGE)/instructions.txt
 
 GOLDEN := $(WORK)/golden
 FIRTOOL ?= $(GOLDEN)/firtool
@@ -284,4 +369,4 @@ golden-trace: prepare
 	@cd $(GOLDEN)/trace && flock $(WORK)/cpu$(CPU).lock taskset -c $(CPU) $(GOLDEN)/build/emu \
 		$(COMMON_ARGS) -b 0 -e 1000000000 --dump-commit-trace --dramsim3-outdir $(GOLDEN)/trace > emu.log 2>&1
 	@rg 'HIT GOOD TRAP' $(GOLDEN)/trace/emu.log
-	@$(PYTHON) -S $(ROOT)/scripts/f62/trace.py $(GOLDEN)/trace $(WORK)/rounds/R00/trace/grhsim
+	@$(PYTHON) -S $(ROOT)/scripts/f62/trace.py $(GOLDEN)/trace $(TRACE_REFERENCE)/grhsim

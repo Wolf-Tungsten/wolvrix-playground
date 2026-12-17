@@ -1,4 +1,4 @@
-"""Validate a complete CoreMark run and its training run, then report host counters."""
+"""Validate full CoreMark runs and report host counters, with or without PGO."""
 
 import csv
 import hashlib
@@ -6,6 +6,12 @@ import json
 from pathlib import Path
 import re
 import sys
+
+
+# F62 R00 counts, including the distinct GSIM RTC endpoint.
+ENDPOINT = {"grhsim": (663692, 302639, 302645, 2515), "gsim": (663764, 302780, 302785, 251417)}
+FAST_EVENTS = {"cycles:u", "instructions:u", "branches:u", "branch-misses:u", "ic_cache_fill_sys:u",
+               "task-clock", "duration_time"}
 
 
 def workload(directory, log_name):
@@ -91,18 +97,27 @@ def validate_training(profile, reference):
     return training
 
 
-def measure(directory, training):
-    sample = workload(directory, "emu.log")
-    if any(sample[key] != training[key] for key in sample if key != "host_ms"):
-        raise ValueError(f"{directory}: run differs from training {sample} vs {training}")
+def host_counters(directory, sample, *, fast=False):
     events = {}
+    runtimes = set()
+    minimum_pct = 100 if fast else 99.99
     for row in csv.reader((directory / "stat.csv").read_text().splitlines()):
         if not row or row[0].startswith("#"):
             continue
         count, unit, event, runtime, percent = row[:5]
-        if float(percent) < 99.99:
+        if not minimum_pct <= float(percent) <= 100:
             raise ValueError(f"{directory}: multiplexed {event}")
+        if event in events:
+            raise ValueError(f"{directory}: duplicate {event}")
+        if fast and event != "duration_time":
+            runtimes.add(int(runtime))
         events[event] = float(count) if unit == "msec" else int(count)
+    if fast and events.keys() != FAST_EVENTS:
+        raise ValueError(f"{directory}: unexpected fast-screen events {list(events)}")
+    # perf rounds its percentage to two decimals. Compare each PMU event's
+    # actual running time with the unscaled task clock as well.
+    if fast and len(runtimes) != 1:
+        raise ValueError(f"{directory}: multiplexed fast-screen counters")
     wall = events["duration_time"] / 1e9
     instructions = events["instructions:u"]
     cycles = events["cycles:u"]
@@ -113,27 +128,13 @@ def measure(directory, training):
         group = shared_cpus(cpu, resource)
         return max((busy for peer, busy in peers.items() if group is None or peer in group), default=0)
 
-    slp = directory / "train-slp"
-    profile_file = (directory / "profile.sha256").read_text().split(maxsplit=1)[1].strip()
-    options = {}
-    for stage in ("train", "use"):
-        path = directory / f"{stage}-options"
-        if path.is_file():
-            options[stage] = path.read_text().strip().replace(str(Path(profile_file).parent), "@PGO")
-    if options:
-        if ("-fprofile-generate=@PGO" not in options.get("train", "").split()
-                or "-fprofile-use=@PGO/default.profdata" not in options.get("use", "").split()):
-            raise ValueError(f"{directory}: expected independent LLVM profile generation and use")
-        sample["options"] = options
     sample.update(
         cpu=cpu,
-        train_slp=int(slp.read_text()) if slp.exists() else 1,
         peak_peer_pct=max(peers.values(), default=0),
         peak_l3_peer_pct=peak("cache/index3/shared_cpu_list"),
         peak_smt_peer_pct=peak("topology/thread_siblings_list"),
         inputs=hashlib.sha256((directory / "inputs.sha256").read_bytes()).hexdigest(),
         binary=(directory / "binary.sha256").read_text().split()[0],
-        profile=(directory / "profile.sha256").read_text().split()[0],
         events=events,
         wall_s=wall,
         off_cpu_s=wall - events["task-clock"] / 1e3,
@@ -145,11 +146,59 @@ def measure(directory, training):
     return sample
 
 
+def check_noise(path, result):
+    l3 = result.get("peak_l3_peer_pct", result["peak_peer_pct"])
+    smt = result.get("peak_smt_peer_pct", result["peak_peer_pct"])
+    off_cpu = result["off_cpu_s"] / result["wall_s"] * 100
+    if l3 > 10 or smt > 5 or abs(off_cpu) > 1:
+        raise ValueError(f"{path}: noisy sample (L3 {l3:.2f}%, SMT {smt:.2f}%, off CPU {off_cpu:.2f}%)")
+
+
+def measure_fast(directory):
+    sample = workload(directory, "emu.log")
+    endpoint = tuple(sample[k] for k in ("instrCnt", "cycleCnt", "guest_cycles", "coremark_ms"))
+    if endpoint != ENDPOINT["grhsim"]:
+        raise ValueError(f"{directory}: unexpected GRHSIM endpoint {endpoint}")
+    options = (directory / "options").read_text().strip()
+    if "-fprofile" in options:
+        raise ValueError(f"{directory}: fast screen requires a non-PGO executable")
+    sample.update(phase="fast", options={"fast": options})
+    host_counters(directory, sample, fast=True)
+    check_noise(directory, sample)
+    return sample
+
+
+def measure(directory, training):
+    sample = workload(directory, "emu.log")
+    if any(sample[key] != training[key] for key in sample if key != "host_ms"):
+        raise ValueError(f"{directory}: run differs from training {sample} vs {training}")
+    slp = directory / "train-slp"
+    profile, profile_file = (directory / "profile.sha256").read_text().strip().split(maxsplit=1)
+    options = {}
+    for stage in ("train", "use"):
+        path = directory / f"{stage}-options"
+        if path.is_file():
+            options[stage] = path.read_text().strip().replace(str(Path(profile_file).parent), "@PGO")
+    if options:
+        if ("-fprofile-generate=@PGO" not in options.get("train", "").split()
+                or "-fprofile-use=@PGO/default.profdata" not in options.get("use", "").split()):
+            raise ValueError(f"{directory}: expected independent LLVM profile generation and use")
+        sample["options"] = options
+    sample.update(profile=profile, train_slp=int(slp.read_text()) if slp.exists() else 1)
+    return host_counters(directory, sample)
+
+
 if __name__ == "__main__":
-    pgo, baseline, *sample = map(Path, sys.argv[1:])
-    result = validate_training(pgo, baseline)
-    if sample:
-        run, = sample
-        result = measure(run, result)
+    if sys.argv[1] == "--fast":
+        run, = map(Path, sys.argv[2:])
+        result = measure_fast(run)
+    else:
+        pgo, baseline, *sample = map(Path, sys.argv[1:])
+        result = validate_training(pgo, baseline)
+        run = None
+        if sample:
+            run, = sample
+            result = measure(run, result)
+    if run is not None:
         (run / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
