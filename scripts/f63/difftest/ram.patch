@@ -1,0 +1,42 @@
+--- a/src/test/csrc/common/ram.cpp
++++ b/src/test/csrc/common/ram.cpp
+@@ -28,6 +28,7 @@
+ #ifdef WITH_DRAMSIM3
+ #include "cosimulation.h"
+ CoDRAMsim3 *dram = NULL;
++#include "grh_dram.hpp"
+ #endif
+ #ifdef WITH_MCSIM
+ #include "mcsim_c_api.h"
+@@ -474,6 +475,7 @@
+   std::cout << "DRAMSIM3 config: " << config_file << std::endl;
+   std::cout << "DRAMSIM3 outdir: " << out_dir << std::endl;
+   dram = new ComplexCoDRAMsim3(config_file, out_dir);
++  grh_dram.config = config_file;
+   // dram = new SimpleCoDRAMsim3(90);
+ }
+ 
+@@ -481,6 +483,7 @@
+   if (dram == NULL)
+     return;
+   dram->tick();
++  if (grh_dram.enabled) ++grh_dram.ticks;
+ }
+ 
+ void dramsim3_finish() {
+@@ -495,6 +498,7 @@
+   if (response) {
+     auto meta = static_cast<dramsim3_meta *>(response->req->meta);
+     uint64_t response_value = meta->id | (1UL << 32);
++    if (grh_dram.enabled) grh_dram.events.push_back({grh_dram.ticks, 0, meta->id, 2u + isWrite});
+     delete meta;
+     delete response;
+     return response_value;
+@@ -513,6 +517,7 @@
+     meta->id = id;
+     req->meta = meta;
+     dram->add_request(req);
++    if (grh_dram.enabled) grh_dram.events.push_back({grh_dram.ticks, address, id, unsigned(isWrite)});
+     return true;
+   }
+   return false;

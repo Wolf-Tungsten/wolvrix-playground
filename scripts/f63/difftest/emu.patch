@@ -1,0 +1,275 @@
+--- a/src/test/csrc/emu/emu.cpp
++++ b/src/test/csrc/emu/emu.cpp
+@@ -88,21 +88,22 @@
+   // init flash
+   init_flash(args.flash_bin);
+ 
+-  if (args.enable_waveform) {
+-    uint64_t waveform_clock = args.enable_waveform_full ? 2 * args.log_begin : args.log_begin;
++  auto open_waveform = [this](uint64_t first) {
++    uint64_t waveform_clock = args.enable_waveform_full ? 2 * first : first;
+     if (args.wave_path != NULL) {
+       dut_ptr->waveform_init(waveform_clock, args.wave_path);
+     } else {
+       dut_ptr->waveform_init(waveform_clock);
+     }
+-  }
++  };
++  if (args.enable_waveform && !args.snapshot_path) open_waveform(args.log_begin);
+ 
+ #ifdef PLUGIN_SIMFRONTEND
+   init_sim_frontend(args.instr_trace);
+ #endif // PLUGIN_SIMFRONTEND
+ 
+   // init core
+-  reset_ncycles(args.reset_cycles);
++  if (!args.snapshot_path) reset_ncycles(args.reset_cycles);
+ 
+   // init ram
+   uint64_t ram_size = DEFAULT_EMU_RAM_SIZE;
+@@ -153,23 +154,6 @@
+   init_db(args.dump_db, (args.select_db != NULL), args.select_db);
+ #endif
+ 
+-  if (args.enable_snapshot || args.snapshot_path) {
+-    dut_ptr->snapshot_init();
+-
+-    if (args.snapshot_path) {
+-      Info("loading from snapshot `%s`...\n", args.snapshot_path);
+-      snapshot_load(args.snapshot_path);
+-#ifndef CONFIG_NO_DIFFTEST
+-      auto cycleCnt = difftest[0]->get_trap_event()->cycleCnt;
+-      Info("model cycleCnt = %" PRIu64 "\n", cycleCnt);
+-#endif // CONFIG_NO_DIFFTEST
+-    }
+-  }
+-
+-  // set log time range and log level
+-  dut_ptr->set_log_begin(args.log_begin);
+-  dut_ptr->set_log_end(args.log_end);
+-
+ #ifndef CONFIG_NO_DIFFTEST
+   // init difftest
+   auto ref_ramsize = args.ram_size ? simMemory->get_size() : 0;
+@@ -206,6 +190,36 @@
+ #endif
+   }
+ 
++  // Restore only after RAM, the reference model, Difftest and devices exist.
++  if (args.enable_snapshot || args.snapshot_path) {
++    dut_ptr->snapshot_init();
++#ifdef WITH_DRAMSIM3
++    extern void grh_dram_snapshot_init(bool);
++    grh_dram_snapshot_init(args.enable_snapshot);
++#endif
++    if (args.snapshot_path) {
++      Info("loading from snapshot `%s`...\n", args.snapshot_path);
++      snapshot_load(args.snapshot_path);
++#ifndef CONFIG_NO_DIFFTEST
++      uint64_t restored_cycle = difftest[0]->get_trap_event()->cycleCnt;
++      Info("model cycleCnt = %" PRIu64 "\n", restored_cycle);
++      if (args.enable_waveform) open_waveform(std::max<uint64_t>(args.log_begin, restored_cycle));
++#endif
++    }
++    if (args.enable_snapshot) {
++      const char *at = getenv("GRHSIM_SNAPSHOT_CYCLE");
++      if (at) {
++        char *end;
++        errno = 0;
++        snapshot_cycle = strtoull(at, &end, 10);
++        if (errno || *at < '0' || *at > '9' || *end || snapshot_cycle <= cycles)
++          throw std::runtime_error("GRHSIM_SNAPSHOT_CYCLE must be a future guest cycle");
++      }
++    }
++  }
++  dut_ptr->set_log_begin(args.log_begin);
++  dut_ptr->set_log_end(args.log_end);
++
+   //check compiling options for lightSSS
+   if (args.enable_fork) {
+ #ifdef ENABLE_RUNAHEAD
+@@ -534,7 +548,13 @@
+   }
+ #endif // ENABLE_RUNAHEAD
+ 
+-  if (args.enable_snapshot) {
++  if (args.enable_snapshot && snapshot_cycle) {
++    if (cycles == snapshot_cycle) {
++      Info("Capturing GRHSIM snapshot at guest cycle %" PRIu64 "\n", cycles);
++      snapshot_save();
++      dut_ptr->snapshot_save(-1);
++    }
++  } else if (args.enable_snapshot) {
+     static int snapshot_count = 0;
+     uint32_t t = uptime();
+     if (trapCode != STATE_GOODTRAP && t - lasttime_snapshot > 1000 * SNAPSHOT_INTERVAL) {
+@@ -657,30 +677,25 @@
+ void Emulator::snapshot_save() {
+   auto snapshot_write = dut_ptr->snapshot_take();
+ 
++  snapshot_write(&cycles, sizeof(cycles));
++  snapshot_write(&args.warmup_instr, sizeof(args.warmup_instr));
+   long size = simMemory->get_size();
+   snapshot_write(&size, sizeof(size));
+-  if (!simMemory->as_ptr()) {
+-    printf("simMemory does not support as_ptr\n");
+-    assert(0);
+-  }
+-  snapshot_write(simMemory->as_ptr(), size);
++  if (!simMemory->as_ptr()) throw std::runtime_error("Snapshot requires linear RAM");
+ 
+ #ifndef CONFIG_NO_DIFFTEST
+-  auto diff = difftest[0];
+-  uint64_t cycleCnt = diff->get_trap_event()->cycleCnt;
+-  snapshot_write(&cycleCnt, sizeof(cycleCnt));
+-
+-  auto proxy = diff->proxy;
+-  snapshot_write(&proxy->state, sizeof(proxy->state));
+-
+-  char *buf = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+-  proxy->mem_init(PMEM_BASE, buf, size, REF_TO_DUT);
+-  snapshot_write(buf, size);
+-  munmap(buf, size);
+-
+-  uint64_t csr_buf[4096];
+-  proxy->ref_csrcpy(csr_buf, REF_TO_DUT);
+-  snapshot_write(&csr_buf, sizeof(csr_buf));
++  snapshot_write(last_stuck_check_cycle, sizeof(last_stuck_check_cycle));
++  snapshot_write(last_stuck_check_instr, sizeof(last_stuck_check_instr));
++  auto proxy = difftest[0]->proxy;
++  uint8_t with_ref = proxy != nullptr;
++  snapshot_write(&with_ref, sizeof(with_ref));
++  if (proxy) {
++    proxy->sync();
++    snapshot_write(&proxy->state, sizeof(proxy->state));
++    uint64_t csr_buf[4096] = {};
++    proxy->ref_csrcpy(csr_buf, REF_TO_DUT);
++    snapshot_write(&csr_buf, sizeof(csr_buf));
++  }
+ #endif // CONFIG_NO_DIFFTEST
+ 
+   long sdcard_offset;
+@@ -696,35 +711,27 @@
+ void Emulator::snapshot_load(const char *filename) {
+   auto snapshot_read = dut_ptr->snapshot_load(filename);
+ 
++  snapshot_read(&cycles, sizeof(cycles));
++  snapshot_read(&args.warmup_instr, sizeof(args.warmup_instr));
+   long size;
+   snapshot_read(&size, sizeof(size));
+-  assert(size == simMemory->get_size());
+-  if (!simMemory->as_ptr()) {
+-    printf("simMemory does not support as_ptr\n");
+-    assert(0);
+-  }
+-  snapshot_read(simMemory->as_ptr(), size);
++  if (size <= 0 || size_t(size) != simMemory->get_size() || !simMemory->as_ptr())
++    throw std::runtime_error("Incompatible GRHSIM snapshot RAM");
+ 
+ #ifndef CONFIG_NO_DIFFTEST
+-  auto diff = difftest[0];
+-  uint64_t *cycleCnt = &(diff->get_trap_event()->cycleCnt);
+-  snapshot_read(cycleCnt, sizeof(*cycleCnt));
+-
+-  auto proxy = diff->proxy;
+-  snapshot_read(&proxy->state, sizeof(proxy->state));
+-  proxy->ref_regcpy(&proxy->state, DUT_TO_REF, false);
+-
+-  char *buf = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+-  snapshot_read(buf, size);
+-  proxy->mem_init(PMEM_BASE, buf, size, DUT_TO_REF);
+-  munmap(buf, size);
+-
+-  uint64_t csr_buf[4096];
+-  snapshot_read(&csr_buf, sizeof(csr_buf));
+-  proxy->ref_csrcpy(csr_buf, DUT_TO_REF);
+-
+-  // No one uses snapshot when !has_commit, isn't it?
+-  diff->set_has_commit();
++  snapshot_read(last_stuck_check_cycle, sizeof(last_stuck_check_cycle));
++  snapshot_read(last_stuck_check_instr, sizeof(last_stuck_check_instr));
++  auto proxy = difftest[0]->proxy;
++  uint8_t with_ref;
++  snapshot_read(&with_ref, sizeof(with_ref));
++  if (with_ref != (proxy != nullptr)) throw std::runtime_error("Incompatible GRHSIM snapshot reference mode");
++  if (proxy) {
++    snapshot_read(&proxy->state, sizeof(proxy->state));
++    proxy->ref_regcpy(&proxy->state, DUT_TO_REF, false);
++    uint64_t csr_buf[4096];
++    snapshot_read(&csr_buf, sizeof(csr_buf));
++    proxy->ref_csrcpy(csr_buf, DUT_TO_REF);
++  }
+ #endif // CONFIG_NO_DIFFTEST
+ 
+   long sdcard_offset = 0;
+@@ -732,6 +739,11 @@
+ 
+   dut_ptr->load_extra_state(snapshot_read);
+ 
++#ifndef CONFIG_NO_DIFFTEST
++  if (proxy && difftest[0]->snapshot_state().has_commit)
++    proxy->flash_init((const uint8_t *)flash_dev.base, flash_dev.img_size, flash_dev.img_path);
++#endif
++
+   if (fp)
+     fseek(fp, sdcard_offset, SEEK_SET);
+ }
+--- a/src/test/csrc/emu/emu.h
++++ b/src/test/csrc/emu/emu.h
+@@ -39,6 +39,7 @@
+   uint64_t cycles;
+   int trapCode;
+   uint32_t lasttime_snapshot = 0;
++  uint64_t snapshot_cycle = 0;
+   uint64_t core_max_instr[NUM_CORES];
+ #ifndef CONFIG_NO_DIFFTEST
+   uint64_t last_stuck_check_cycle[NUM_CORES];
+--- a/src/test/csrc/emu/main.cpp
++++ b/src/test/csrc/emu/main.cpp
+@@ -27,7 +27,7 @@
+   stats.reset();
+ 
+ #else
+-int main(int argc, const char *argv[]) {
++int main(int argc, const char *argv[]) try {
+ #endif // FUZZER_LIB
+   common_init_without_assertion(argv[0]);
+ 
+@@ -65,3 +65,9 @@
+ #endif // FUZZER_LIB
+ #endif // FUZZING && !FUZZER_LIB
+ }
++#ifndef FUZZER_LIB
++catch (const std::exception &error) {
++  fprintf(stderr, "GRHSIM Difftest: %s\n", error.what());
++  return 1;
++}
++#endif
+--- a/src/test/csrc/difftest/difftest.h
++++ b/src/test/csrc/difftest/difftest.h
+@@ -178,6 +178,10 @@
+     state->has_commit = true;
+   }
+ 
++  DiffState &snapshot_state() {
++    return *state;
++  }
++
+ protected:
+   DiffState *state = NULL;
+   DiffTrace<DiffTestState> *difftrace = nullptr;
+--- a/src/test/csrc/difftest/refproxy.h
++++ b/src/test/csrc/difftest/refproxy.h
+@@ -219,6 +219,12 @@
+   AbstractRefProxy(int coreid, size_t ram_size, const char *env, const char *file_path);
+   ~AbstractRefProxy();
+ 
++  template <typename T> T snapshot_symbol(const char *name) const {
++    auto symbol = handler ? dlsym(handler, name) : nullptr;
++    if (!symbol) throw std::runtime_error(std::string("Missing NEMU snapshot symbol ") + name);
++    return reinterpret_cast<T>(symbol);
++  }
++
+ protected:
+   REF_OPTIONAL(DeclRefFunc)
+ 

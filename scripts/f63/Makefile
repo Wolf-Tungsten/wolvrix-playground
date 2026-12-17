@@ -172,3 +172,4 @@ audit: report check
 include $(HERE)/d26.mk
 include $(HERE)/d27.mk
 include $(HERE)/d28.mk
+include $(HERE)/prereq.mk
