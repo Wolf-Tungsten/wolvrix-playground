@@ -1,0 +1,187 @@
+{
+  "repo": "05af729a10b73b0b2483343b82be3611e4a87e1d",
+  "wolvrix": "68d06ef6c30a7907151b2ba56c56552d96ab66ab",
+  "base_repo": "f15fd8b987e35fcb13b43bd0d095242ccd3e8bf0",
+  "base_wolvrix": "cb43851c75377658860b64b576a20e3323733e8e",
+  "compiler": "clang version 23.1.7 (https://github.com/llvm/llvm-project.git 4d28b0b9cf806a50385a7d1986ce59cfe93b3269)",
+  "compiler_sha256": "55f831f8efb80c9de4991101a9cd62fb244d7c52005616e93b63f7f926036e4d",
+  "model_flags": [
+    "-std=c++20",
+    "-O3",
+    "-march=native"
+  ],
+  "stage2_schedule_extra_flags": [
+    "-mllvm",
+    "-x86-cmov-converter=false"
+  ],
+  "dce_sha256": "cfd2c4d82fb9837d790b64a7a8622da67653d252fff76d38550adb8a01c166cd",
+  "source_manifest_sha256": "887e4791844dd286661f6bdacb9089303bbdc6719ef51b0c4936ff9ac71e89dc",
+  "solver": {
+    "repository": "https://github.com/kahypar/mt-kahypar.git",
+    "revision": "135b23da324e6c35b0cde5a9a7db03200272f3b7"
+  },
+  "seed1": 0,
+  "seed2": 8,
+  "arm_sha256": {
+    "base": {
+      "initial/assignment.txt": "ffb2f5ae356b722084b5871e6ce403ffe925f1537159e3ce79bd06270f03eaec",
+      "pgo/pgo_profile.bin": "9fb8a5f97251721baae2e5405bc686c1688e452add6db43b953c0806b28ab34b",
+      "initial/package/libgrhsim_SimTop.a": "10dce84a7c6308beebb96a11c767f18a3d0f3dda951b18b36dd61c472a1f7e62",
+      "emu.bin": "a82d296ec29d3bf1719903b3f10a25c2297cbb7c47f9f9de26f0b4c75331114d",
+      "configuration.json": "504f2785122fe5a7dcbcdb15c4438e7776f34667e1beef839c91b74aafd2d701"
+    },
+    "fixed": {
+      "initial/assignment.txt": "ffb2f5ae356b722084b5871e6ce403ffe925f1537159e3ce79bd06270f03eaec",
+      "pgo/pgo_profile.bin": "9fb8a5f97251721baae2e5405bc686c1688e452add6db43b953c0806b28ab34b",
+      "initial/package/libgrhsim_SimTop.a": "6fedb84d34da7f6507f236f6d5d64f163a32da35994e37959628def87616ef06",
+      "emu.bin": "67964f4f21c59856d8943109a82effffa30443cbfdc94b5ca60cad641f746575",
+      "configuration.json": "eb961110303303016471a432a89b70460a26d9dd0fcb449a0daea5d14ae570a5"
+    },
+    "wallJ": {
+      "initial/assignment.txt": "5a744d39702ea143ec45ba383694d7f58c456777132e77327484eaccd23a50b1",
+      "pgo/pgo_profile.bin": "d41d6112254bc2e169f79a55a40a90aebdbeffc775bb72c8395c72f50d9f5791",
+      "initial/package/libgrhsim_SimTop.a": "1fc3945e528bf3d7ec6c627a70ea3a69fdbbe9b76d426ca277fbd461a6c95ba3",
+      "emu.bin": "4bdbf4bbf90cc50111d78c8224ba19308311fc6b8426eeddcf532b055b13b7a3",
+      "configuration.json": "eb961110303303016471a432a89b70460a26d9dd0fcb449a0daea5d14ae570a5"
+    }
+  },
+  "verified_options": {
+    "WOLVRIX_GRHSIM_BOOL_EAGER_LOGIC": "1",
+    "WOLVRIX_GRHSIM_BOOL_PRODUCER_REDUCE": "1",
+    "WOLVRIX_GRHSIM_BOOL_ZERO_GROUP_GUARD": "1",
+    "WOLVRIX_GRHSIM_COMMIT_SCALAR_EAGER_MAX_ACTIVATION_WRITES": "0",
+    "WOLVRIX_GRHSIM_COMMIT_SCALAR_SAME_READER_GROUPS": "1",
+    "WOLVRIX_GRHSIM_DEMANDED_BIT_SOURCE_CACHE": "0",
+    "WOLVRIX_GRHSIM_DIRECT_BOOL_STATE_VIEWS": "1",
+    "WOLVRIX_GRHSIM_INPUT_BIT_ACTIVATION": "1",
+    "WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING": "1",
+    "WOLVRIX_GRHSIM_LOCAL_COMPUTE_USE_ORDER": "1",
+    "WOLVRIX_GRHSIM_LOCAL_COMPUTE_USE_ORDER_MIN_REDUCTION_PERCENT": "25",
+    "WOLVRIX_GRHSIM_LOCAL_COMPUTE_USE_ORDER_MIN_SAVED_BIT_OPS": "1048576",
+    "WOLVRIX_GRHSIM_LOCAL_SHIFT_DEMANDED_BIT": "1",
+    "WOLVRIX_GRHSIM_PACKED_ARRAY_LATE_INDEX": "1",
+    "WOLVRIX_GRHSIM_PRIORITY_MUX_CHAINS": "1",
+    "WOLVRIX_GRHSIM_PRIORITY_MUX_COMMIT_DEMAND": "0",
+    "WOLVRIX_GRHSIM_PRIORITY_MUX_CONSTANT_BITMAPS": "1",
+    "WOLVRIX_GRHSIM_PRIORITY_MUX_MIN_CHAIN_LENGTH": "128",
+    "WOLVRIX_GRHSIM_PRODUCER_DIRTY_WORDS": "1",
+    "WOLVRIX_GRHSIM_PROVED_ZERO_VALUE_ELISION": "1",
+    "WOLVRIX_GRHSIM_SCALAR_CONCAT_REDUCTION": "1",
+    "WOLVRIX_GRHSIM_SCALAR_CONCAT_REDUCTION_MASKS": "1",
+    "WOLVRIX_GRHSIM_SCALAR_CONCAT_REDUCTION_MIN_FIELDS": "16",
+    "WOLVRIX_GRHSIM_SCALAR_LEAF_MUX_UNPREDICTABLE": "1",
+    "WOLVRIX_GRHSIM_SHARED_DEFERRED_ACTIVATION": "1",
+    "WOLVRIX_GRHSIM_SHORT_CONCAT_REDUCTION_MASKS": "1",
+    "WOLVRIX_GRHSIM_WIDE_CONCAT_REDUCTION": "1",
+    "WOLVRIX_GRHSIM_WORDWISE_WIDE_CONCAT": "1",
+    "WOLVRIX_GRHSIM_WORDWISE_WIDE_CONCAT_BOOL_PACK": "1",
+    "WOLVRIX_GRHSIM_OUTPUT_DIRTY_TRACKING": "1",
+    "WOLVRIX_GRHSIM_ACCUMULATE_BANK": "1",
+    "WOLVRIX_REPCUT_FUSE_LOAD_EPOCH": "1",
+    "WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE": "1",
+    "WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH": "1",
+    "WOLVRIX_REPCUT_INPUT_SUMMARY": "1",
+    "WOLVRIX_GRHSIM_MUX1H_TABLE_READ": "1",
+    "WOLVRIX_REPCUT_DEFER_NEGEDGE": "1",
+    "WOLVRIX_REPCUT_TSC_TIMING": "1",
+    "WOLVRIX_REPCUT_RECEIVER_PULL": "1",
+    "WOLVRIX_REPCUT_BITMASK_BOUNDARY": "1",
+    "WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH": "1",
+    "WOLVRIX_GRHSIM_PGO_COLD_SPLIT": "1",
+    "WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES": "1",
+    "WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE": "1",
+    "WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS": "1",
+    "WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS": "1",
+    "WOLVRIX_FOLD_CLOCK_GATE": "1",
+    "WOLVRIX_REPCUT_SINGLE_EVAL_FUSED": "1",
+    "WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY": "0",
+    "WOLVRIX_POSTCUT_MODEL_NP1B": "1",
+    "WOLVRIX_REPCUT_EMIT_JOBS": "64",
+    "WOLVRIX_GRHSIM_COLD_ASSERT_DPI_IMPORTS": "xs_assert_v2",
+    "WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES": "2",
+    "WOLVRIX_REPCUT_PROPAGATE_COPIES": "1",
+    "WOLVRIX_REPCUT_PRODUCER_ORDER": "1",
+    "WOLVRIX_GRHSIM_FACTOR_REDUCTION_PRODUCTS": "1",
+    "WOLVRIX_GRHSIM_PACKED_WORD_SLICES": "1",
+    "WOLVRIX_REPCUT_RETAIN_BROADCAST": "1"
+  },
+  "difftest": {
+    "coremark": {
+      "cycles": 200000,
+      "records": 199999,
+      "all_3_arms_bit_exact": true
+    },
+    "microbench": {
+      "cycles": 200000,
+      "records": 199999,
+      "all_3_arms_bit_exact": true
+    },
+    "linux": {
+      "cycles": 200000,
+      "records": 199999,
+      "all_3_arms_bit_exact": true
+    }
+  },
+  "perf": {
+    "base": {
+      "serial": {
+        "records": 35064,
+        "nonzero": 8512,
+        "missing": 0,
+        "extra": 0,
+        "step_timing_steps": 200102,
+        "barrier_dispatches": 200102,
+        "fused_pairs": 0
+      },
+      "atomic32": {
+        "records": 35064,
+        "nonzero": 8512,
+        "missing": 0,
+        "extra": 0,
+        "step_timing_steps": 200102,
+        "barrier_dispatches": 100057,
+        "fused_pairs": 100045
+      }
+    },
+    "fixed": {
+      "serial": {
+        "records": 35064,
+        "nonzero": 8512,
+        "missing": 0,
+        "extra": 0,
+        "step_timing_steps": 200102,
+        "barrier_dispatches": 200102,
+        "fused_pairs": 0
+      },
+      "atomic32": {
+        "records": 35064,
+        "nonzero": 8512,
+        "missing": 0,
+        "extra": 0,
+        "step_timing_steps": 200102,
+        "barrier_dispatches": 100057,
+        "fused_pairs": 100045
+      }
+    },
+    "wallJ": {
+      "serial": {
+        "records": 35064,
+        "nonzero": 8512,
+        "missing": 0,
+        "extra": 0,
+        "step_timing_steps": 200102,
+        "barrier_dispatches": 200102,
+        "fused_pairs": 0
+      },
+      "atomic32": {
+        "records": 35064,
+        "nonzero": 8512,
+        "missing": 0,
+        "extra": 0,
+        "step_timing_steps": 200102,
+        "barrier_dispatches": 100057,
+        "fused_pairs": 100045
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "files": {
+    ".": [
+      "tools/grhsim32/parallel-solve.md"
+    ],
+    "build/grhsim32-deps/mt-kahypar": [],
+    "wolvrix": [
+      "wolvrix/lib/emit/grhsim_cpp.cpp",
+      "wolvrix/lib/emit/verilator_repcut_package.cpp",
+      "wolvrix/tests/emit/test_emit_grhsim_cpp.cpp",
+      "wolvrix/tests/emit/test_emit_grhsim_repcut_package.cpp"
+    ]
+  },
+  "controls": {
+    "hOnE": {
+      "sha": "6e0245a4a5c7c82d6bc49a9fd8be5a15bd58524a5c0269a398748eae453d205b",
+      "text": 68228370,
+      "profile": "9fb8a5f97251721baae2e5405bc686c1688e452add6db43b953c0806b28ab34b",
+      "layout": "ffb2f5ae356b722084b5871e6ce403ffe925f1537159e3ce79bd06270f03eaec",
+      "config": "e17e70fe3232b16d5cf6ccd23b72b57c2fddbb13e2a79abe31db881c2e736e50",
+      "archive": "f919959d5784b0adc4e26d3de0b1046355f9a67ce1c820a5c4e3a044d44c6a3d"
+    },
+    "jOnE": {
+      "sha": "67964f4f21c59856d8943109a82effffa30443cbfdc94b5ca60cad641f746575",
+      "text": 67805650,
+      "profile": "9fb8a5f97251721baae2e5405bc686c1688e452add6db43b953c0806b28ab34b",
+      "layout": "ffb2f5ae356b722084b5871e6ce403ffe925f1537159e3ce79bd06270f03eaec",
+      "config": "eb961110303303016471a432a89b70460a26d9dd0fcb449a0daea5d14ae570a5",
+      "archive": "6fedb84d34da7f6507f236f6d5d64f163a32da35994e37959628def87616ef06"
+    }
+  },
+  "objects": 7439,
+  "changed": 652,
+  "numeric": 651,
+  "schedule_text_delta": -423729,
+  "common_text_delta": 320,
+  "groups": {
+    "new": 3616,
+    "replaced": 120,
+    "overlap": 841,
+    "slots": 29047,
+    "effects": 38596,
+    "guardedWatch": 0
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "cpus": 384,
+  "initial_graph_from_json": {
+    "wall_s": 270.05,
+    "all_exact": true,
+    "hashes": {
+      "initial.hgr": {
+        "sha256": "60b7e252e692be219d889b7cc20eaaa94e72ed1e691c38a6c7c4c2e84f03cc3a",
+        "expected": "60b7e252e692be219d889b7cc20eaaa94e72ed1e691c38a6c7c4c2e84f03cc3a",
+        "match": true,
+        "bytes": 629922185
+      },
+      "reduced.hgr": {
+        "sha256": "4e8dd83ab8876be710384c5b0911e8df0b6170c2860b56da3cc17468eb82b088",
+        "expected": "4e8dd83ab8876be710384c5b0911e8df0b6170c2860b56da3cc17468eb82b088",
+        "match": true,
+        "bytes": 629740638
+      },
+      "isolation.json": {
+        "sha256": "2643b213ae005fb14ae9ff02c6cc3673e73634fdc4558302eefe8e5f3a2d2ac2",
+        "expected": "2643b213ae005fb14ae9ff02c6cc3673e73634fdc4558302eefe8e5f3a2d2ac2",
+        "match": true,
+        "bytes": 285
+      },
+      "postcut_model.bin": {
+        "sha256": "7d6c502651cc8caf43dca977c164688a4904235c47e6a7958ed015c607b07e19",
+        "expected": "7d6c502651cc8caf43dca977c164688a4904235c47e6a7958ed015c607b07e19",
+        "match": true,
+        "bytes": 558918548
+      }
+    }
+  },
+  "frontend_grhb": {
+    "wall_s": 419.64,
+    "grhb_mb": 705.68
+  },
+  "initial_graph_from_grhb": {
+    "wall_s": 199.55,
+    "all_exact": true,
+    "hashes": {
+      "initial.hgr": {
+        "sha256": "60b7e252e692be219d889b7cc20eaaa94e72ed1e691c38a6c7c4c2e84f03cc3a",
+        "expected": "60b7e252e692be219d889b7cc20eaaa94e72ed1e691c38a6c7c4c2e84f03cc3a",
+        "match": true,
+        "bytes": 629922185
+      },
+      "reduced.hgr": {
+        "sha256": "4e8dd83ab8876be710384c5b0911e8df0b6170c2860b56da3cc17468eb82b088",
+        "expected": "4e8dd83ab8876be710384c5b0911e8df0b6170c2860b56da3cc17468eb82b088",
+        "match": true,
+        "bytes": 629740638
+      },
+      "isolation.json": {
+        "sha256": "2643b213ae005fb14ae9ff02c6cc3673e73634fdc4558302eefe8e5f3a2d2ac2",
+        "expected": "2643b213ae005fb14ae9ff02c6cc3673e73634fdc4558302eefe8e5f3a2d2ac2",
+        "match": true,
+        "bytes": 285
+      },
+      "postcut_model.bin": {
+        "sha256": "7d6c502651cc8caf43dca977c164688a4904235c47e6a7958ed015c607b07e19",
+        "expected": "7d6c502651cc8caf43dca977c164688a4904235c47e6a7958ed015c607b07e19",
+        "match": true,
+        "bytes": 558918548
+      }
+    }
+  },
+  "replay_emit_grhb_i5c": {
+    "wall_s": 105.18,
+    "internal_total_s": 103.0,
+    "load_grhb_s": 6.84,
+    "repcut_s": 65.15,
+    "clock_gate_fold_s": 4.27,
+    "memory_write_coalesce_s": 1.68,
+    "reg_to_mem_s": 5.14,
+    "emit_package_s": 19.91,
+    "cpp_count": 7800,
+    "hpp_count": 65,
+    "total_cpp_mb": 1612.69,
+    "executable_code_diffs_vs_I5c": 0
+  }
+}
