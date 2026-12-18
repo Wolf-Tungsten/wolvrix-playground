@@ -161,8 +161,14 @@ OUT := $(RUN)/gsim
 else
 OUT := $(if $(filter 0,$(TRAIN_SLP)),$(WORK)/rounds/R00S/gsim,$(GSIM_DIR))
 endif
+else ifeq ($(SIDE),verilator)
+# F64 supplies the prebuilt single-threaded SystemVerilog reference.
+ifneq ($(filter-out prepare train trace run analyze x3d-verilator x3d-report,$(MAKECMDGOALS)),)
+$(error SIDE=verilator only supports prebuilt models)
+endif
+OUT := $(RUN)/verilator
 else
-$(error SIDE must be grhsim or gsim)
+$(error SIDE must be grhsim, gsim or verilator)
 endif
 OPT := -O3 -march=native -fno-strict-aliasing -gline-tables-only -std=c++20 -Wno-psabi
 PROFILE := $(OUT)/pgo
@@ -331,14 +337,15 @@ analyze:
 
 # F62 R11 and later use independent TRAIN_SLP=0 profiles on the local 7950X3D.
 X3D_ROOT := $(RUN)/x3d/$(LABEL)
-X3D_TARGETS := x3d-run x3d-pairs x3d-screen x3d-dev
+X3D_VERILATOR_DIR ?= $(RUN)/verilator
+X3D_TARGETS := x3d-run x3d-pairs x3d-screen x3d-dev x3d-verilator
 .PHONY: $(X3D_TARGETS) x3d-report
 $(X3D_TARGETS): TRAIN_SLP := 0
 $(X3D_TARGETS): EVENTS := $(X3D_EVENTS)
 $(X3D_TARGETS): prepare
 	@test "$(TRAIN_SLP)" = 0
 	@taskset -c 2 numactl --membind=0 setarch x86_64 -R $(PYTHON) -S -u $(ROOT)/scripts/f62/x3d.py \
-		$@ $(X3D_ROOT) $(SIDE) $(GRH_DIR) $(X3D_GSIM_DIR) \
+		$@ $(X3D_ROOT) $(SIDE) $(if $(filter x3d-verilator,$@),$(X3D_VERILATOR_DIR),$(GRH_DIR) $(X3D_GSIM_DIR)) \
 		$(if $(filter x3d-dev,$@),$(X3D_CONTROL_DIR)) \
 		$(SELF) run TRAIN_SLP=0 EVENTS=$(EVENTS)
 

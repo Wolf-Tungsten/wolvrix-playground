@@ -82,6 +82,20 @@ class BatchTest(unittest.TestCase):
                 mixed[1][key] = value
                 compare(mixed)
 
+    def test_single_threaded_verilator_batches(self):
+        batches = []
+        runs = samples("verilator")
+        for i, seconds in enumerate([160, 158, 159]):
+            b = summarize("verilator", runs, self.spans)
+            b.update(inode=10 + i, before=i * 200, after=i * 200 + seconds,
+                     code="verilator", base="fixed", wall_s=seconds)
+            batches.append(b)
+        self.assertEqual(compare(batches)["verilator"]["wall_s"], 159)
+        with self.assertRaises(ValueError):
+            compare(batches[:-1])
+        with self.assertRaises(ValueError):
+            summarize("verilator", samples("gsim"), self.spans)
+
     def reference_batches(self, order):
         batches = []
         for i, role in enumerate(order):
@@ -193,13 +207,14 @@ class BatchTest(unittest.TestCase):
             root = Path(tmp)
             source = root / "source"
             stage = source / "use"
-            for backend in ("gsim", "grhsim"):
+            for backend in ("gsim", "grhsim", "verilator"):
                 build = stage / f"{backend}-compile"
                 build.mkdir(parents=True)
                 (build / "emu").write_text(backend)
                 (build / "difftest-mma-worker").write_text(backend)
             manifest = stage / "binary.sha256"
-            for side, backend in (("gsim", "gsim"), ("grhsim", "gsim"), ("grhsim", "grhsim")):
+            for side, backend in (("gsim", "gsim"), ("grhsim", "gsim"), ("verilator", "verilator"),
+                                  ("grhsim", "grhsim")):
                 with self.subTest(side=side, backend=backend):
                     original = stage / f"{backend}-compile/emu"
                     manifest.write_text(f"{sha256(original)}  {original}\n")
@@ -211,6 +226,8 @@ class BatchTest(unittest.TestCase):
                     self.assertEqual(stage_binary(image / "use", side), (exe, sha256(original)))
             with self.assertRaises(ValueError):
                 stage_binary(stage, "gsim")
+            with self.assertRaises(ValueError):
+                stage_binary(stage, "verilator")
             original.write_text("changed")
             with self.assertRaises(ValueError):
                 copy_image(root / "bad-hash", "grhsim", source)

@@ -47,7 +47,7 @@ def collect(root, engine, scopes, cpus, jobs):
                         "use": [f"-fprofile-use={pgo}/default.profdata"]}
             if (f"-j{jobs}" not in command or flags != expected[phase] or
                     not {"-O3", "-march=native"}.issubset(options) or
-                    ("-fno-slp-vectorize" in options) != (phase == "train")):
+                    ("-fno-slp-vectorize" in options) != (phase == "train" or engine == "verilator")):
                 raise ValueError(f"{stage}: different optimization or parallelism")
         result[phase] = {**timing(log), "peak_bytes": peak(stage, scopes)}
     result["training"] = timing(pgo / "train.time")
@@ -64,8 +64,12 @@ def collect(root, engine, scopes, cpus, jobs):
 
 
 if __name__ == "__main__":
-    grhsim, gsim, cpus, jobs = sys.argv[1:]
+    if sys.argv[1] == "--sv":
+        root, cpus, jobs = sys.argv[2:]
+        builds = (("grhsim", root), ("verilator", root))
+    else:
+        grhsim, gsim, cpus, jobs = sys.argv[1:]
+        builds = (("grhsim", grhsim), ("gsim", gsim))
     scopes = set()
-    results = {engine: collect(Path(root), engine, scopes, cpus, jobs)
-               for engine, root in (("grhsim", grhsim), ("gsim", gsim))}
+    results = {engine: collect(Path(root), engine, scopes, cpus, jobs) for engine, root in builds}
     print(json.dumps(results, indent=2))

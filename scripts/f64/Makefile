@@ -55,7 +55,7 @@ else
 	@sha256sum $(N_DT)/src/test/vsrc/common/*.v >> $(WORKDIR)/inputs.sha256
 endif
 	@sha256sum --quiet --strict -c $(WORKDIR)/inputs.sha256
-	+@ulimit -c 0; ulimit -s 65536; NOOP_HOME=$(N_SRC) LD_PRELOAD=/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+	+@ulimit -c 0; ulimit -s 65536; NOOP_HOME=$(N_SRC) $(N_GEN_SCOPE) env LD_PRELOAD=/lib/x86_64-linux-gnu/libjemalloc.so.2 \
 		MALLOC_CONF=narenas:4,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0 \
 		/usr/bin/time -v -o $(GRH)/gen.time taskset -c $(N_CPUS) $(MAKE) -C $(N_SRC) -o $(RTL)/$(TOP) \
 		emu-mk GRHSIM=1 $(MODE) $(N_CONFIG) EMU_THREADS=0 GRHSIM_BIN=$(N_CLI) BUILD_DIR=$(OUT) \
@@ -147,3 +147,22 @@ solo:
 	@ulimit -c 0; ulimit -s 65536; flock $(N_RUN)/cpu2.lock taskset -c 10 numactl --membind=0 \
 		setarch x86_64 -R env PYTHONPATH=$(ROOT)/scripts/f62 NOOP_HOME=$(COST)/XiangShan-grhsim \
 		$(PY) -S -u $(ROOT)/scripts/f64/solo.py $(N_RUN) $(SV_RUN)/sv $(COST) $(ROUNDS) $(PHASES)
+
+# F62 brackets each SV (candidate) and FIRRTL (control) batch with GSIM.
+EIGHT_LABEL ?= official
+EIGHT_ROOT := $(N_RUN)/eight/$(EIGHT_LABEL)
+.PHONY: eight-check eight eight-report
+eight-check:
+	@sha256sum --quiet --strict -c $(COST)/gsim/verified.sha256 $(COST)/inputs.sha256 \
+		$(COST)/gsim/{train/binary,use/binary,pgo/profile}.sha256 \
+		$(N_RUN)/{sv,fir}/{inputs,tools}.sha256 \
+		$(N_RUN)/{sv,fir}/grhsim/{train/binary,use/binary,pgo/profile}.sha256
+
+eight eight-report: eight-check
+	+@ulimit -c 0; ulimit -s 65536; F62_X3D_GSIM_BINARY=$$(cut -d' ' -f1 $(COST)/gsim/use/binary.sha256) \
+		F62_X3D_GSIM_PROFILE=$$(cut -d' ' -f1 $(COST)/gsim/pgo/profile.sha256) \
+		flock $(N_RUN)/cpu2.lock $(BASE) $(if $(filter eight,$@),x3d-dev,x3d-report) \
+		F62_NATIVE_ROOT=$(COST) F62_NATIVE_REV=$(F64_RTL_REV) WORK=$(COST) RUN=$(N_RUN)/sv \
+		X3D_GSIM_DIR=$(COST)/gsim X3D_CONTROL_DIR=$(N_RUN)/fir/grhsim TRAIN_SLP=0 X3D_ROOT=$(EIGHT_ROOT)
+
+include scripts/f64/sv-cost.mk

@@ -8,8 +8,9 @@ import re
 import sys
 
 
-# F62 R00 counts, including the distinct GSIM RTC endpoint.
-ENDPOINT = {"grhsim": (663692, 302639, 302645, 2515), "gsim": (663764, 302780, 302785, 251417)}
+# Verilator and GRHSIM agree on all four counters. GSIM has a distinct RTC endpoint.
+RTL_ENDPOINT = (663692, 302639, 302645, 2515)
+ENDPOINT = {"grhsim": RTL_ENDPOINT, "verilator": RTL_ENDPOINT, "gsim": (663764, 302780, 302785, 251417)}
 FAST_EVENTS = {"cycles:u", "instructions:u", "branches:u", "branch-misses:u", "ic_cache_fill_sys:u",
                "task-clock", "duration_time"}
 

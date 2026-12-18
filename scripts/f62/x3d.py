@@ -18,6 +18,7 @@ from x3d_reference import DEV_PAIRS, INTERLEAVED, SCREEN, check_reference, refer
 CPUS = range(8)
 MONITOR = 10
 PAIRS = ["gsim", "grhsim", "grhsim", "gsim", "gsim", "grhsim"]
+VERILATOR_BATCHES = ["verilator"] * 3
 
 
 def save(path, obj):
@@ -81,9 +82,9 @@ def stage_binary(stage, side):
     # F62 and the early F63 runs used the GSIM adapter for both engines.
     # Follow the recorded layout even if another build exists alongside it.
     digest, recorded = (stage / "binary.sha256").read_text().split()
-    allowed = [stage / "gsim-compile/emu"]
+    allowed = [stage / f"{side}-compile/emu"]
     if side == "grhsim":
-        allowed.append(stage / "grhsim-compile/emu")
+        allowed.append(stage / "gsim-compile/emu")
     if recorded not in map(str, allowed):
         raise ValueError(f"{stage}: unexpected {side} executable {recorded}")
     return Path(recorded), digest
@@ -305,7 +306,7 @@ def save_workers(path, workers):
 def compare(batches, root=None, plan=None):
     sides = [b.get("role", b["side"]) for b in batches]
     # DEV_PAIRS without GSIM is retained for replaying earlier development logs.
-    if sides not in (PAIRS, DEV_PAIRS, INTERLEAVED, SCREEN, ["gsim"], ["grhsim"]):
+    if sides not in (PAIRS, DEV_PAIRS, INTERLEAVED, SCREEN, VERILATOR_BATCHES, ["gsim"], ["grhsim"]):
         raise ValueError("unexpected X3D batch order")
     for b, role in zip(batches, sides):
         if ("role" in b) != (role in DEV_PAIRS) or b["side"] != ("grhsim" if role in DEV_PAIRS else role):
@@ -341,7 +342,7 @@ def compare(batches, root=None, plan=None):
         result["reference"] = reference_report(batches)
     if sides == PAIRS:
         gs, grh = result["gsim"], result["grhsim"]
-        walls = {s: [b["wall_s"] for b in batches if b["side"] == s] for s in ENDPOINT}
+        walls = {s: [b["wall_s"] for b in batches if b["side"] == s] for s in first}
         result.update(wall_speedup=gs["wall_s"] / grh["wall_s"], rate_speedup=grh["total_khz"] / gs["total_khz"],
                       paired_speedups=[g / h for g, h in zip(walls["gsim"], walls["grhsim"])],
                       above_3x=gs["wall_s"] > 3 * grh["wall_s"], target_wall_s=gs["wall_s"] / 3)
@@ -356,10 +357,16 @@ if __name__ == "__main__":
         if plan["topology"] != topology() or plan["monitor"] != MONITOR:
             raise ValueError("X3D CPU topology or monitor differs from the recorded plan")
     else:
-        engine, grh, gs, *make = args
-        plan = {"order": PAIRS if action == "x3d-pairs" else [engine],
-                "topology": topology(), "monitor": MONITOR,
-                "grhsim": str(Path(grh).resolve()), "gsim": str(Path(gs).resolve())}
+        plan = {"topology": topology(), "monitor": MONITOR}
+        if action == "x3d-verilator":
+            engine, source, *make = args
+            if engine != "verilator":
+                raise ValueError("x3d-verilator requires SIDE=verilator")
+            plan.update(order=VERILATOR_BATCHES, verilator=str(Path(source).resolve()))
+        else:
+            engine, grh, gs, *make = args
+            plan.update(order=PAIRS if action == "x3d-pairs" else [engine],
+                        grhsim=str(Path(grh).resolve()), gsim=str(Path(gs).resolve()))
         if action == "x3d-screen":
             plan["order"] = SCREEN
         if action == "x3d-dev":
