@@ -45,7 +45,11 @@ void readTrace(const char* path, Time first, Time last, Signals& signals)
             scopes.pop_back();
         } else if (entry->htyp == FST_HT_VAR) {
             const auto& var = entry->u.var;
-            const auto signal = signals.find(scopes.back() + var.name);
+            std::string name = scopes.back() + var.name;
+            // firtool flattens these two bundle ports in the SV model.
+            if (name == "SimTop.difftest_logCtrl_begin") name = "SimTop.difftest__DOT__logCtrl__DOT__begin";
+            if (name == "SimTop.difftest_logCtrl_end") name = "SimTop.difftest__DOT__logCtrl__DOT__end";
+            const auto signal = signals.find(name);
             if (signal == signals.end()) continue;
             handles.emplace(var.handle, &signal->second);
             fstReaderSetFacProcessMask(reader, var.handle);

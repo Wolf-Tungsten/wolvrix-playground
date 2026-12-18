@@ -16,6 +16,10 @@ test_grhsim_emit_runtime: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)
 	@cd "$(GRHSIM_RUNTIME_WORK)" && ./driver finish >finish.log 2>&1
 	@cd "$(GRHSIM_RUNTIME_WORK)" && { ./driver fatal >fatal.log 2>&1; status=$$?; test $$status -eq 1; }
 	@printf '%s\n' '[fatal] requested failure' | diff -u - "$(GRHSIM_RUNTIME_WORK)/fatal.log"
+	@cd "$(GRHSIM_RUNTIME_WORK)" && ./driver assert >assert.out 2>assert.err
+	@cd "$(GRHSIM_RUNTIME_WORK)" && printf '%s\n' 'address passed' 'address passed' | diff -u - assert.out
+	@cd "$(GRHSIM_RUNTIME_WORK)" && sed -E 's# at (.*/)?runtime.sv:[0-9]+:[0-9]+$$# at runtime.sv#' assert.err | \
+		diff -u <(for n in 1 2; do printf '%s\n' '[error] Assertion failed at runtime.sv' '[warning] zero address'; done) -
 	@echo "F54 staged runtime passed: $(GRHSIM_RUNTIME_WORK)"
 
 test_grhsim_emit_sample_runtime: _grhsim_emit_work $(GRHSIM_EMIT_BUILD_DEP)

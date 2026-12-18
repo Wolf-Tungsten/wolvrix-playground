@@ -5,7 +5,8 @@ DBG ?= $(DEBUG_ROOT)/rounds/R01
 DBG_TOOLS := $(DEBUG_ROOT)/tools
 DBG_CONTROL ?= $(N_RUN)/grhsim
 DBG_RUN = $(N_MAKE) N_RUN=$(DBG) N_TOOLS=$(DBG_TOOLS) N_ENGINES=grhsim SIDE=grhsim
-DBG_EMU := $(DBG)/grhsim/use/grhsim-compile/emu
+DBG_PHASE ?= use
+DBG_EMU := $(DBG)/grhsim/$(DBG_PHASE)/grhsim-compile/emu
 DBG_REF := --diff $(N_READY)/riscv64-nemu-interpreter-so --dramsim3-ini $(DRAMSIM3_HOME)/configs/XiangShan.ini
 DBG_TEST := $(DBG)/functional
 DBG_ARGS := -i $(N_READY)/coremark-2-iteration.bin $(DBG_REF)
@@ -48,7 +49,7 @@ debug-verify: native-verify
 
 SECONDS_RUN ?= 300
 debug-micro:
-	@sha256sum --quiet --strict -c $(DBG)/grhsim/use/binary.sha256
+	@sha256sum --quiet --strict -c $(DBG)/grhsim/$(DBG_PHASE)/binary.sha256
 	@mkdir -p $(DBG_TEST) && mkdir $(DBG_TEST)/micro
 	@cd $(DBG_TEST)/micro && ulimit -c 0 && taskset -c 10 $(DBG_EMU) -i $(N_READY)/microbench.bin \
 		$(DBG_REF) --dramsim3-outdir "$$PWD" > emu.log 2>&1
@@ -57,7 +58,7 @@ debug-micro:
 	@test -z "$$(find $(DBG_TEST)/micro -name '*.fst' -o -name '*.snapshot')"
 
 debug-linux:
-	@sha256sum --quiet --strict -c $(DBG)/grhsim/use/binary.sha256
+	@sha256sum --quiet --strict -c $(DBG)/grhsim/$(DBG_PHASE)/binary.sha256
 	@mkdir -p $(DBG_TEST) && mkdir $(DBG_TEST)/linux-$(SECONDS_RUN)
 	@cd $(DBG_TEST)/linux-$(SECONDS_RUN) && ulimit -c 0 && \
 		{ rc=0; /usr/bin/time -v -o run.time timeout $(SECONDS_RUN) taskset -c 10 stdbuf -oL -eL \
@@ -74,7 +75,7 @@ $(DBG_CASES): PR_EMU := $(DBG_EMU)
 $(DBG_CASES): PR_ARGS := $(DBG_ARGS)
 $(DBG_CASES) debug-negative debug-rolling: debug-binary
 debug-binary:
-	@sha256sum --quiet --strict -c $(DBG)/grhsim/use/binary.sha256 $(DBG)/host.sha256
+	@sha256sum --quiet --strict -c $(DBG)/grhsim/$(DBG_PHASE)/binary.sha256 $(DBG)/host.sha256
 
 debug-save:
 	$(call prereq_run,save,$(PR_TRACE) --enable-snapshot,GRHSIM_SNAPSHOT_CYCLE=150000 GRHSIM_SNAPSHOT_PATH=$(DBG_SNAP))
